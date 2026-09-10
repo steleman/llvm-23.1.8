@@ -9827,15 +9827,46 @@ static SDValue getLargeGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
 // is not a link-time constant, so it needs a writable indirection slot; see
 // the note in getAddr.
 static SDValue getLargePICGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
-                                        EVT Ty, SelectionDAG &DAG) {
+                                        EVT Ty, SelectionDAG &DAG,
+                                        bool Indirect) {
+  MachineFunction &MF = DAG.getMachineFunction();
   RISCVConstantPoolValue *CPV =
-      RISCVConstantPoolValue::CreatePCRelative(N->getGlobal());
+      Indirect
+          ? RISCVConstantPoolValue::CreatePCRelativeIndirect(N->getGlobal())
+          : RISCVConstantPoolValue::CreatePCRelative(N->getGlobal());
   SDValue CPAddr = DAG.getTargetConstantPool(CPV, Ty, Align(8));
   SDValue EntryAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, CPAddr);
-  SDValue Disp = DAG.getLoad(
-      Ty, DL, DAG.getEntryNode(), EntryAddr,
-      MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
-  return DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+  SDValue Disp = DAG.getLoad(Ty, DL, DAG.getEntryNode(), EntryAddr,
+                             MachinePointerInfo::getConstantPool(MF));
+  SDValue Addr = DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+  if (!Indirect)
+    return Addr;
+
+  // Addr is the slot; one more load yields the symbol's address. The slot is
+  // written once at load time and read-only thereafter, so the load is
+  // invariant, as it is for a GOT entry.
+  return DAG.getLoad(Ty, DL, DAG.getEntryNode(), Addr,
+                     MachinePointerInfo::getGOT(MF), MaybeAlign(),
+                     MachineMemOperand::MODereferenceable |
+                         MachineMemOperand::MOInvariant);
+}
+
+static SDValue getLargePICExternalSymbol(ExternalSymbolSDNode *N,
+                                         const SDLoc &DL, EVT Ty,
+                                         SelectionDAG &DAG) {
+  MachineFunction &MF = DAG.getMachineFunction();
+  RISCVConstantPoolValue *CPV =
+      RISCVConstantPoolValue::CreatePCRelativeIndirect(*DAG.getContext(),
+                                                       N->getSymbol());
+  SDValue CPAddr = DAG.getTargetConstantPool(CPV, Ty, Align(8));
+  SDValue EntryAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, CPAddr);
+  SDValue Disp = DAG.getLoad(Ty, DL, DAG.getEntryNode(), EntryAddr,
+                             MachinePointerInfo::getConstantPool(MF));
+  SDValue Slot = DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+  return DAG.getLoad(Ty, DL, DAG.getEntryNode(), Slot,
+                     MachinePointerInfo::getGOT(MF), MaybeAlign(),
+                     MachineMemOperand::MODereferenceable |
+                         MachineMemOperand::MOInvariant);
 }
 
 static SDValue getLargeExternalSymbol(ExternalSymbolSDNode *N, const SDLoc &DL,
@@ -9866,16 +9897,8 @@ SDValue RISCVTargetLowering::getAddr(NodeTy *N, SelectionDAG &DAG,
     if (getTargetMachine().getCodeModel() == CodeModel::Large &&
         isPositionIndependent() && !Subtarget.allowTaggedGlobals() &&
         riscvEnableLargePIC()) {
-      if (auto *G = dyn_cast<GlobalAddressSDNode>(N)) {
-        if (IsLocal)
-          return getLargePICGlobalAddress(G, DL, Ty, DAG);
-        // Preemptible symbols need a writable indirection slot, which cannot
-        // come from the machine constant pool: getSectionForConstant is handed
-        // a null Constant for machine pool entries and so cannot place two
-        // flavors of entry in two sections.
-        reportFatalUsageError(
-            "prototype large PIC: preemptible symbols are not implemented yet");
-      }
+      if (auto *G = dyn_cast<GlobalAddressSDNode>(N))
+        return getLargePICGlobalAddress(G, DL, Ty, DAG, /*Indirect=*/!IsLocal);
     }
 
     SDValue Addr = getTargetNode(N, DL, Ty, DAG, 0);
@@ -26129,18 +26152,16 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
     bool LargePIC = isPositionIndependent() && riscvEnableLargePIC();
     if (auto *S = dyn_cast<GlobalAddressSDNode>(Callee)) {
       if (LargePIC) {
-        if (!getTargetMachine().shouldAssumeDSOLocal(S->getGlobal()))
-          reportFatalUsageError("prototype large PIC: calls to preemptible "
-                                "symbols are not implemented yet");
-        Callee = getLargePICGlobalAddress(S, DL, PtrVT, DAG);
+        bool IsLocal = getTargetMachine().shouldAssumeDSOLocal(S->getGlobal());
+        Callee = getLargePICGlobalAddress(S, DL, PtrVT, DAG, !IsLocal);
       } else {
         Callee = getLargeGlobalAddress(S, DL, PtrVT, DAG);
       }
     } else if (auto *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
-      if (LargePIC)
-        reportFatalUsageError("prototype large PIC: calls to external symbols "
-                              "are not implemented yet");
-      Callee = getLargeExternalSymbol(S, DL, PtrVT, DAG);
+      // An external symbol is a libcall target and always preemptible here, so
+      // it goes through an indirection slot like any other preemptible symbol.
+      Callee = LargePIC ? getLargePICExternalSymbol(S, DL, PtrVT, DAG)
+                        : getLargeExternalSymbol(S, DL, PtrVT, DAG);
       CalleeIsLargeExternalSymbol = true;
     }
   } else if (GlobalAddressSDNode *S = dyn_cast<GlobalAddressSDNode>(Callee)) {

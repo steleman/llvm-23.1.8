@@ -23,6 +23,7 @@
 #include "RISCVRegisterInfo.h"
 #include "TargetInfo/RISCVTargetInfo.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
@@ -41,6 +42,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/TargetParser/RISCVISAInfo.h"
 #include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
 
@@ -117,6 +119,12 @@ public:
   void emitTargetFeaturePop(const MCSubtargetInfo &STI, bool DidPush) override;
 
   void emitNoteGnuProperty(const Module &M);
+
+  /// Targets needing a writable indirection slot for the prototype large PIC
+  /// model, in first-use order so the emitted table is deterministic.
+  SetVector<MCSymbol *> LargePICSlots;
+  MCSymbol *getLargePICSlotSymbol(MCSymbol *Target);
+  void emitLargePICSlots();
 
 private:
   void emitAttributes(const MCSubtargetInfo &SubtargetInfo);
@@ -659,6 +667,33 @@ void RISCVAsmPrinter::emitStartOfAsmFile(Module &M) {
     emitAttributes(SubtargetInfo);
 }
 
+MCSymbol *RISCVAsmPrinter::getLargePICSlotSymbol(MCSymbol *Target) {
+  LargePICSlots.insert(Target);
+  return OutContext.getOrCreateSymbol(Twine(".Lrvlp.") + Target->getName());
+}
+
+// Emit the indirection table for the prototype large PIC model. Each slot
+// holds a symbol address and so takes a dynamic relocation, which is why the
+// table lives in .data.rel.ro rather than beside the code: writable while
+// relocations are applied, read-only afterwards. The pool entries reach it
+// with a full 64-bit displacement, so it may sit arbitrarily far away.
+void RISCVAsmPrinter::emitLargePICSlots() {
+  if (LargePICSlots.empty())
+    return;
+
+  const DataLayout &DL = getDataLayout();
+  OutStreamer->switchSection(getObjFileLowering().getDataRelROSection());
+  OutStreamer->emitValueToAlignment(Align(DL.getPointerSize()));
+
+  for (MCSymbol *Target : LargePICSlots) {
+    OutStreamer->emitLabel(
+        OutContext.getOrCreateSymbol(Twine(".Lrvlp.") + Target->getName()));
+    OutStreamer->emitValue(MCSymbolRefExpr::create(Target, OutContext),
+                           DL.getPointerSize());
+  }
+  LargePICSlots.clear();
+}
+
 void RISCVAsmPrinter::emitEndOfAsmFile(Module &M) {
   RISCVTargetStreamer &RTS = getTargetStreamer();
 
@@ -666,6 +701,7 @@ void RISCVAsmPrinter::emitEndOfAsmFile(Module &M) {
     RTS.finishAttributeSection();
     emitNoteGnuProperty(M);
   }
+  emitLargePICSlots();
   EmitHwasanMemaccessSymbols(M);
 }
 
@@ -1323,6 +1359,13 @@ void RISCVAsmPrinter::emitMachineConstantPoolValue(
     // target's address. A label placed here gives the entry's own address; the
     // difference is a link-time constant, so it takes an ADD64/SUB64 pair
     // rather than a dynamic relocation and the pool can stay read-only.
+    //
+    // For a preemptible target the displacement is to a writable slot holding
+    // its address, since the distance to the symbol itself is not known until
+    // load time.
+    if (RCPV->isIndirect())
+      Expr = MCSymbolRefExpr::create(getLargePICSlotSymbol(MCSym), OutContext);
+
     MCSymbol *Here = OutContext.createTempSymbol();
     OutStreamer->emitLabel(Here);
     Expr = MCBinaryExpr::createSub(
