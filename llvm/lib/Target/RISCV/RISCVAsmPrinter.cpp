@@ -1317,6 +1317,18 @@ void RISCVAsmPrinter::emitMachineConstantPoolValue(
 
   const MCExpr *Expr = MCSymbolRefExpr::create(MCSym, OutContext);
   uint64_t Size = getDataLayout().getTypeAllocSize(RCPV->getType());
+
+  if (RCPV->isPCRelative()) {
+    // Emit the displacement from this entry to the target rather than the
+    // target's address. A label placed here gives the entry's own address; the
+    // difference is a link-time constant, so it takes an ADD64/SUB64 pair
+    // rather than a dynamic relocation and the pool can stay read-only.
+    MCSymbol *Here = OutContext.createTempSymbol();
+    OutStreamer->emitLabel(Here);
+    Expr = MCBinaryExpr::createSub(
+        Expr, MCSymbolRefExpr::create(Here, OutContext), OutContext);
+  }
+
   OutStreamer->emitValue(Expr, Size);
 }
 

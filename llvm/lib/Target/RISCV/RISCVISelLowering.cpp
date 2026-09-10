@@ -19,6 +19,7 @@
 #include "RISCVRegisterInfo.h"
 #include "RISCVSelectionDAGInfo.h"
 #include "RISCVSubtarget.h"
+#include "RISCVTargetMachine.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
@@ -9814,6 +9815,29 @@ static SDValue getLargeGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
       MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
 }
 
+// Prototype large PIC model: the pool entry holds the displacement from itself
+// to the symbol, so the pool needs no dynamic relocation and can stay in a
+// read-only section within auipc range of the code.
+//
+//   auipc/addi -> &entry        (LLA)
+//   ld         -> sym - &entry
+//   add        -> sym
+//
+// This handles non-preemptible symbols only. A preemptible symbol's distance
+// is not a link-time constant, so it needs a writable indirection slot; see
+// the note in getAddr.
+static SDValue getLargePICGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
+                                        EVT Ty, SelectionDAG &DAG) {
+  RISCVConstantPoolValue *CPV =
+      RISCVConstantPoolValue::CreatePCRelative(N->getGlobal());
+  SDValue CPAddr = DAG.getTargetConstantPool(CPV, Ty, Align(8));
+  SDValue EntryAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, CPAddr);
+  SDValue Disp = DAG.getLoad(
+      Ty, DL, DAG.getEntryNode(), EntryAddr,
+      MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
+  return DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+}
+
 static SDValue getLargeExternalSymbol(ExternalSymbolSDNode *N, const SDLoc &DL,
                                       EVT Ty, SelectionDAG &DAG) {
   RISCVConstantPoolValue *CPV =
@@ -9836,6 +9860,24 @@ SDValue RISCVTargetLowering::getAddr(NodeTy *N, SelectionDAG &DAG,
   // is incompatible with existing code models. This also applies to non-pic
   // mode.
   if (isPositionIndependent() || Subtarget.allowTaggedGlobals()) {
+    // Prototype large PIC model. Without this the code model is ignored on
+    // this path entirely and the +/-2GiB sequences below are used whatever was
+    // requested.
+    if (getTargetMachine().getCodeModel() == CodeModel::Large &&
+        isPositionIndependent() && !Subtarget.allowTaggedGlobals() &&
+        riscvEnableLargePIC()) {
+      if (auto *G = dyn_cast<GlobalAddressSDNode>(N)) {
+        if (IsLocal)
+          return getLargePICGlobalAddress(G, DL, Ty, DAG);
+        // Preemptible symbols need a writable indirection slot, which cannot
+        // come from the machine constant pool: getSectionForConstant is handed
+        // a null Constant for machine pool entries and so cannot place two
+        // flavors of entry in two sections.
+        reportFatalUsageError(
+            "prototype large PIC: preemptible symbols are not implemented yet");
+      }
+    }
+
     SDValue Addr = getTargetNode(N, DL, Ty, DAG, 0);
     if (IsLocal && !Subtarget.allowTaggedGlobals())
       // Use PC-relative addressing to access the symbol. This generates the
@@ -26081,9 +26123,23 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
   // split it and then direct call can be matched by PseudoCALL.
   bool CalleeIsLargeExternalSymbol = false;
   if (getTargetMachine().getCodeModel() == CodeModel::Large) {
-    if (auto *S = dyn_cast<GlobalAddressSDNode>(Callee))
-      Callee = getLargeGlobalAddress(S, DL, PtrVT, DAG);
-    else if (auto *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
+    // Under the prototype large PIC model a call target is materialized the
+    // same way as any other address: the absolute pool entry used below would
+    // need a dynamic relocation in .text.
+    bool LargePIC = isPositionIndependent() && riscvEnableLargePIC();
+    if (auto *S = dyn_cast<GlobalAddressSDNode>(Callee)) {
+      if (LargePIC) {
+        if (!getTargetMachine().shouldAssumeDSOLocal(S->getGlobal()))
+          reportFatalUsageError("prototype large PIC: calls to preemptible "
+                                "symbols are not implemented yet");
+        Callee = getLargePICGlobalAddress(S, DL, PtrVT, DAG);
+      } else {
+        Callee = getLargeGlobalAddress(S, DL, PtrVT, DAG);
+      }
+    } else if (auto *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
+      if (LargePIC)
+        reportFatalUsageError("prototype large PIC: calls to external symbols "
+                              "are not implemented yet");
       Callee = getLargeExternalSymbol(S, DL, PtrVT, DAG);
       CalleeIsLargeExternalSymbol = true;
     }

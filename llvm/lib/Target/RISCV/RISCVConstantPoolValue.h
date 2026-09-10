@@ -28,8 +28,13 @@ class LLVMContext;
 class RISCVConstantPoolValue : public MachineConstantPoolValue {
   const GlobalValue *GV;
   const StringRef S;
+  /// When set, the entry holds the displacement from the entry's own address
+  /// to the target, rather than the target's absolute address. That is a
+  /// link-time constant, so it needs no dynamic relocation and the pool may
+  /// stay in a read-only section. Used by the prototype large PIC model.
+  bool PCRelative = false;
 
-  RISCVConstantPoolValue(Type *Ty, const GlobalValue *GV);
+  RISCVConstantPoolValue(Type *Ty, const GlobalValue *GV, bool PCRelative);
   RISCVConstantPoolValue(LLVMContext &C, StringRef S);
 
 private:
@@ -40,10 +45,12 @@ public:
   ~RISCVConstantPoolValue() override = default;
 
   static RISCVConstantPoolValue *Create(const GlobalValue *GV);
+  static RISCVConstantPoolValue *CreatePCRelative(const GlobalValue *GV);
   static RISCVConstantPoolValue *Create(LLVMContext &C, StringRef S);
 
   bool isGlobalValue() const { return Kind == RISCVCPKind::GlobalValue; }
   bool isExtSymbol() const { return Kind == RISCVCPKind::ExtSymbol; }
+  bool isPCRelative() const { return PCRelative; }
 
   const GlobalValue *getGlobalValue() const { return GV; }
   StringRef getSymbol() const { return S; }

@@ -19,15 +19,22 @@
 
 using namespace llvm;
 
-RISCVConstantPoolValue::RISCVConstantPoolValue(Type *Ty, const GlobalValue *GV)
-    : MachineConstantPoolValue(Ty), GV(GV), Kind(RISCVCPKind::GlobalValue) {}
+RISCVConstantPoolValue::RISCVConstantPoolValue(Type *Ty, const GlobalValue *GV,
+                                               bool PCRelative)
+    : MachineConstantPoolValue(Ty), GV(GV), PCRelative(PCRelative),
+      Kind(RISCVCPKind::GlobalValue) {}
 
 RISCVConstantPoolValue::RISCVConstantPoolValue(LLVMContext &C, StringRef S)
     : MachineConstantPoolValue(Type::getInt64Ty(C)), S(S),
       Kind(RISCVCPKind::ExtSymbol) {}
 
 RISCVConstantPoolValue *RISCVConstantPoolValue::Create(const GlobalValue *GV) {
-  return new RISCVConstantPoolValue(GV->getType(), GV);
+  return new RISCVConstantPoolValue(GV->getType(), GV, /*PCRelative=*/false);
+}
+
+RISCVConstantPoolValue *
+RISCVConstantPoolValue::CreatePCRelative(const GlobalValue *GV) {
+  return new RISCVConstantPoolValue(GV->getType(), GV, /*PCRelative=*/true);
 }
 
 RISCVConstantPoolValue *RISCVConstantPoolValue::Create(LLVMContext &C,
@@ -52,6 +59,7 @@ int RISCVConstantPoolValue::getExistingMachineCPValue(MachineConstantPool *CP,
 }
 
 void RISCVConstantPoolValue::addSelectionDAGCSEId(FoldingSetNodeID &ID) {
+  ID.AddBoolean(PCRelative);
   if (isGlobalValue())
     ID.AddPointer(GV);
   else {
@@ -70,6 +78,10 @@ void RISCVConstantPoolValue::print(raw_ostream &O) const {
 }
 
 bool RISCVConstantPoolValue::equals(const RISCVConstantPoolValue *A) const {
+  // The two flavors hold different values for the same symbol, so an absolute
+  // entry must never be reused for a PC-relative one or vice versa.
+  if (PCRelative != A->PCRelative)
+    return false;
   if (isGlobalValue() && A->isGlobalValue())
     return GV == A->GV;
   if (isExtSymbol() && A->isExtSymbol())

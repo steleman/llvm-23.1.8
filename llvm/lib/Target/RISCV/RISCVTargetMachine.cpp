@@ -155,6 +155,16 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVPromoteConstantPass(*PR);
 }
 
+/// Prototype of the position-independent large code model proposed against
+/// riscv-elf-psabi-doc#388. The sequences are not part of any ratified ABI, so
+/// this is off by default and objects built with it interoperate with nothing.
+static cl::opt<bool> EnableLargePIC(
+    "riscv-large-pic", cl::Hidden, cl::init(false),
+    cl::desc("Prototype: allow the large code model with position-independent "
+             "code (unratified ABI, non-interoperable)"));
+
+bool llvm::riscvEnableLargePIC() { return EnableLargePIC; }
+
 static Reloc::Model getEffectiveRelocModel(const Triple &TT,
                                            std::optional<Reloc::Model> RM) {
   if (TT.isOSBinFormatMachO())
@@ -178,7 +188,7 @@ static CodeModel::Model
 getEffectiveRISCVCodeModel(std::optional<CodeModel::Model> CM,
                            Reloc::Model RM) {
   CodeModel::Model Model = getEffectiveCodeModel(CM, CodeModel::Small);
-  if (Model == CodeModel::Large && RM == Reloc::PIC_)
+  if (Model == CodeModel::Large && RM == Reloc::PIC_ && !EnableLargePIC)
     reportFatalUsageError(
         "the large code model is not supported with position-independent code");
   return Model;
