@@ -44,6 +44,11 @@ public:
     /// for preemptible symbols, whose distance is not a link-time constant;
     /// the slot takes the dynamic relocation instead.
     PCRelIndirect,
+    /// The displacement to the start of the function's slot table. One entry
+    /// per function bootstraps the table base; each slot is then reached as a
+    /// fixed offset from it, so the bootstrap is paid once rather than per
+    /// symbol. The symbol name holds the table's label.
+    PCRelTable,
   };
 
 private:
@@ -65,6 +70,8 @@ public:
   CreatePCRelativeIndirect(const GlobalValue *GV);
   static RISCVConstantPoolValue *CreatePCRelativeIndirect(LLVMContext &C,
                                                           StringRef S);
+  static RISCVConstantPoolValue *CreatePCRelativeTable(LLVMContext &C,
+                                                       StringRef TableSym);
   static RISCVConstantPoolValue *Create(LLVMContext &C, StringRef S);
 
   bool isGlobalValue() const { return Kind == RISCVCPKind::GlobalValue; }
@@ -72,6 +79,7 @@ public:
   Form getForm() const { return EntryForm; }
   bool isPCRelative() const { return EntryForm != Form::Absolute; }
   bool isIndirect() const { return EntryForm == Form::PCRelIndirect; }
+  bool isTable() const { return EntryForm == Form::PCRelTable; }
 
   const GlobalValue *getGlobalValue() const { return GV; }
   StringRef getSymbol() const { return S; }

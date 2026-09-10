@@ -9826,47 +9826,64 @@ static SDValue getLargeGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
 // This handles non-preemptible symbols only. A preemptible symbol's distance
 // is not a link-time constant, so it needs a writable indirection slot; see
 // the note in getAddr.
-static SDValue getLargePICGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
-                                        EVT Ty, SelectionDAG &DAG,
-                                        bool Indirect) {
+// Address of this function's indirection table. One pool entry bootstraps it,
+// so the cost is paid once per function rather than per symbol; the sequence
+// is loop-invariant and hoists.
+static SDValue getLargePICTableBase(const SDLoc &DL, EVT Ty,
+                                    SelectionDAG &DAG) {
   MachineFunction &MF = DAG.getMachineFunction();
-  RISCVConstantPoolValue *CPV =
-      Indirect
-          ? RISCVConstantPoolValue::CreatePCRelativeIndirect(N->getGlobal())
-          : RISCVConstantPoolValue::CreatePCRelative(N->getGlobal());
+  MCSymbol *Table = getLargePICTableSymbol(MF, MF.getContext());
+  RISCVConstantPoolValue *CPV = RISCVConstantPoolValue::CreatePCRelativeTable(
+      *DAG.getContext(), Table->getName());
   SDValue CPAddr = DAG.getTargetConstantPool(CPV, Ty, Align(8));
   SDValue EntryAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, CPAddr);
   SDValue Disp = DAG.getLoad(Ty, DL, DAG.getEntryNode(), EntryAddr,
                              MachinePointerInfo::getConstantPool(MF));
-  SDValue Addr = DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
-  if (!Indirect)
-    return Addr;
+  return DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+}
 
-  // Addr is the slot; one more load yields the symbol's address. The slot is
-  // written once at load time and read-only thereafter, so the load is
-  // invariant, as it is for a GOT entry.
+// Load a preemptible target's address out of this function's table.
+static SDValue getLargePICIndirect(MCSymbol *Target, const SDLoc &DL, EVT Ty,
+                                   SelectionDAG &DAG) {
+  MachineFunction &MF = DAG.getMachineFunction();
+  unsigned Idx =
+      MF.getInfo<RISCVMachineFunctionInfo>()->getOrCreateLargePICSlot(Target);
+  SDValue Base = getLargePICTableBase(DL, Ty, DAG);
+  SDValue Addr = DAG.getNode(ISD::ADD, DL, Ty, Base,
+                             DAG.getConstant(Idx * Ty.getStoreSize(), DL, Ty));
+  // The slot is written once at load time and read-only thereafter, so the
+  // load is invariant, as it is for a GOT entry.
   return DAG.getLoad(Ty, DL, DAG.getEntryNode(), Addr,
                      MachinePointerInfo::getGOT(MF), MaybeAlign(),
                      MachineMemOperand::MODereferenceable |
                          MachineMemOperand::MOInvariant);
 }
 
-static SDValue getLargePICExternalSymbol(ExternalSymbolSDNode *N,
-                                         const SDLoc &DL, EVT Ty,
-                                         SelectionDAG &DAG) {
+// A non-preemptible target's displacement is a link-time constant and is held
+// directly in the pool entry, so it needs no slot and no dynamic relocation.
+static SDValue getLargePICGlobalAddress(GlobalAddressSDNode *N, const SDLoc &DL,
+                                        EVT Ty, SelectionDAG &DAG,
+                                        bool Indirect) {
   MachineFunction &MF = DAG.getMachineFunction();
+  if (Indirect)
+    return getLargePICIndirect(MF.getTarget().getSymbol(N->getGlobal()), DL, Ty,
+                               DAG);
+
   RISCVConstantPoolValue *CPV =
-      RISCVConstantPoolValue::CreatePCRelativeIndirect(*DAG.getContext(),
-                                                       N->getSymbol());
+      RISCVConstantPoolValue::CreatePCRelative(N->getGlobal());
   SDValue CPAddr = DAG.getTargetConstantPool(CPV, Ty, Align(8));
   SDValue EntryAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, CPAddr);
   SDValue Disp = DAG.getLoad(Ty, DL, DAG.getEntryNode(), EntryAddr,
                              MachinePointerInfo::getConstantPool(MF));
-  SDValue Slot = DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
-  return DAG.getLoad(Ty, DL, DAG.getEntryNode(), Slot,
-                     MachinePointerInfo::getGOT(MF), MaybeAlign(),
-                     MachineMemOperand::MODereferenceable |
-                         MachineMemOperand::MOInvariant);
+  return DAG.getNode(ISD::ADD, DL, Ty, EntryAddr, Disp);
+}
+
+static SDValue getLargePICExternalSymbol(ExternalSymbolSDNode *N,
+                                         const SDLoc &DL, EVT Ty,
+                                         SelectionDAG &DAG) {
+  MachineFunction &MF = DAG.getMachineFunction();
+  return getLargePICIndirect(MF.getContext().getOrCreateSymbol(N->getSymbol()),
+                             DL, Ty, DAG);
 }
 
 static SDValue getLargeExternalSymbol(ExternalSymbolSDNode *N, const SDLoc &DL,

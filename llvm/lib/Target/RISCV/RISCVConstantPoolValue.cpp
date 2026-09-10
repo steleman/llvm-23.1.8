@@ -53,6 +53,12 @@ RISCVConstantPoolValue::CreatePCRelativeIndirect(LLVMContext &C, StringRef S) {
   return new RISCVConstantPoolValue(C, S, Form::PCRelIndirect);
 }
 
+RISCVConstantPoolValue *
+RISCVConstantPoolValue::CreatePCRelativeTable(LLVMContext &C,
+                                              StringRef TableSym) {
+  return new RISCVConstantPoolValue(C, TableSym, Form::PCRelTable);
+}
+
 int RISCVConstantPoolValue::getExistingMachineCPValue(MachineConstantPool *CP,
                                                       Align Alignment) {
   const std::vector<MachineConstantPoolEntry> &Constants = CP->getConstants();
