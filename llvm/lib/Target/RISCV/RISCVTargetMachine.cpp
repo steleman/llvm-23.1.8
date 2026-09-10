@@ -163,6 +163,27 @@ static Reloc::Model getEffectiveRelocModel(const Triple &TT,
   return RM.value_or(Reloc::Static);
 }
 
+// The large code model is not usable as position-independent code. Its literal
+// pool entries hold absolute addresses, so under PIC they would need dynamic
+// relocations, which cannot live in the .text section the pool is emitted into
+// -- and a writable section may be further than the 2GiB that reaching the
+// pool with auipc allows. The psABI states the restriction directly: "Large
+// code model is disallowed to be used with PIC code model."
+//
+// Diagnose it here. Lowering would otherwise take the position-independent
+// path in RISCVTargetLowering::getAddr, which returns before the code model is
+// ever consulted, silently producing the same +/-2GiB sequences as the medium
+// model and quietly ignoring the requested model.
+static CodeModel::Model
+getEffectiveRISCVCodeModel(std::optional<CodeModel::Model> CM,
+                           Reloc::Model RM) {
+  CodeModel::Model Model = getEffectiveCodeModel(CM, CodeModel::Small);
+  if (Model == CodeModel::Large && RM == Reloc::PIC_)
+    reportFatalUsageError(
+        "the large code model is not supported with position-independent code");
+  return Model;
+}
+
 static std::unique_ptr<TargetLoweringObjectFile> createTLOF(const Triple &TT) {
   if (TT.isOSBinFormatMachO())
     return std::make_unique<RISCVMachOTargetObjectFile>();
@@ -178,7 +199,7 @@ RISCVTargetMachine::RISCVTargetMachine(const Target &T, const Triple &TT,
     : CodeGenTargetMachineImpl(
           T, TT.computeDataLayout(Options.MCOptions.getABIName()), TT, CPU, FS,
           Options, getEffectiveRelocModel(TT, RM),
-          getEffectiveCodeModel(CM, CodeModel::Small), OL),
+          getEffectiveRISCVCodeModel(CM, getEffectiveRelocModel(TT, RM)), OL),
       TLOF(createTLOF(TT)) {
   initAsmInfo();
 
