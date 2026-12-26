@@ -141,6 +141,11 @@ AArch64::AArch64(Ctx &ctx) : TargetInfo(ctx) {
   pltHeaderSize = 32;
   pltEntrySize = 16;
   ipltEntrySize = 16;
+  if (ctx.arg.zLargePlt) {
+    pltHeaderSize = 48;
+    pltEntrySize = 32;
+    ipltEntrySize = 32;
+  }
   defaultMaxPageSize = 65536;
 
   // Align to the 2 MiB page size (known as a superpage or huge page).
@@ -539,7 +544,76 @@ void AArch64::writeIgotPlt(uint8_t *buf, const Symbol &s) const {
     write64(ctx, buf, s.getVA(ctx));
 }
 
+// The large PLT, selected with -z large-plt.
+//
+// The default PLT reaches .got.plt with ADRP, which limits the distance
+// between .plt and .got.plt to 4GiB. The large code model allows a layout
+// where they are further apart, so these entries compute the address of the
+// .got.plt slot from a full 64-bit PC-relative displacement instead:
+//
+//   adr  x16, .
+//   movz x17, #(disp >> 48) & 0xffff, lsl #48
+//   movk x17, #(disp >> 32) & 0xffff, lsl #32
+//   movk x17, #(disp >> 16) & 0xffff, lsl #16
+//   movk x17, #disp & 0xffff          // disp = &.got.plt[n] - address of adr
+//   add  x16, x16, x17                // x16 = &.got.plt[n]
+//   ldr  x17, [x16]
+//
+// A two's complement displacement needs no MOVN. The contract with the
+// dynamic loader's lazy resolver is the one the default PLT has: a PLT entry
+// jumps with the address of its .got.plt slot in x16, and the PLT header
+// enters the resolver with that address and x30 on the stack and
+// &.got.plt[2] in x16. Only x16 and x17 are used, and there is no data in
+// the PLT, so it is compatible with --execute-only. The layout is the one
+// GNU ld and gold generate for the same option.
+constexpr size_t largePltAddrSize = 28;
+
+// Write the sequence above at buf, which will be at address pc, for the
+// .got.plt slot at address gotPltEntryAddr.
+static void writeLargePltAddr(uint8_t *buf, uint64_t gotPltEntryAddr,
+                              uint64_t pc) {
+  uint64_t disp = gotPltEntryAddr - pc;
+  // adr x16, .
+  write32le(buf, 0x10000010);
+  // movz x17, #disp[63:48], lsl #48; movk for the other three chunks.
+  write32le(buf + 4, 0xd2e00011 | ((disp >> 48) & 0xffff) << 5);
+  write32le(buf + 8, 0xf2c00011 | ((disp >> 32) & 0xffff) << 5);
+  write32le(buf + 12, 0xf2a00011 | ((disp >> 16) & 0xffff) << 5);
+  write32le(buf + 16, 0xf2800011 | (disp & 0xffff) << 5);
+  // add x16, x16, x17
+  write32le(buf + 20, 0x8b110210);
+  // ldr x17, [x16]
+  write32le(buf + 24, 0xf9400211);
+}
+
+// Write the large PLT header, without a BTI, at buf, which will be at
+// address plt: 9 instructions.
+static void writeLargePltHeader(Ctx &ctx, uint8_t *buf, uint64_t plt) {
+  write32le(buf, 0xa9bf7bf0); // stp x16, x30, [sp,#-16]!
+  writeLargePltAddr(buf + 4, ctx.in.gotPlt->getVA() + 16, plt + 4);
+  write32le(buf + 4 + largePltAddrSize, 0xd61f0220); // br x17
+}
+
+// The default PLT cannot reach a .got.plt that is more than 4GiB away.
+// Explain what to do about it instead of reporting an out of range
+// relocation that the user did not write. Returns true if in range.
+static bool checkPltGotPltRange(Ctx &ctx, uint64_t got, uint64_t plt) {
+  if (isInt<33>(int64_t(getAArch64Page(got) - getAArch64Page(plt))))
+    return true;
+  Err(ctx) << ".got.plt is more than 4GiB away from .plt; PLT entries cannot "
+              "reach it (use -z large-plt)";
+  return false;
+}
+
 void AArch64::writePltHeader(uint8_t *buf) const {
+  if (ctx.arg.zLargePlt) {
+    const uint8_t nopData[] = {0x1f, 0x20, 0x03, 0xd5}; // nop
+    writeLargePltHeader(ctx, buf, ctx.in.plt->getVA());
+    for (size_t i = 36; i != pltHeaderSize; i += 4)
+      memcpy(buf + i, nopData, sizeof(nopData));
+    return;
+  }
+
   const uint8_t pltData[] = {
       0xf0, 0x7b, 0xbf, 0xa9, // stp    x16, x30, [sp,#-16]!
       0x10, 0x00, 0x00, 0x90, // adrp   x16, Page(&(.got.plt[2]))
@@ -554,6 +628,8 @@ void AArch64::writePltHeader(uint8_t *buf) const {
 
   uint64_t got = ctx.in.gotPlt->getVA();
   uint64_t plt = ctx.in.plt->getVA();
+  if (!checkPltGotPltRange(ctx, got + 16, plt + 4))
+    return;
   relocateNoSym(buf + 4, R_AARCH64_ADR_PREL_PG_HI21,
                 getAArch64Page(got + 16) - getAArch64Page(plt + 4));
   relocateNoSym(buf + 8, R_AARCH64_LDST64_ABS_LO12_NC, got + 16);
@@ -562,6 +638,12 @@ void AArch64::writePltHeader(uint8_t *buf) const {
 
 void AArch64::writePlt(uint8_t *buf, const Symbol &sym,
                        uint64_t pltEntryAddr) const {
+  if (ctx.arg.zLargePlt) {
+    writeLargePltAddr(buf, sym.getGotPltVA(ctx), pltEntryAddr);
+    write32le(buf + largePltAddrSize, 0xd61f0220); // br x17
+    return;
+  }
+
   const uint8_t inst[] = {
       0x10, 0x00, 0x00, 0x90, // adrp x16, Page(&(.got.plt[n]))
       0x11, 0x02, 0x40, 0xf9, // ldr  x17, [x16, Offset(&(.got.plt[n]))]
@@ -1310,6 +1392,11 @@ AArch64BtiPac::AArch64BtiPac(Ctx &ctx) : AArch64(ctx) {
   if (btiHeader || (pacEntryKind != PEK_NoAuth)) {
     pltEntrySize = 24;
     ipltEntrySize = 24;
+    // The large PLT entry is 7 instructions before the branch, not 3.
+    if (ctx.arg.zLargePlt) {
+      pltEntrySize = 40;
+      ipltEntrySize = 40;
+    }
   }
 }
 
@@ -1336,7 +1423,16 @@ void AArch64BtiPac::writePltHeader(uint8_t *buf) const {
     buf += sizeof(btiData);
     plt += sizeof(btiData);
   }
+  if (ctx.arg.zLargePlt) {
+    // [btiData] stp addr br nopData...
+    writeLargePltHeader(ctx, buf, plt);
+    for (size_t i = 36; i != pltHeaderSize - (btiHeader ? 4 : 0); i += 4)
+      memcpy(buf + i, nopData, sizeof(nopData));
+    return;
+  }
   memcpy(buf, pltData, sizeof(pltData));
+  if (!checkPltGotPltRange(ctx, got + 16, plt + 4))
+    return;
 
   relocateNoSym(buf + 4, R_AARCH64_ADR_PREL_PG_HI21,
                 getAArch64Page(got + 16) - getAArch64Page(plt + 4));
@@ -1385,21 +1481,29 @@ void AArch64BtiPac::writePlt(uint8_t *buf, const Symbol &sym,
   }
 
   uint64_t gotPltEntryAddr = sym.getGotPltVA(ctx);
-  memcpy(buf, addrInst, sizeof(addrInst));
-  relocateNoSym(buf, R_AARCH64_ADR_PREL_PG_HI21,
-                getAArch64Page(gotPltEntryAddr) - getAArch64Page(pltEntryAddr));
-  relocateNoSym(buf + 4, R_AARCH64_LDST64_ABS_LO12_NC, gotPltEntryAddr);
-  relocateNoSym(buf + 8, R_AARCH64_ADD_ABS_LO12_NC, gotPltEntryAddr);
+  size_t addrSize = sizeof(addrInst);
+  if (ctx.arg.zLargePlt) {
+    // Both forms leave &(.got.plt[n]) in x16 and its contents in x17, which
+    // is what the authenticated branches need.
+    writeLargePltAddr(buf, gotPltEntryAddr, pltEntryAddr);
+    addrSize = largePltAddrSize;
+  } else {
+    memcpy(buf, addrInst, sizeof(addrInst));
+    relocateNoSym(buf, R_AARCH64_ADR_PREL_PG_HI21,
+                  getAArch64Page(gotPltEntryAddr) -
+                      getAArch64Page(pltEntryAddr));
+    relocateNoSym(buf + 4, R_AARCH64_LDST64_ABS_LO12_NC, gotPltEntryAddr);
+    relocateNoSym(buf + 8, R_AARCH64_ADD_ABS_LO12_NC, gotPltEntryAddr);
+  }
 
   if (pacEntryKind != PEK_NoAuth)
-    memcpy(buf + sizeof(addrInst),
-           pacEntryKind == PEK_AuthHint ? pacHintBr : pacBr,
+    memcpy(buf + addrSize, pacEntryKind == PEK_AuthHint ? pacHintBr : pacBr,
            sizeof(pacEntryKind == PEK_AuthHint ? pacHintBr : pacBr));
   else
-    memcpy(buf + sizeof(addrInst), stdBr, sizeof(stdBr));
+    memcpy(buf + addrSize, stdBr, sizeof(stdBr));
   if (!hasBti)
     // We didn't add the BTI c instruction so round out size with NOP.
-    memcpy(buf + sizeof(addrInst) + sizeof(stdBr), nopData, sizeof(nopData));
+    memcpy(buf + addrSize + sizeof(stdBr), nopData, sizeof(nopData));
 }
 
 template <class ELFT>

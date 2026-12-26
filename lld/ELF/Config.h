@@ -440,6 +440,7 @@ struct Config {
   bool zInterpose;
   bool zKeepDataSectionPrefix;
   bool zKeepTextSectionPrefix;
+  bool zLargePlt;
   bool zLrodataAfterBss;
   bool zNoBtCfi;
   bool zNodefaultlib;

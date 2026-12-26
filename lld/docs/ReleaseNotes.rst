@@ -119,6 +119,10 @@ ELF Improvements
   all-or-nothing, avoiding invalid relaxation when a branch target sits
   between the ``adrp`` and ``ldr`` of a pair.
   (`#208396 <https://github.com/llvm/llvm-project/pull/208396>`_)
+* For AArch64, added ``-z large-plt``: PLT entries that reach ``.got.plt``
+  at any distance, with a 64-bit PC-relative displacement instead of
+  ``adrp``, for large code model layouts that place more than 4GiB between
+  ``.plt`` and ``.got.plt``.
 * For AArch64, a redundant local-exec TLS ``add`` with a zero high-12-bits
   immediate is now relaxed to a ``nop``.
   (`#204286 <https://github.com/llvm/llvm-project/pull/204286>`_)

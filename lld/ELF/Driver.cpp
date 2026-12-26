@@ -351,6 +351,8 @@ static void checkOptions(Ctx &ctx) {
       ErrAlways(ctx) << "--fix-cortex-a53-843419 is only supported on AArch64";
     if (ctx.arg.zPacPlt)
       ErrAlways(ctx) << "-z pac-plt only supported on AArch64";
+    if (ctx.arg.zLargePlt)
+      ErrAlways(ctx) << "-z large-plt only supported on AArch64";
     if (ctx.arg.zForceBti)
       ErrAlways(ctx) << "-z force-bti only supported on AArch64";
     if (ctx.arg.zBtiReport != ReportPolicy::None)
@@ -1670,6 +1672,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.zNodefaultlib = hasZOption(args, "nodefaultlib");
   ctx.arg.zNodelete = hasZOption(args, "nodelete");
   ctx.arg.zNodlopen = hasZOption(args, "nodlopen");
+  ctx.arg.zLargePlt = getZFlag(args, "large-plt", "nolarge-plt", false);
   ctx.arg.zNow = getZFlag(args, "now", "lazy", false);
   ctx.arg.zOrigin = hasZOption(args, "origin");
   ctx.arg.zPacPlt = getZFlag(args, "pac-plt", "nopac-plt", false);

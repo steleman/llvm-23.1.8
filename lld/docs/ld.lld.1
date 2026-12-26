@@ -939,6 +939,19 @@ flag to indicate that the object requires
 $ORIGIN
 processing.
 .Pp
+.It Cm large-plt
+AArch64 only, generate PLT entries that compute the address of their
+.Li .got.plt
+slot from a 64-bit PC-relative displacement, built with MOVZ and MOVK,
+instead of with ADRP.
+The default PLT entries only reach a
+.Li .got.plt
+that is within 4GiB of
+.Li .plt ;
+the large code model allows a layout where it is further away.
+PLT entries are 32 bytes instead of 16 (40 instead of 24 with BTI or
+pointer authentication) and the PLT header is 48 bytes instead of 32.
+.Pp
 .It Cm pac-plt
 AArch64 only, use pointer authentication in PLT.
 .Pp
