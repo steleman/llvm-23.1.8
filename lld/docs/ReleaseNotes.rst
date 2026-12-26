@@ -123,6 +123,9 @@ ELF Improvements
   at any distance, with a 64-bit PC-relative displacement instead of
   ``adrp``, for large code model layouts that place more than 4GiB between
   ``.plt`` and ``.got.plt``.
+* For AArch64, position-independent range extension thunks now reach a
+  destination that is more than 4GiB away, which the large code model
+  allows, with a 64-bit PC-relative displacement instead of ``adrp``.
 * For AArch64, a redundant local-exec TLS ``add`` with a zero high-12-bits
   immediate is now relaxed to a ``nop``.
   (`#204286 <https://github.com/llvm/llvm-project/pull/204286>`_)

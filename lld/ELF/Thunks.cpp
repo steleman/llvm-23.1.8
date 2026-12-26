@@ -104,16 +104,29 @@ private:
   void writeLong(uint8_t *buf) override;
 };
 
+// AArch64 position independent long range Thunks. The destination is reached
+// with ADRP when it is within 4GiB, which is always the case for the small
+// code model, and with a 64-bit PC-relative displacement otherwise, which the
+// large code model needs. Like the short Thunk, the choice is made while
+// addresses are assigned and only ever goes from the smaller form to the
+// larger one, so that the number of passes is bounded.
 class AArch64ADRPThunk final : public AArch64Thunk {
 public:
   AArch64ADRPThunk(Ctx &ctx, Symbol &dest, int64_t addend,
                    bool mayNeedLandingPad)
       : AArch64Thunk(ctx, dest, addend, mayNeedLandingPad) {}
-  uint32_t size() override { return getMayUseShortThunk() ? 4 : 12; }
+  uint32_t size() override {
+    if (getMayUseShortThunk())
+      return 4;
+    return getMayUseADRP() ? 12 : 28;
+  }
   void addSymbols(ThunkSection &isec) override;
 
 private:
   void writeLong(uint8_t *buf) override;
+  uint64_t getLongDestVA();
+  bool getMayUseADRP();
+  bool mayUseADRP = true;
 };
 
 // AArch64 BTI Landing Pad
@@ -723,24 +736,54 @@ void AArch64ABSXOLongThunk::addSymbols(ThunkSection &sec) {
   addSymbol("$x", STT_NOTYPE, 0, sec);
 }
 
-// This Thunk has a maximum range of 4Gb, this is sufficient for all programs
-// using the small code model, including pc-relative ones. At time of writing
-// clang and gcc do not support the large code model for position independent
-// code so it is safe to use this for position independent thunks without
-// worrying about the destination being more than 4Gb away.
+// The destination of the long forms. If mayNeedLandingPad is true then it is
+// an AArch64BTILandingPadThunk that defines landingPad, once that has been
+// created.
+uint64_t AArch64ADRPThunk::getLongDestVA() {
+  return mayNeedLandingPad && landingPad
+             ? landingPad->getVA(ctx, 0)
+             : getAArch64ThunkDestVA(ctx, destination, addend);
+}
+
+bool AArch64ADRPThunk::getMayUseADRP() {
+  if (!mayUseADRP)
+    return false;
+  uint64_t s = getLongDestVA();
+  uint64_t p = getThunkTargetSym()->getVA(ctx);
+  mayUseADRP = isInt<33>(int64_t(getAArch64Page(s) - getAArch64Page(p)));
+  return mayUseADRP;
+}
+
+// The ADRP form has a maximum range of 4GiB, which is sufficient for all
+// programs using the small code model, including pc-relative ones. The large
+// code model for position independent code may place the destination further
+// away. The second form then adds a 64-bit displacement to the address of the
+// Thunk; a two's complement displacement needs no MOVN. It uses x17 as well
+// as x16, which the procedure call standard permits for a veneer, and has no
+// literal, so it is compatible with execute-only sections.
 void AArch64ADRPThunk::writeLong(uint8_t *buf) {
+  // if mayNeedLandingPad is true then destination is an
+  // AArch64BTILandingPadThunk that defines landingPad.
+  assert(!mayNeedLandingPad || landingPad != nullptr);
+  uint64_t s = getLongDestVA();
+  uint64_t p = getThunkTargetSym()->getVA(ctx);
+  if (!getMayUseADRP()) {
+    uint64_t disp = s - p;
+    write32(ctx, buf, 0x10000010); // adr  x16, .
+    // movz x17, #disp[63:48], lsl #48; movk for the other three chunks.
+    write32(ctx, buf + 4, 0xd2e00011 | ((disp >> 48) & 0xffff) << 5);
+    write32(ctx, buf + 8, 0xf2c00011 | ((disp >> 32) & 0xffff) << 5);
+    write32(ctx, buf + 12, 0xf2a00011 | ((disp >> 16) & 0xffff) << 5);
+    write32(ctx, buf + 16, 0xf2800011 | (disp & 0xffff) << 5);
+    write32(ctx, buf + 20, 0x8b110210); // add  x16, x16, x17
+    write32(ctx, buf + 24, 0xd61f0200); // br   x16
+    return;
+  }
   const uint8_t data[] = {
       0x10, 0x00, 0x00, 0x90, // adrp x16, Dest R_AARCH64_ADR_PREL_PG_HI21(Dest)
       0x10, 0x02, 0x00, 0x91, // add  x16, x16, R_AARCH64_ADD_ABS_LO12_NC(Dest)
       0x00, 0x02, 0x1f, 0xd6, // br   x16
   };
-  // if mayNeedLandingPad is true then destination is an
-  // AArch64BTILandingPadThunk that defines landingPad.
-  assert(!mayNeedLandingPad || landingPad != nullptr);
-  uint64_t s = mayNeedLandingPad
-                   ? landingPad->getVA(ctx, 0)
-                   : getAArch64ThunkDestVA(ctx, destination, addend);
-  uint64_t p = getThunkTargetSym()->getVA(ctx);
   memcpy(buf, data, sizeof(data));
   ctx.target->relocateNoSym(buf, R_AARCH64_ADR_PREL_PG_HI21,
                             getAArch64Page(s) - getAArch64Page(p));
