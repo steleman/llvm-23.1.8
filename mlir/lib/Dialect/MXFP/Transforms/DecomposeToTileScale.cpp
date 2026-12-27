@@ -115,15 +115,17 @@ struct Builder {
   }
   void free(Value memref) { memref::DeallocOp::create(b, loc, memref); }
 
-  /// The contiguous bytes of `buffer` as rows x cols.
-  Value view(Value buffer, Value rows, Value cols) {
+  /// The contiguous bytes of `buffer` as rows x cols, from byte `offset`
+  /// if one is given.
+  Value view(Value buffer, Value rows, Value cols, Value offset = Value()) {
     auto fold = [&](Value extent) -> OpFoldResult {
       if (std::optional<int64_t> known = getConstantIntValue(extent))
         return b.getIndexAttr(*known);
       return extent;
     };
     return memref::ReinterpretCastOp::create(
-        b, loc, buffer, OpFoldResult(b.getIndexAttr(0)),
+        b, loc, buffer,
+        offset ? OpFoldResult(offset) : OpFoldResult(b.getIndexAttr(0)),
         ArrayRef<OpFoldResult>{fold(rows), fold(cols)},
         ArrayRef<OpFoldResult>{fold(cols), OpFoldResult(b.getIndexAttr(1))});
   }
@@ -276,16 +278,125 @@ bool decompose(DequantizeOp op) {
   return true;
 }
 
+/// A matrix, or one row of it, as the product takes it.
+struct Factor {
+  Value data, factors;
+  tilescale::ElementFormat element;
+  DenseI64ArrayAttr tile;
+};
+
+/// The number of columns of the matrix that `pack` forms.
+Value colsOf(Builder &b, PackOp pack) {
+  MatrixType type = pack.getResult().getType();
+  if (!ShapedType::isDynamic(type.getCols()))
+    return b.index(type.getCols());
+  return pack.getDynamicSizes()[ShapedType::isDynamic(type.getRows()) ? 1 : 0];
+}
+
+/// Views `rows` rows of the matrix from row `first` (the first if null),
+/// and makes the factors of their blocks.
+Factor factorOf(Builder &b, PackOp pack, Value rows, Value cols, Value first,
+                SmallVectorImpl<Value> &temporaries) {
+  OpBuilder &ob = b.b;
+  Recipe r = recipeOf(pack.getResult().getType().getFormat());
+  auto from = [&](Value perRow) -> Value {
+    return first ? arith::MulIOp::create(ob, b.loc, first, perRow).getResult()
+                 : Value();
+  };
+  Value rowBytes = b.bytesPerRow(r, cols);
+  Factor f;
+  f.element = r.element;
+  f.data = b.view(pack.getData(), rows, rowBytes, from(rowBytes));
+  if (r.scale) {
+    Value rowScales = b.tiles(cols, r.block);
+    Value scales = b.view(pack.getScales(), rows, rowScales, from(rowScales));
+    f.factors = b.alloc(ob.getF32Type(), rows, rowScales);
+    tilescale::DecodeScalesOp::create(
+        ob, b.loc, scales, f.factors, *r.scale,
+        r.hasGlobalScale ? pack.getGlobal() : Value(), /*reciprocal=*/false);
+    f.tile = ob.getDenseI64ArrayAttr({1, r.block});
+  } else {
+    f.factors = b.single(pack.getGlobal());
+    f.tile = ob.getDenseI64ArrayAttr({0, 0});
+  }
+  temporaries.push_back(f.factors);
+  return f;
+}
+
+/// The elements whose products are summed before the scales are applied:
+/// the block, except that blocks of 128 and matrices without blocks are
+/// taken 32 at a time, as all the other formats of 8-bit elements are.
+int64_t groupOf(MatrixType type) { return type.getBlockSize() == 16 ? 16 : 32; }
+
+bool decompose(MatmulTransposedOp op) {
+  auto lhsPack = op.getLhs().getDefiningOp<PackOp>();
+  auto rhsPack = op.getRhs().getDefiningOp<PackOp>();
+  if (!lhsPack || !rhsPack || !isPlain(lhsPack.getData()) ||
+      !isPlain(lhsPack.getScales()) || !isPlain(rhsPack.getData()) ||
+      !isPlain(rhsPack.getScales()))
+    return false;
+  OpBuilder ob(op);
+  Builder b{ob, op.getLoc()};
+  Value dst = op.getDst();
+  Value cols = colsOf(b, lhsPack);
+  SmallVector<Value> temporaries;
+  Factor lhs = factorOf(b, lhsPack, b.dim(dst, 0), cols, Value(), temporaries);
+  Factor rhs = factorOf(b, rhsPack, b.dim(dst, 1), cols, Value(), temporaries);
+  tilescale::MatmulTransposedOp::create(
+      ob, op.getLoc(), lhs.data, lhs.factors, rhs.data, rhs.factors, dst, cols,
+      lhs.element, rhs.element, lhs.tile, rhs.tile,
+      groupOf(op.getLhs().getType()));
+  for (Value temporary : temporaries)
+    b.free(temporary);
+  op.erase();
+  return true;
+}
+
+bool decompose(DotOp op) {
+  auto lhsPack = op.getLhs().getDefiningOp<PackOp>();
+  auto rhsPack = op.getRhs().getDefiningOp<PackOp>();
+  if (!lhsPack || !rhsPack || !isPlain(lhsPack.getData()) ||
+      !isPlain(lhsPack.getScales()) || !isPlain(rhsPack.getData()) ||
+      !isPlain(rhsPack.getScales()))
+    return false;
+  // The product of the two rows, as matrices of one row.
+  OpBuilder ob(op);
+  Builder b{ob, op.getLoc()};
+  Location loc = op.getLoc();
+  Value cols = colsOf(b, lhsPack), one = b.index(1), zero = b.index(0);
+  SmallVector<Value> temporaries;
+  Factor lhs = factorOf(b, lhsPack, one, cols, op.getLhsRow(), temporaries);
+  Factor rhs = factorOf(b, rhsPack, one, cols, op.getRhsRow(), temporaries);
+  Value dst = b.alloc(ob.getF32Type(), one, one);
+  temporaries.push_back(dst);
+  tilescale::MatmulTransposedOp::create(
+      ob, loc, lhs.data, lhs.factors, rhs.data, rhs.factors, dst, cols,
+      lhs.element, rhs.element, lhs.tile, rhs.tile,
+      groupOf(op.getLhs().getType()));
+  Value result = memref::LoadOp::create(ob, loc, dst, ValueRange{zero, zero});
+  for (Value temporary : temporaries)
+    b.free(temporary);
+  op.getResult().replaceAllUsesWith(result);
+  op.erase();
+  return true;
+}
+
 struct DecomposeToTileScale
     : public mxfp::impl::DecomposeToTileScalePassBase<DecomposeToTileScale> {
+  using Base::Base;
+
   void runOnOperation() override {
+    bool products_ = products;
     SmallVector<QuantizeOp> quantizes;
     SmallVector<DequantizeOp> dequantizes;
+    SmallVector<Operation *> products;
     getOperation()->walk([&](Operation *op) {
       if (auto quantize = dyn_cast<QuantizeOp>(op))
         quantizes.push_back(quantize);
       else if (auto dequantize = dyn_cast<DequantizeOp>(op))
         dequantizes.push_back(dequantize);
+      else if (products_ && isa<MatmulTransposedOp, DotOp>(op))
+        products.push_back(op);
     });
     // Quantizations first: they leave an mxfp.pack, which is what a
     // dequantization needs to find.
@@ -293,6 +404,12 @@ struct DecomposeToTileScale
       decompose(op);
     for (DequantizeOp op : dequantizes)
       decompose(op);
+    for (Operation *op : products) {
+      if (auto matmul = dyn_cast<MatmulTransposedOp>(op))
+        decompose(matmul);
+      else
+        decompose(cast<DotOp>(op));
+    }
   }
 };
 

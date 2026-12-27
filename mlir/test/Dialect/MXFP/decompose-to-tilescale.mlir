@@ -100,3 +100,55 @@ func.func @left(%src: memref<64x8xf32>, %data: memref<256xi8>,
   mxfp.dequantize %m into %dst : !mxfp.matrix<mxfp4, 8x64>, memref<8x64xf32>
   return
 }
+
+// Products: the element data and the factors of the two operands.  Blocks
+// of 128 are summed 32 elements at a time, as every 8-bit format is.
+
+// CHECK-LABEL: func @products(
+// CHECK-SAME:    %[[AD:.*]]: memref<?xi8>, %[[AS:.*]]: memref<?xi8>, %[[BD:.*]]: memref<?xi8>, %[[BS:.*]]: memref<?xi8>, %[[G:.*]]: f32, %[[C:.*]]: memref<8x4xf32>, %[[I:.*]]: index, %[[J:.*]]: index)
+// CHECK:       %[[A2:.*]] = memref.reinterpret_cast %[[AD]] to offset: [0], sizes: [8, 256], strides: [256, 1]
+// CHECK:       %[[AS2:.*]] = memref.reinterpret_cast %[[AS]] to offset: [0], sizes: [8, 2], strides: [2, 1]
+// CHECK:       tilescale.decode_scales %[[AS2]] into %[[FA:.*]] as e8m0 :
+// CHECK:       %[[B2:.*]] = memref.reinterpret_cast %[[BD]] to offset: [0], sizes: [4, 256], strides: [256, 1]
+// CHECK:       tilescale.decode_scales %{{.*}} into %[[FB:.*]] as e8m0 :
+// CHECK:       tilescale.matmul_transposed %[[A2]], %[[FA]], %[[B2]], %[[FB]] into %[[C]] inner(%{{.*}}) as e4m3, e5m2 tile [1, 128], [1, 128] group(32)
+// CHECK-DAG:   memref.dealloc %[[FA]]
+// CHECK-DAG:   memref.dealloc %[[FB]]
+// A dot product is the product of two matrices of one row, each starting
+// at its row.
+// CHECK:       %[[OFF:.*]] = arith.muli %[[I]], %{{.*}}
+// CHECK:       memref.reinterpret_cast %[[AD]] to offset: [%[[OFF]]], sizes: [1, 256], strides: [256, 1]
+// CHECK:       tilescale.matmul_transposed {{.*}} into %[[D:.*]] inner(%{{.*}}) as e4m3, e5m2 tile [1, 128], [1, 128] group(32)
+// CHECK:       %[[R:.*]] = memref.load %[[D]]
+// CHECK:       return %[[R]]
+// CHECK-NOT:   mxfp.matmul_transposed
+// CHECK-NOT:   mxfp.dot
+func.func @products(%ad: memref<?xi8>, %as: memref<?xi8>, %bd: memref<?xi8>,
+                    %bs: memref<?xi8>, %g: f32, %c: memref<8x4xf32>,
+                    %i: index, %j: index) -> f32 {
+  %a = mxfp.pack %ad, %as, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<fp8_b128_e4m3, 8x256>
+  %b = mxfp.pack %bd, %bs, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<fp8_b128_e5m2, 4x256>
+  mxfp.matmul_transposed %a, %b into %c
+      : !mxfp.matrix<fp8_b128_e4m3, 8x256>,
+        !mxfp.matrix<fp8_b128_e5m2, 4x256>, memref<8x4xf32>
+  %d = mxfp.dot %a[%i], %b[%j]
+      : !mxfp.matrix<fp8_b128_e4m3, 8x256>, !mxfp.matrix<fp8_b128_e5m2, 4x256>
+  return %d : f32
+}
+
+// NVFP4: groups of 16, and the global scale in the factors.
+
+// CHECK-LABEL: func @nvfp4_product(
+// CHECK:       tilescale.decode_scales %{{.*}} into %{{.*}} as e4m3 times(%{{.*}}) :
+// CHECK:       tilescale.matmul_transposed {{.*}} as e2m1, e2m1 tile [1, 16], [1, 16] group(16)
+func.func @nvfp4_product(%d: memref<?xi8>, %s: memref<?xi8>, %g: f32,
+                         %c: memref<8x8xf32>) {
+  %a = mxfp.pack %d, %s, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  mxfp.matmul_transposed %a, %a into %c
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 8x64>,
+        memref<8x8xf32>
+  return
+}

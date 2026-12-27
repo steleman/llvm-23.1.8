@@ -84,10 +84,23 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     paths can be mixed: after `convert-tilescale-to-loops` the conversions
     need no runtime library, and the products that remain still go to it.
 
-    Left as they are: `mxfp.quantize ... transposed`, and an
-    `mxfp.dequantize` of a matrix that is not the result of an `mxfp.pack`
-    in the same function (after this pass, that of a quantization is).
+    `mxfp.matmul_transposed` and `mxfp.dot` become
+    `tilescale.matmul_transposed` of the element data and of the factors
+    that the scales of each operand stand for, summing 16 elements at a
+    time for blocks of 16 and 32 otherwise. The result is the one the
+    runtime computes on a processor, to the last bit. A product written
+    this way no longer goes to the runtime, and so not to a GPU either:
+    the option `products=false` leaves the products alone.
+
+    Left as they are: `mxfp.quantize ... transposed`; an operation on a
+    matrix that is not the result of an `mxfp.pack` in the same function
+    (after this pass, that of a quantization is); and everything on
+    matrices that are kept on a device.
   }];
+  let options = [
+    Option<"products", "products", "bool", /*default=*/"true",
+           "Decompose matrix and dot products as well as conversions">
+  ];
   let dependentDialects = [
     "arith::ArithDialect", "memref::MemRefDialect",
     "tilescale::TileScaleDialect"
