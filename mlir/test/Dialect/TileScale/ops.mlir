@@ -80,3 +80,19 @@ func.func @product(%a: memref<128x2048xi8>, %fa: memref<128x256xf32>,
         memref<64x4096xi8>, memref<1x1xf32>, memref<128x64xf32>
   return
 }
+
+// CHECK-LABEL: func @values(
+func.func @values(%a: memref<8x64xbf16>, %b: memref<64x4xbf16>,
+                  %bt: memref<4x64xbf16>, %c: memref<8x4xf32>,
+                  %f: memref<?x?xf32>, %d: memref<?x?xf32>) {
+  // CHECK: tilescale.values_matmul %{{.*}}, %{{.*}} into %{{.*}} group(32) : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  tilescale.values_matmul %a, %b into %c group(32)
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  // CHECK: tilescale.values_matmul %{{.*}}, %{{.*}} transposed into %{{.*}} group(32) : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  tilescale.values_matmul %a, %bt transposed into %c group(32)
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  // CHECK: tilescale.values_matmul %{{.*}}, %{{.*}} into %{{.*}} group(16) : memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>
+  tilescale.values_matmul %f, %f into %d group(16)
+      : memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>
+  return
+}

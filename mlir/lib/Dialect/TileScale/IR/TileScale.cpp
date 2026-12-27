@@ -213,5 +213,23 @@ LogicalResult MatmulTransposedOp::verify() {
   return success();
 }
 
+LogicalResult ValuesMatmulOp::verify() {
+  if (getGroup() < 1)
+    return emitOpError() << "group must be at least 1 but is " << getGroup();
+  ArrayRef<int64_t> a = shapeOf(getLhs()), b = shapeOf(getRhs());
+  ArrayRef<int64_t> c = shapeOf(getDst());
+  // The dimension of the second operand that is summed, and the other.
+  unsigned summed = getTransposed() ? 1 : 0;
+  if (!compatible(a[1], b[summed]))
+    return emitOpError() << "operands do not fit: the first has " << a[1]
+                         << " columns and the second " << b[summed]
+                         << (summed ? " columns" : " rows");
+  int64_t cols = b[1 - summed];
+  if (!compatible(a[0], c[0]) || !compatible(cols, c[1]))
+    return emitOpError() << "destination must be " << a[0] << "x" << cols
+                         << " but is " << c[0] << "x" << c[1];
+  return success();
+}
+
 #define GET_OP_CLASSES
 #include "mlir/Dialect/TileScale/IR/TileScaleOps.cpp.inc"

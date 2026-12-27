@@ -429,11 +429,81 @@ void lower(DequantizeOp op) {
   op.erase();
 }
 
+/// An f64 read at (row of the result's dimension, column of the row).
+using ReadFn = function_ref<Value(Emitter &, Value, Value)>;
+
+/// Writes to dst[i][j] the sum over `inner` elements of a(i, k) * b(j, k),
+/// as the dialect defines it: in groups of `group`, each summed in eight
+/// partial sums that are combined in a fixed order, multiplied by the
+/// factors of the group if there are any, and added in group order, all in
+/// f64; rounded to f32 once.
+void emitProduct(OpBuilder &b, Location loc, Value dst, Value inner,
+                 int64_t group, ReadFn a, ReadFn bElement, ReadFn aFactor,
+                 ReadFn bFactor) {
+  Emitter e{b, loc};
+  auto addf = [](Emitter &t, Value x, Value y) -> Value {
+    return arith::AddFOp::create(t.b, t.loc, x, y);
+  };
+  auto mulf = [](Emitter &t, Value x, Value y) -> Value {
+    return arith::MulFOp::create(t.b, t.loc, x, y);
+  };
+  Value groups = e.divu(e.add(inner, e.index(group - 1)), e.index(group));
+  forEach(
+      b, loc, e.dim(dst, 0), e.dim(dst, 1), [&](Emitter &t, Value i, Value j) {
+        Value zeroIdx = t.index(0), oneIdx = t.index(1);
+        Value zero =
+            arith::ConstantOp::create(t.b, t.loc, t.b.getF64FloatAttr(0.0));
+        // The groups in order, with a running sum.
+        scf::ForOp outer = scf::ForOp::create(
+            t.b, t.loc, zeroIdx, groups, oneIdx, ValueRange{zero},
+            [&](OpBuilder &gb, Location gl, Value p, ValueRange total) {
+              Emitter g{gb, gl};
+              Value lo = g.mul(p, g.index(group));
+              Value hi = g.umin(g.add(lo, g.index(group)), inner);
+              Value last = g.sub(hi, g.index(1));
+              // Eight elements a step, each to its own partial sum; past
+              // the end of the group the last element is read again and
+              // left out.
+              Value steps =
+                  g.divu(g.add(g.sub(hi, lo), g.index(7)), g.index(8));
+              SmallVector<Value, 8> zeros(
+                  8,
+                  arith::ConstantOp::create(gb, gl, gb.getF64FloatAttr(0.0)));
+              scf::ForOp lanes = scf::ForOp::create(
+                  gb, gl, g.index(0), steps, g.index(1), zeros,
+                  [&](OpBuilder &lb, Location ll, Value q, ValueRange sums) {
+                    Emitter l{lb, ll};
+                    Value first = l.add(lo, l.mul(q, l.index(8)));
+                    SmallVector<Value, 8> next;
+                    for (unsigned lane = 0; lane < 8; ++lane) {
+                      Value col = l.add(first, l.index(lane));
+                      Value inGroup = l.ult(col, hi);
+                      col = l.select(inGroup, col, last);
+                      Value product =
+                          mulf(l, a(l, i, col), bElement(l, j, col));
+                      next.push_back(l.select(
+                          inGroup, addf(l, sums[lane], product), sums[lane]));
+                    }
+                    scf::YieldOp::create(lb, ll, next);
+                  });
+              auto s = [&](unsigned lane) { return lanes.getResult(lane); };
+              Value sum =
+                  addf(g, addf(g, addf(g, s(0), s(4)), addf(g, s(2), s(6))),
+                       addf(g, addf(g, s(1), s(5)), addf(g, s(3), s(7))));
+              if (aFactor)
+                sum = mulf(g, sum, aFactor(g, i, lo));
+              if (bFactor)
+                sum = mulf(g, sum, bFactor(g, j, lo));
+              scf::YieldOp::create(gb, gl, addf(g, total[0], sum));
+            });
+        Value rounded =
+            arith::TruncFOp::create(t.b, t.loc, t.f32(), outer.getResult(0));
+        memref::StoreOp::create(t.b, t.loc, rounded, dst, ValueRange{i, j});
+      });
+}
+
 void lower(MatmulTransposedOp op) {
   OpBuilder b(op);
-  Location loc = op.getLoc();
-  Emitter e{b, loc};
-  Value dst = op.getDst(), inner = op.getInner();
   struct Operand {
     Value data, factors;
     ElementFormat format;
@@ -446,7 +516,6 @@ void lower(MatmulTransposedOp op) {
               op.getRhsTile(), false};
   lhs.nibbles = getElementLayout(lhs.format).bits() == 4;
   rhs.nibbles = getElementLayout(rhs.format).bits() == 4;
-  int64_t group = op.getGroup();
   Type f64 = b.getF64Type();
 
   // Element `col` of row `row` of an operand, as f64: exact.
@@ -468,63 +537,35 @@ void lower(MatmulTransposedOp op) {
         ValueRange{t.tileOf(row, o.tile[0]), t.tileOf(col, o.tile[1])});
     return arith::ExtFOp::create(t.b, t.loc, f64, f).getResult();
   };
-  auto addf = [](Emitter &t, Value x, Value y) -> Value {
-    return arith::AddFOp::create(t.b, t.loc, x, y);
-  };
-  auto mulf = [](Emitter &t, Value x, Value y) -> Value {
-    return arith::MulFOp::create(t.b, t.loc, x, y);
-  };
+  emitProduct(
+      b, op.getLoc(), op.getDst(), op.getInner(), op.getGroup(),
+      [&](Emitter &t, Value i, Value k) { return element(t, lhs, i, k); },
+      [&](Emitter &t, Value j, Value k) { return element(t, rhs, j, k); },
+      [&](Emitter &t, Value i, Value k) { return factor(t, lhs, i, k); },
+      [&](Emitter &t, Value j, Value k) { return factor(t, rhs, j, k); });
+  op.erase();
+}
 
-  Value groups = e.divu(e.add(inner, e.index(group - 1)), e.index(group));
-  forEach(
-      b, loc, e.dim(dst, 0), e.dim(dst, 1), [&](Emitter &t, Value i, Value j) {
-        Value zeroIdx = t.index(0), oneIdx = t.index(1);
-        Value zero =
-            arith::ConstantOp::create(t.b, t.loc, t.b.getF64FloatAttr(0.0));
-        // The groups in order, with a running sum.
-        scf::ForOp outer = scf::ForOp::create(
-            t.b, t.loc, zeroIdx, groups, oneIdx, ValueRange{zero},
-            [&](OpBuilder &gb, Location gl, Value p, ValueRange total) {
-              Emitter g{gb, gl};
-              Value lo = g.mul(p, g.index(group));
-              Value hi = g.umin(g.add(lo, g.index(group)), inner);
-              Value last = g.sub(hi, g.index(1));
-              // Eight elements a step, each to its own partial sum; past the
-              // end of the group the last element is read again and left out.
-              Value steps =
-                  g.divu(g.add(g.sub(hi, lo), g.index(7)), g.index(8));
-              SmallVector<Value, 8> zeros(
-                  8,
-                  arith::ConstantOp::create(gb, gl, gb.getF64FloatAttr(0.0)));
-              scf::ForOp lanes = scf::ForOp::create(
-                  gb, gl, g.index(0), steps, g.index(1), zeros,
-                  [&](OpBuilder &lb, Location ll, Value q, ValueRange sums) {
-                    Emitter l{lb, ll};
-                    Value first = l.add(lo, l.mul(q, l.index(8)));
-                    SmallVector<Value, 8> next;
-                    for (unsigned lane = 0; lane < 8; ++lane) {
-                      Value col = l.add(first, l.index(lane));
-                      Value inGroup = l.ult(col, hi);
-                      col = l.select(inGroup, col, last);
-                      Value product = mulf(l, element(l, lhs, i, col),
-                                           element(l, rhs, j, col));
-                      next.push_back(l.select(
-                          inGroup, addf(l, sums[lane], product), sums[lane]));
-                    }
-                    scf::YieldOp::create(lb, ll, next);
-                  });
-              auto s = [&](unsigned lane) { return lanes.getResult(lane); };
-              Value sum =
-                  addf(g, addf(g, addf(g, s(0), s(4)), addf(g, s(2), s(6))),
-                       addf(g, addf(g, s(1), s(5)), addf(g, s(3), s(7))));
-              Value scaled = mulf(g, mulf(g, sum, factor(g, lhs, i, lo)),
-                                  factor(g, rhs, j, lo));
-              scf::YieldOp::create(gb, gl, addf(g, total[0], scaled));
-            });
-        Value rounded =
-            arith::TruncFOp::create(t.b, t.loc, t.f32(), outer.getResult(0));
-        memref::StoreOp::create(t.b, t.loc, rounded, dst, ValueRange{i, j});
-      });
+void lower(ValuesMatmulOp op) {
+  OpBuilder b(op);
+  Value lhs = op.getLhs(), rhs = op.getRhs();
+  bool transposed = op.getTransposed();
+  Type f64 = b.getF64Type();
+  Emitter e{b, op.getLoc()};
+  // The values as f64, which is exact; so is each product.
+  auto wide = [&](Emitter &t, Value memref, Value row, Value col) {
+    Value v = t.loadValue(memref, row, col);
+    return arith::ExtFOp::create(t.b, t.loc, f64, v).getResult();
+  };
+  emitProduct(
+      b, op.getLoc(), op.getDst(), e.dim(lhs, 1), op.getGroup(),
+      [&](Emitter &t, Value i, Value k) { return wide(t, lhs, i, k); },
+      [&](Emitter &t, Value j, Value k) {
+        // By rows if the second operand is the transpose, down its columns
+        // otherwise.
+        return transposed ? wide(t, rhs, j, k) : wide(t, rhs, k, j);
+      },
+      nullptr, nullptr);
   op.erase();
 }
 
@@ -552,6 +593,8 @@ struct ConvertTileScaleToLoops
         lower(dequantize);
       else if (auto matmul = dyn_cast<MatmulTransposedOp>(op))
         lower(matmul);
+      else if (auto values = dyn_cast<ValuesMatmulOp>(op))
+        lower(values);
       else
         llvm_unreachable("unhandled operation");
     }

@@ -141,3 +141,34 @@ func.func @product_no_group(%a: memref<8x64xi8>, %fa: memref<8x2xf32>,
         memref<8x8xf32>
   return
 }
+
+// -----
+
+func.func @values_inner(%a: memref<8x64xbf16>, %b: memref<4x64xbf16>,
+                        %c: memref<8x64xf32>) {
+  // expected-error @+1 {{operands do not fit: the first has 64 columns and the second 4 rows}}
+  tilescale.values_matmul %a, %b into %c group(32)
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x64xf32>
+  return
+}
+
+// -----
+
+func.func @values_inner_transposed(%a: memref<8x64xbf16>,
+                                   %b: memref<64x4xbf16>,
+                                   %c: memref<8x64xf32>) {
+  // expected-error @+1 {{operands do not fit: the first has 64 columns and the second 4 columns}}
+  tilescale.values_matmul %a, %b transposed into %c group(32)
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x64xf32>
+  return
+}
+
+// -----
+
+func.func @values_result(%a: memref<8x64xbf16>, %b: memref<4x64xbf16>,
+                         %c: memref<4x8xf32>) {
+  // expected-error @+1 {{destination must be 8x4 but is 4x8}}
+  tilescale.values_matmul %a, %b transposed into %c group(32)
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<4x8xf32>
+  return
+}

@@ -36,7 +36,9 @@ def TileScale_Dialect : Dialect {
       rounded to a small element format and stored, and the reverse
       (`tilescale.quantize`, `tilescale.dequantize`);
     * **multiplying**: matrices held this way are multiplied without being
-      decoded to full precision first (`tilescale.matmul_transposed`).
+      decoded to full precision first (`tilescale.matmul_transposed`), and
+      matrices of plain `bf16` values by the same rule
+      (`tilescale.values_matmul`).
 
     A format such as MXFP8, MXFP4 or NVFP4 is a choice of tile shape,
     element format, scale format and of the arithmetic that relates the
@@ -319,6 +321,41 @@ def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed"> {
     `tile` $lhsTile `,` $rhsTile `group` `(` $group `)` attr-dict
     `:` type($lhs) `,` type($lhsFactors) `,` type($rhs) `,`
     type($rhsFactors) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def TileScale_ValuesMatmulOp : TileScale_Op<"values_matmul"> {
+  let summary = "Product of two matrices of plain values, summed as tiles are";
+  let description = [{
+    The product of two matrices of `bf16` or `f32` values, as `f32`, summed
+    exactly as `tilescale.matmul_transposed` sums: in groups of `group`
+    elements with eight partial sums each, in `f64`, the groups added in
+    order and the total rounded once. There are no tiles and no factors;
+    each product of two values is exact in `f64`.
+
+    * `c = a * b`, for `a` of `m x k` and `b` of `k x n`;
+    * with `transposed`, `c = a * transpose(b)`, for `b` of `n x k`: both
+      operands by rows, the dimension that is summed last.
+
+    It is the product to use for operands that are kept in `bf16`, next to
+    those that are kept in a block format: the two are then computed by
+    the same rule, with the same result on every target.
+
+    ```mlir
+    tilescale.values_matmul %a, %b into %c group(32)
+        : memref<128x4096xbf16>, memref<4096x64xbf16>, memref<128x64xf32>
+    tilescale.values_matmul %a, %bt transposed into %c group(32)
+        : memref<128x4096xbf16>, memref<64x4096xbf16>, memref<128x64xf32>
+    ```
+  }];
+  let arguments = (ins TileScale_Values:$lhs, TileScale_Values:$rhs,
+                       TileScale_Floats:$dst, I64Attr:$group,
+                       UnitAttr:$transposed);
+  let assemblyFormat = [{
+    $lhs `,` $rhs (`transposed` $transposed^)? `into` $dst
+    `group` `(` $group `)` attr-dict
+    `:` type($lhs) `,` type($rhs) `,` type($dst)
   }];
   let hasVerifier = 1;
 }

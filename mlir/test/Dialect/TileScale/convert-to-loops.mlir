@@ -131,3 +131,33 @@ func.func @product(%a: memref<8x32xi8>, %fa: memref<8x4xf32>,
         memref<8x4xf32>
   return
 }
+
+// Plain values: the same sums, without factors.  The second operand is read
+// down its columns, or along its rows if it is the transpose.
+
+// CHECK-LABEL: func @values(
+// CHECK:       scf.for %[[I:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[J:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           %[[TOTAL:.*]] = scf.for {{.*}} iter_args(%[[ACC:.*]] = %{{.*}}) -> (f64)
+// CHECK:             %[[S:.*]]:8 = scf.for
+// CHECK:               memref.load %{{[a-z0-9_]+}}[%[[I]], %[[K:[a-z0-9_]+]]] : memref<8x64xbf16>
+// CHECK:               memref.load %{{[a-z0-9_]+}}[%[[K]], %[[J]]] : memref<64x4xbf16>
+// The combined sum goes to the running sum as it is: no factors.
+// CHECK:             %[[S04:.*]] = arith.addf %[[S]]#0, %[[S]]#4 : f64
+// CHECK:             %[[SUM:.*]] = arith.addf %{{.*}}, %{{.*}} : f64
+// CHECK-NOT:         arith.mulf
+// CHECK:             %[[NEXT:.*]] = arith.addf %[[ACC]], %{{.*}} : f64
+// CHECK-NEXT:        scf.yield %[[NEXT]]
+// CHECK:           arith.truncf %[[TOTAL]] : f64 to f32
+// CHECK:       scf.for %[[I2:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[J2:.*]] = %{{.*}} to %{{.*}}
+// CHECK:               memref.load %{{[a-z0-9_]+}}[%[[J2]], %{{[a-z0-9_]+}}] : memref<4x64xbf16>
+// CHECK-NOT:   tilescale.
+func.func @values(%a: memref<8x64xbf16>, %b: memref<64x4xbf16>,
+                  %bt: memref<4x64xbf16>, %c: memref<8x4xf32>) {
+  tilescale.values_matmul %a, %b into %c group(32)
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  tilescale.values_matmul %a, %bt transposed into %c group(32)
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  return
+}
