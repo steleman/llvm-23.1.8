@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MXFP/IR/MXFP.h"
 #include "mlir/Dialect/MXFP/Transforms/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -148,10 +149,12 @@ bool isPlain(Value buffer) {
   return cast<MemRefType>(buffer.getType()).getLayout().isIdentity();
 }
 
-bool decompose(QuantizeOp op) {
+/// Returns the mxfp.pack that takes the place of the result, or a null
+/// value if the operation is left as it is.
+Value decompose(QuantizeOp op) {
   // The transpose is left to the runtime.
   if (op.getTransposed() || !isPlain(op.getData()) || !isPlain(op.getScales()))
-    return false;
+    return Value();
   OpBuilder ob(op);
   Builder b{ob, op.getLoc()};
   Location loc = op.getLoc();
@@ -244,7 +247,7 @@ bool decompose(QuantizeOp op) {
                                 dec, dynamicSizes);
   op.getResult().replaceAllUsesWith(matrix);
   op.erase();
-  return true;
+  return matrix;
 }
 
 bool decompose(DequantizeOp op) {
@@ -284,6 +287,14 @@ struct Factor {
   tilescale::ElementFormat element;
   DenseI64ArrayAttr tile;
 };
+
+/// The number of rows of the matrix that `pack` forms.
+Value rowsOf(Builder &b, PackOp pack) {
+  MatrixType type = pack.getResult().getType();
+  if (!ShapedType::isDynamic(type.getRows()))
+    return b.index(type.getRows());
+  return pack.getDynamicSizes()[0];
+}
 
 /// The number of columns of the matrix that `pack` forms.
 Value colsOf(Builder &b, PackOp pack) {
@@ -392,6 +403,175 @@ bool decomposeBF16(OpT op, bool transposed) {
   return true;
 }
 
+//===----------------------------------------------------------------------===//
+// Matrices that are kept on a device
+//===----------------------------------------------------------------------===//
+
+/// Gives the operations on matrices that stay on a device the meaning they
+/// have without a device, which is the one the runtime gives them when no
+/// accelerator is installed: a kept matrix is the matrix itself, a kept
+/// result is a buffer of f32, and the operations are the host ones.
+///
+/// A function is rewritten only as a whole, and only if everything that is
+/// kept begins and ends in it: the types cannot change for part of a chain.
+class DeviceChains {
+public:
+  explicit DeviceChains(func::FuncOp function) : function(function) {}
+
+  void run() {
+    if (!collect())
+      return;
+    for (Operation *op : work)
+      define(op);
+    // Uses before definitions: nothing else uses these values.
+    while (!work.empty()) {
+      bool erased = false;
+      for (Operation *&op : work) {
+        if (!op || !op->use_empty())
+          continue;
+        op->erase();
+        op = nullptr;
+        erased = true;
+      }
+      llvm::erase(work, nullptr);
+      assert(erased && "operations on kept matrices use one another in a ring");
+      if (!erased)
+        break;
+    }
+  }
+
+private:
+  static bool isKept(Type type) {
+    return isa<DeviceMatrixType, DeviceValuesType, DeviceBF16Type>(type);
+  }
+
+  /// Finds the operations on kept matrices.  Returns false if the function
+  /// has none or cannot be rewritten.
+  bool collect() {
+    bool possible = true;
+    function.walk([&](Operation *op) {
+      for (Region &region : op->getRegions())
+        for (Block &block : region)
+          for (BlockArgument arg : block.getArguments())
+            possible &= !isKept(arg.getType());
+      if (!llvm::any_of(op->getOperandTypes(), isKept) &&
+          !llvm::any_of(op->getResultTypes(), isKept))
+        return;
+      if (!isa<ToDeviceOp, ReleaseOp, DeviceMatmulTransposedOp,
+               DeviceMatmulTransposedKeepOp, DeviceQuantizeOp, FromDeviceOp,
+               BF16ToDeviceOp, DeviceBF16MatmulTransposedKeepOp,
+               DeviceToBF16Op>(op)) {
+        possible = false; // passed to a call, returned, ...
+        return;
+      }
+      // The buffers of a matrix have to be at hand.
+      if (auto toDevice = dyn_cast<ToDeviceOp>(op)) {
+        auto pack = toDevice.getMatrix().getDefiningOp<PackOp>();
+        possible &=
+            pack && isPlain(pack.getData()) && isPlain(pack.getScales());
+      }
+      work.push_back(op);
+    });
+    return possible && !work.empty();
+  }
+
+  /// What a kept value is on the host.
+  struct Host {
+    Value value;                // an mxfp.pack, or a memref of values
+    SmallVector<Value, 2> owns; // buffers that a release frees
+  };
+
+  const Host &hostOf(Value kept) {
+    auto it = hosts.find(kept);
+    if (it == hosts.end()) {
+      define(kept.getDefiningOp());
+      it = hosts.find(kept);
+    }
+    return it->second;
+  }
+  PackOp packOf(Value kept) {
+    return hostOf(kept).value.getDefiningOp<PackOp>();
+  }
+
+  /// A product of two host matrices into `dst`, decomposed.
+  void product(OpBuilder &ob, Location loc, Value lhs, Value rhs, Value dst) {
+    MatmulTransposedOp matmul =
+        MatmulTransposedOp::create(ob, loc, lhs, rhs, dst);
+    bool done = decompose(matmul);
+    assert(done && "the operands are plain mxfp.pack operations");
+    (void)done;
+  }
+
+  void define(Operation *op) {
+    if (!defined.insert(op).second)
+      return;
+    OpBuilder ob(op);
+    Location loc = op->getLoc();
+    Builder b{ob, loc};
+    Type f32 = ob.getF32Type();
+
+    if (auto toDevice = dyn_cast<ToDeviceOp>(op)) {
+      hosts[toDevice.getResult()] = {toDevice.getMatrix(), {}};
+    } else if (auto bf16 = dyn_cast<BF16ToDeviceOp>(op)) {
+      hosts[bf16.getResult()] = {bf16.getSrc(), {}};
+    } else if (auto matmul = dyn_cast<DeviceMatmulTransposedOp>(op)) {
+      Value lhs = hostOf(matmul.getLhs()).value;
+      Value rhs = hostOf(matmul.getRhs()).value;
+      product(ob, loc, lhs, rhs, matmul.getDst());
+    } else if (auto keep = dyn_cast<DeviceMatmulTransposedKeepOp>(op)) {
+      PackOp lhs = packOf(keep.getLhs()), rhs = packOf(keep.getRhs());
+      Value values = b.alloc(f32, rowsOf(b, lhs), rowsOf(b, rhs));
+      product(ob, loc, lhs.getResult(), rhs.getResult(), values);
+      hosts[keep.getResult()] = {values, {values}};
+    } else if (auto quantize = dyn_cast<DeviceQuantizeOp>(op)) {
+      // Into buffers that belong to the kept matrix.
+      Value values = hostOf(quantize.getValues()).value;
+      MatrixType type = quantize.getResult().getType().getHostType();
+      Recipe r = recipeOf(type.getFormat());
+      Value rows = b.dim(values, 0), cols = b.dim(values, 1);
+      auto bytes = [&](Value perRow) -> Value {
+        Value size = arith::MulIOp::create(ob, loc, rows, perRow);
+        MemRefType flat =
+            MemRefType::get({ShapedType::kDynamic}, ob.getI8Type());
+        return memref::AllocOp::create(ob, loc, flat, ValueRange{size});
+      };
+      Value data = bytes(b.bytesPerRow(r, cols));
+      Value scales = bytes(r.scale ? b.tiles(cols, r.block) : b.index(0));
+      QuantizeOp host = QuantizeOp::create(
+          ob, loc, type, values, data, scales, quantize.getSeed(),
+          quantize.getTileRowsAttr(), /*transposed=*/false);
+      Value matrix = decompose(host);
+      assert(matrix && "the buffers were allocated here");
+      hosts[quantize.getResult()] = {matrix, {data, scales}};
+    } else if (auto fromDevice = dyn_cast<FromDeviceOp>(op)) {
+      memref::CopyOp::create(ob, loc, hostOf(fromDevice.getValues()).value,
+                             fromDevice.getDst());
+    } else if (auto bf16Keep = dyn_cast<DeviceBF16MatmulTransposedKeepOp>(op)) {
+      Value lhs = hostOf(bf16Keep.getLhs()).value;
+      Value rhs = hostOf(bf16Keep.getRhs()).value;
+      Value values = b.alloc(f32, b.dim(lhs, 0), b.dim(rhs, 0));
+      tilescale::ValuesMatmulOp::create(ob, loc, lhs, rhs, values,
+                                        /*group=*/32, /*transposed=*/true);
+      hosts[bf16Keep.getResult()] = {values, {values}};
+    } else if (auto toBF16 = dyn_cast<DeviceToBF16Op>(op)) {
+      Value values = hostOf(toBF16.getValues()).value;
+      Value rounded =
+          b.alloc(ob.getBF16Type(), b.dim(values, 0), b.dim(values, 1));
+      tilescale::ConvertOp::create(ob, loc, values, rounded);
+      hosts[toBF16.getResult()] = {rounded, {rounded}};
+    } else {
+      // What the kept value owns is given up; the rest is the program's.
+      for (Value buffer : hostOf(cast<ReleaseOp>(op).getMatrix()).owns)
+        b.free(buffer);
+    }
+  }
+
+  func::FuncOp function;
+  SmallVector<Operation *> work;
+  DenseSet<Operation *> defined;
+  DenseMap<Value, Host> hosts;
+};
+
 struct DecomposeToTileScale
     : public mxfp::impl::DecomposeToTileScalePassBase<DecomposeToTileScale> {
   using Base::Base;
@@ -416,6 +596,15 @@ struct DecomposeToTileScale
       decompose(op);
     for (DequantizeOp op : dequantizes)
       decompose(op);
+    // Chains on a device, which leave host products where they can; those
+    // are decomposed as they are made.
+    if (products_) {
+      SmallVector<func::FuncOp> functions;
+      getOperation()->walk(
+          [&](func::FuncOp function) { functions.push_back(function); });
+      for (func::FuncOp function : functions)
+        DeviceChains(function).run();
+    }
     for (Operation *op : products) {
       if (auto matmul = dyn_cast<MatmulTransposedOp>(op))
         decompose(matmul);

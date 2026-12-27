@@ -96,17 +96,29 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     this way no longer goes to the runtime, and so not to a GPU either:
     the option `products=false` leaves the products alone.
 
+    The operations on matrices that are kept on a device get the meaning
+    they have without a device, which is the one the runtime gives them
+    when no accelerator is installed, with the same bits: a kept matrix is
+    the matrix itself, a kept result a buffer of `f32` that this pass
+    allocates and `mxfp.release` frees, `mxfp.device_quantize` a
+    quantization into buffers that belong to the result,
+    `mxfp.device_to_bf16` a `tilescale.convert`, and the products the host
+    ones. This is done for a function as a whole, and only if everything
+    that is kept begins and ends in it: no kept value is an argument, is
+    returned, or is passed to a call, and every `mxfp.to_device` takes an
+    `mxfp.pack`. `products=false` leaves all of this alone too.
+
     Left as they are: `mxfp.quantize ... transposed`; an operation on a
     matrix that is not the result of an `mxfp.pack` in the same function
-    (after this pass, that of a quantization is); and everything on
-    matrices that are kept on a device.
+    (after this pass, that of a quantization is); and functions through
+    which kept matrices pass.
   }];
   let options = [
     Option<"products", "products", "bool", /*default=*/"true",
            "Decompose matrix and dot products as well as conversions">
   ];
   let dependentDialects = [
-    "arith::ArithDialect", "memref::MemRefDialect",
+    "arith::ArithDialect", "func::FuncDialect", "memref::MemRefDialect",
     "tilescale::TileScaleDialect"
   ];
 }
