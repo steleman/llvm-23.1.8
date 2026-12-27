@@ -119,6 +119,9 @@ def TileScale_AMaxOp : TileScale_Op<"amax"> {
     elements, ignoring NaNs: 0 for a tile of NaNs only. The destination has
     one entry per tile.
 
+    With `transposed` the matrix is the transpose of the source, which is
+    read down its columns: the tiles are those of the transpose.
+
     ```mlir
     // 128 rows of 4 blocks of 32.
     tilescale.amax %x into %amax tile [1, 32]
@@ -126,12 +129,16 @@ def TileScale_AMaxOp : TileScale_Op<"amax"> {
     // The whole matrix.
     tilescale.amax %x into %all tile [0, 0]
         : memref<128x128xf32>, memref<1x1xf32>
+    // The transpose of 4096 x 64: 64 rows of 128 blocks of 32.
+    tilescale.amax %b transposed into %t tile [1, 32]
+        : memref<4096x64xf32>, memref<64x128xf32>
     ```
   }];
   let arguments = (ins TileScale_Values:$src, TileScale_Floats:$dst,
-                       DenseI64ArrayAttr:$tile);
+                       DenseI64ArrayAttr:$tile, UnitAttr:$transposed);
   let assemblyFormat = [{
-    $src `into` $dst `tile` $tile attr-dict `:` type($src) `,` type($dst)
+    $src (`transposed` $transposed^)? `into` $dst `tile` $tile attr-dict
+    `:` type($src) `,` type($dst)
   }];
   let hasVerifier = 1;
 }
@@ -234,6 +241,12 @@ def TileScale_QuantizeOp : TileScale_Op<"quantize"> {
     `factors` has one entry per tile; `data` has the rows of the source and
     the bytes that a row takes.
 
+    With `transposed` the matrix that is encoded is the transpose of the
+    source, which is read down its columns: tiles, rows of `data` and the
+    count of the elements for stochastic rounding are those of the
+    transpose. Its blocks then run down the columns of the source, which is
+    what the second operand of an ordinary product `a * b` needs.
+
     ```mlir
     tilescale.quantize %x, %enc into %data as e2m1 tile [1, 32]
         : memref<128x128xf32>, memref<128x4xf32>, memref<128x64xi8>
@@ -242,10 +255,11 @@ def TileScale_QuantizeOp : TileScale_Op<"quantize"> {
   let arguments = (ins TileScale_Values:$src, TileScale_Floats:$factors,
                        TileScale_Bytes:$data,
                        TileScale_ElementFormatAttr:$format,
-                       DenseI64ArrayAttr:$tile, Optional<I64>:$seed);
+                       DenseI64ArrayAttr:$tile, Optional<I64>:$seed,
+                       UnitAttr:$transposed);
   let assemblyFormat = [{
-    $src `,` $factors `into` $data `as` $format `tile` $tile
-    (`stochastic` `(` $seed^ `)`)? attr-dict
+    $src (`transposed` $transposed^)? `,` $factors `into` $data `as` $format
+    `tile` $tile (`stochastic` `(` $seed^ `)`)? attr-dict
     `:` type($src) `,` type($factors) `,` type($data)
   }];
   let hasVerifier = 1;

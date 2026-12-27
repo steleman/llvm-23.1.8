@@ -152,8 +152,7 @@ bool isPlain(Value buffer) {
 /// Returns the mxfp.pack that takes the place of the result, or a null
 /// value if the operation is left as it is.
 Value decompose(QuantizeOp op) {
-  // The transpose is left to the runtime.
-  if (op.getTransposed() || !isPlain(op.getData()) || !isPlain(op.getScales()))
+  if (!isPlain(op.getData()) || !isPlain(op.getScales()))
     return Value();
   OpBuilder ob(op);
   Builder b{ob, op.getLoc()};
@@ -161,7 +160,11 @@ Value decompose(QuantizeOp op) {
   MatrixType type = op.getResult().getType();
   Recipe r = recipeOf(type.getFormat());
   Value src = op.getSrc();
-  Value rows = b.dim(src, 0), cols = b.dim(src, 1);
+  // The matrix is the source or, for `transposed`, its transpose, which
+  // the operations read down the columns of the source.
+  bool transposed = op.getTransposed();
+  Value rows = b.dim(src, transposed ? 1 : 0);
+  Value cols = b.dim(src, transposed ? 0 : 1);
   Type f32 = ob.getF32Type();
   SmallVector<Value> temporaries;
   auto fresh = [&](Type element, Value nRows, Value nCols) {
@@ -176,7 +179,8 @@ Value decompose(QuantizeOp op) {
   Value enc = b.cf32(1.0f), dec = enc;
   if (r.hasGlobalScale) {
     Value all = fresh(f32, b.index(1), b.index(1));
-    tilescale::AMaxOp::create(ob, loc, src, all, whole);
+    tilescale::AMaxOp::create(ob, loc, src, all, whole.asArrayRef(),
+                              transposed);
     Value amax = memref::LoadOp::create(ob, loc, all,
                                         ValueRange{b.index(0), b.index(0)});
     float range = r.scale ? 448.0f * r.elementMax : r.elementMax;
@@ -207,7 +211,7 @@ Value decompose(QuantizeOp op) {
     Value rowScales = b.tiles(cols, r.block);
     Value amax = fresh(f32, b.tiles(rows, tileRows), rowScales);
     tilescale::AMaxOp::create(ob, loc, src, amax,
-                              ob.getDenseI64ArrayAttr({tileRows, r.block}));
+                              ArrayRef<int64_t>{tileRows, r.block}, transposed);
     if (tileRows > 1) {
       Value perRow = fresh(f32, rows, rowScales);
       tilescale::BroadcastOp::create(ob, loc, amax, perRow,
@@ -233,8 +237,8 @@ Value decompose(QuantizeOp op) {
     factors = b.single(enc);
     temporaries.push_back(factors);
   }
-  tilescale::QuantizeOp::create(ob, loc, src, factors, data, r.element, tile,
-                                op.getSeed());
+  tilescale::QuantizeOp::create(ob, loc, src, factors, data, r.element,
+                                tile.asArrayRef(), op.getSeed(), transposed);
   for (Value temporary : temporaries)
     b.free(temporary);
 

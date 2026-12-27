@@ -79,7 +79,8 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     | `fp8_b128_e4m3`, `fp8_b128_e5m2` | 1 x 128 | E4M3, E5M2 | E8M0 | no |
 
     `tile_rows(n)` makes the tile `n` rows high, and `stochastic` carries
-    over. The element data, the scales and the global scale are those that
+    over. For `transposed` the same operations read the source down its
+    columns; no transposed copy is made. The element data, the scales and the global scale are those that
     the `libmxfp` runtime library produces, to the last bit, so the two
     paths can be mixed: after `convert-tilescale-to-loops` the conversions
     need no runtime library, and the products that remain still go to it.
@@ -108,7 +109,7 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     returned, or is passed to a call, and every `mxfp.to_device` takes an
     `mxfp.pack`. `products=false` leaves all of this alone too.
 
-    Left as they are: `mxfp.quantize ... transposed`; an operation on a
+    Left as they are: an operation on a
     matrix that is not the result of an `mxfp.pack` in the same function
     (after this pass, that of a quantization is); and functions through
     which kept matrices pass.

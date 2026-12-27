@@ -105,3 +105,15 @@ func.func @convert(%f: memref<8x4xf32>, %h: memref<8x4xbf16>) {
   tilescale.convert %h into %f : memref<8x4xbf16>, memref<8x4xf32>
   return
 }
+
+// CHECK-LABEL: func @transposed(
+func.func @transposed(%b: memref<64x8xf32>, %t: memref<8x2xf32>,
+                      %d: memref<8x32xi8>, %seed: i64) {
+  // CHECK: tilescale.amax %{{.*}} transposed into %{{.*}} tile [1, 32] : memref<64x8xf32>, memref<8x2xf32>
+  tilescale.amax %b transposed into %t tile [1, 32]
+      : memref<64x8xf32>, memref<8x2xf32>
+  // CHECK: tilescale.quantize %{{.*}} transposed, %{{.*}} into %{{.*}} as e2m1 tile [1, 32] stochastic(%{{.*}}) : memref<64x8xf32>, memref<8x2xf32>, memref<8x32xi8>
+  tilescale.quantize %b transposed, %t into %d as e2m1 tile [1, 32]
+      stochastic(%seed) : memref<64x8xf32>, memref<8x2xf32>, memref<8x32xi8>
+  return
+}

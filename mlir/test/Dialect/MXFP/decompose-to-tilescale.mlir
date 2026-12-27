@@ -84,19 +84,32 @@ func.func @fp8(%src: memref<8x64xf32>, %data: memref<512xi8>,
   return %m : !mxfp.matrix<fp8_e5m2, 8x64>
 }
 
-// Left to the runtime: the transpose, and a matrix whose buffers are not
-// at hand.
+// The transpose: the source is read down its columns, so the matrix has
+// its columns as rows; nothing is copied.
 
-// CHECK-LABEL: func @left(
-// CHECK:       mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} transposed
-// CHECK:       mxfp.dequantize
-// CHECK-NOT:   tilescale.
-func.func @left(%src: memref<64x8xf32>, %data: memref<256xi8>,
-                %scales: memref<16xi8>, %m: !mxfp.matrix<mxfp4, 8x64>,
-                %dst: memref<8x64xf32>) {
+// CHECK-LABEL: func @transposed(
+// CHECK-SAME:    %[[SRC:.*]]: memref<64x8xf32>, %[[DATA:.*]]: memref<256xi8>, %[[SCALES:.*]]: memref<16xi8>)
+// CHECK:       %[[D2:.*]] = memref.reinterpret_cast %[[DATA]] to offset: [0], sizes: [8, 32], strides: [32, 1]
+// CHECK:       %[[AMAX:.*]] = memref.alloc() : memref<8x2xf32>
+// CHECK:       tilescale.amax %[[SRC]] transposed into %[[AMAX]] tile [1, 32] : memref<64x8xf32>, memref<8x2xf32>
+// CHECK:       tilescale.quantize %[[SRC]] transposed, %{{.*}} into %[[D2]] as e2m1 tile [1, 32] :
+// CHECK:       mxfp.pack %[[DATA]], %[[SCALES]], %{{.*}} : memref<256xi8>, memref<16xi8> to !mxfp.matrix<mxfp4, 8x64>
+// CHECK-NOT:   mxfp.quantize
+func.func @transposed(%src: memref<64x8xf32>, %data: memref<256xi8>,
+                      %scales: memref<16xi8>)
+    -> !mxfp.matrix<mxfp4, 8x64> {
   %t = mxfp.quantize %src into %data, %scales transposed
       : memref<64x8xf32>, memref<256xi8>, memref<16xi8>
         to !mxfp.matrix<mxfp4, 8x64>
+  return %t : !mxfp.matrix<mxfp4, 8x64>
+}
+
+// Left to the runtime: a matrix whose buffers are not at hand.
+
+// CHECK-LABEL: func @left(
+// CHECK:       mxfp.dequantize
+// CHECK-NOT:   tilescale.
+func.func @left(%m: !mxfp.matrix<mxfp4, 8x64>, %dst: memref<8x64xf32>) {
   mxfp.dequantize %m into %dst : !mxfp.matrix<mxfp4, 8x64>, memref<8x64xf32>
   return
 }

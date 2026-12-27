@@ -259,7 +259,10 @@ void lower(AMaxOp op) {
   Emitter e{b, loc};
   Value src = op.getSrc(), dst = op.getDst();
   ArrayRef<int64_t> tile = op.getTile();
-  Value rows = e.dim(src, 0), cols = e.dim(src, 1);
+  // The matrix is the source, or its transpose read down the columns.
+  bool transposed = op.getTransposed();
+  Value rows = e.dim(src, transposed ? 1 : 0);
+  Value cols = e.dim(src, transposed ? 0 : 1);
   Value tileRows = tile[0] ? e.index(tile[0]) : rows;
   Value tileCols = tile[1] ? e.index(tile[1]) : cols;
   forEach(b, loc, e.dim(dst, 0), e.dim(dst, 1),
@@ -281,7 +284,8 @@ void lower(AMaxOp op) {
                 [&](OpBuilder &nested, Location l, ValueRange ivs,
                     ValueRange acc) -> scf::ValueVector {
                   Emitter in{nested, l};
-                  Value x = in.loadValue(src, ivs[0], ivs[1]);
+                  Value x = in.loadValue(src, ivs[transposed ? 1 : 0],
+                                         ivs[transposed ? 0 : 1]);
                   Value a =
                       in.fromBits(in.band(in.bits(x), in.c32(0x7fffffffu)));
                   // A NaN compares false and is left out.
@@ -363,14 +367,18 @@ void lower(QuantizeOp op) {
   Value seed = op.getSeed();
   ArrayRef<int64_t> tile = op.getTile();
   ElementLayout layout = getElementLayout(op.getFormat());
-  Value rows = e.dim(src, 0), cols = e.dim(src, 1);
+  // The matrix is the source, or its transpose read down the columns.
+  bool transposed = op.getTransposed();
+  Value rows = e.dim(src, transposed ? 1 : 0);
+  Value cols = e.dim(src, transposed ? 0 : 1);
 
   // The code (i32) of element i, j.
   auto codeOf = [&](Emitter &t, Value i, Value j) {
     Value factor = memref::LoadOp::create(
         t.b, t.loc, factors,
         ValueRange{t.tileOf(i, tile[0]), t.tileOf(j, tile[1])});
-    Value scaled = t.mulf(t.loadValue(src, i, j), factor);
+    Value scaled = t.mulf(
+        (transposed ? t.loadValue(src, j, i) : t.loadValue(src, i, j)), factor);
     Value rbits;
     if (seed)
       rbits = t.randomByte(seed, t.add(t.mul(i, cols), j));

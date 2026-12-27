@@ -180,3 +180,22 @@ func.func @convert_shape(%f: memref<8x4xf32>, %h: memref<4x8xbf16>) {
   tilescale.convert %f into %h : memref<8x4xf32>, memref<4x8xbf16>
   return
 }
+
+// -----
+
+func.func @amax_transposed(%b: memref<64x8xf32>, %t: memref<64x1xf32>) {
+  // expected-error @+1 {{the destination must have one entry per tile, 8x2, but has 64x1}}
+  tilescale.amax %b transposed into %t tile [1, 32]
+      : memref<64x8xf32>, memref<64x1xf32>
+  return
+}
+
+// -----
+
+func.func @quantize_transposed(%b: memref<64x8xf32>, %f: memref<8x2xf32>,
+                               %d: memref<64x4xi8>) {
+  // expected-error @+1 {{element data must have the rows of the matrix and a byte for two elements, 8x32, but has 64x4}}
+  tilescale.quantize %b transposed, %f into %d as e2m1 tile [1, 32]
+      : memref<64x8xf32>, memref<8x2xf32>, memref<64x4xi8>
+  return
+}

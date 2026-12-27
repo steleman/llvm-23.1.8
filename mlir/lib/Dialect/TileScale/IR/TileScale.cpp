@@ -72,6 +72,13 @@ static ArrayRef<int64_t> shapeOf(Value memref) {
   return cast<MemRefType>(memref.getType()).getShape();
 }
 
+/// The shape of the matrix that a source stands for: its own, or that of
+/// its transpose.
+static std::array<int64_t, 2> matrixShape(Value src, bool transposed) {
+  ArrayRef<int64_t> shape = shapeOf(src);
+  return {shape[transposed ? 1 : 0], shape[transposed ? 0 : 1]};
+}
+
 static LogicalResult verifyTile(Operation *op, ArrayRef<int64_t> tile) {
   if (tile.size() != 2)
     return op->emitOpError()
@@ -139,8 +146,8 @@ static LogicalResult verifyData(Operation *op, ElementFormat format,
 LogicalResult AMaxOp::verify() {
   if (failed(verifyTile(*this, getTile())))
     return failure();
-  return verifyPerTile(*this, shapeOf(getSrc()), getTile(), getDst(),
-                       "the destination");
+  std::array<int64_t, 2> matrix = matrixShape(getSrc(), getTransposed());
+  return verifyPerTile(*this, matrix, getTile(), getDst(), "the destination");
 }
 
 LogicalResult BroadcastOp::verify() {
@@ -163,11 +170,12 @@ LogicalResult DecodeScalesOp::verify() {
 }
 
 LogicalResult QuantizeOp::verify() {
+  std::array<int64_t, 2> matrix = matrixShape(getSrc(), getTransposed());
   if (failed(verifyTile(*this, getTile())) ||
-      failed(verifyPerTile(*this, shapeOf(getSrc()), getTile(), getFactors(),
-                           "the factors")))
+      failed(
+          verifyPerTile(*this, matrix, getTile(), getFactors(), "the factors")))
     return failure();
-  return verifyData(*this, getFormat(), shapeOf(getSrc()), getData());
+  return verifyData(*this, getFormat(), matrix, getData());
 }
 
 LogicalResult DequantizeOp::verify() {

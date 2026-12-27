@@ -177,3 +177,26 @@ func.func @convert(%f: memref<8x4xf32>, %h: memref<8x4xbf16>) {
   tilescale.convert %f into %h : memref<8x4xf32>, memref<8x4xbf16>
   return
 }
+
+// The transpose: rows of the matrix are columns of the source.
+
+// CHECK-LABEL: func @transposed(
+// CHECK:       scf.for %[[TI:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[TJ:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           scf.for %[[I:.*]] = %{{.*}} to %{{.*}} iter_args
+// CHECK:             scf.for %[[J:.*]] = %{{.*}} to %{{.*}} iter_args
+// CHECK:               memref.load %{{[a-z0-9_]+}}[%[[J]], %[[I]]] : memref<64x8xf32>
+// CHECK:       scf.for %[[R:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[K:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           %[[C0:.*]] = arith.muli %[[K]], %{{.*}}
+// CHECK:           memref.load %{{[a-z0-9_]+}}[%[[C0]], %[[R]]] : memref<64x8xf32>
+// CHECK:           memref.store %{{.*}}[%[[R]], %[[K]]] : memref<8x32xi8>
+// CHECK-NOT:   tilescale.
+func.func @transposed(%b: memref<64x8xf32>, %t: memref<8x2xf32>,
+                      %d: memref<8x32xi8>) {
+  tilescale.amax %b transposed into %t tile [1, 32]
+      : memref<64x8xf32>, memref<8x2xf32>
+  tilescale.quantize %b transposed, %t into %d as e2m1 tile [1, 32]
+      : memref<64x8xf32>, memref<8x2xf32>, memref<8x32xi8>
+  return
+}
