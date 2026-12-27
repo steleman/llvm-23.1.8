@@ -88,7 +88,11 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     `tilescale.matmul_transposed` of the element data and of the factors
     that the scales of each operand stand for, summing 16 elements at a
     time for blocks of 16 and 32 otherwise. The result is the one the
-    runtime computes on a processor, to the last bit. A product written
+    runtime computes on a processor, to the last bit.
+    `mxfp.bf16_matmul_transposed` and `mxfp.bf16_matmul` become
+    `tilescale.values_matmul`, with and without `transposed`, summing 32
+    elements at a time; `mxfp.bf16_matmul` then reads its second operand
+    down the columns and needs no transposed copy. A product written
     this way no longer goes to the runtime, and so not to a GPU either:
     the option `products=false` leaves the products alone.
 

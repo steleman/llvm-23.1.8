@@ -381,6 +381,17 @@ bool decompose(DotOp op) {
   return true;
 }
 
+/// bfloat16 has no blocks and no scales: the runtime sums 32 elements at a
+/// time, as it does for every 8-bit format.
+template <typename OpT>
+bool decomposeBF16(OpT op, bool transposed) {
+  OpBuilder ob(op);
+  tilescale::ValuesMatmulOp::create(ob, op.getLoc(), op.getLhs(), op.getRhs(),
+                                    op.getDst(), /*group=*/32, transposed);
+  op.erase();
+  return true;
+}
+
 struct DecomposeToTileScale
     : public mxfp::impl::DecomposeToTileScalePassBase<DecomposeToTileScale> {
   using Base::Base;
@@ -395,7 +406,8 @@ struct DecomposeToTileScale
         quantizes.push_back(quantize);
       else if (auto dequantize = dyn_cast<DequantizeOp>(op))
         dequantizes.push_back(dequantize);
-      else if (products_ && isa<MatmulTransposedOp, DotOp>(op))
+      else if (products_ && isa<MatmulTransposedOp, DotOp,
+                                BF16MatmulTransposedOp, BF16MatmulOp>(op))
         products.push_back(op);
     });
     // Quantizations first: they leave an mxfp.pack, which is what a
@@ -407,8 +419,12 @@ struct DecomposeToTileScale
     for (Operation *op : products) {
       if (auto matmul = dyn_cast<MatmulTransposedOp>(op))
         decompose(matmul);
+      else if (auto dot = dyn_cast<DotOp>(op))
+        decompose(dot);
+      else if (auto bf16T = dyn_cast<BF16MatmulTransposedOp>(op))
+        decomposeBF16(bf16T, /*transposed=*/true);
       else
-        decompose(cast<DotOp>(op));
+        decomposeBF16(cast<BF16MatmulOp>(op), /*transposed=*/false);
     }
   }
 };

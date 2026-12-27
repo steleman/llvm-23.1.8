@@ -152,3 +152,19 @@ func.func @nvfp4_product(%d: memref<?xi8>, %s: memref<?xi8>, %g: f32,
         memref<8x8xf32>
   return
 }
+
+// bfloat16: no blocks and no scales, 32 elements at a time.
+
+// CHECK-LABEL: func @bf16(
+// CHECK-SAME:    %[[A:.*]]: memref<8x64xbf16>, %[[BT:.*]]: memref<4x64xbf16>, %[[B:.*]]: memref<64x4xbf16>, %[[C:.*]]: memref<8x4xf32>)
+// CHECK-NEXT:  tilescale.values_matmul %[[A]], %[[BT]] transposed into %[[C]] group(32)
+// CHECK-NEXT:  tilescale.values_matmul %[[A]], %[[B]] into %[[C]] group(32)
+// CHECK-NEXT:  return
+func.func @bf16(%a: memref<8x64xbf16>, %bt: memref<4x64xbf16>,
+                %b: memref<64x4xbf16>, %c: memref<8x4xf32>) {
+  mxfp.bf16_matmul_transposed %a, %bt into %c
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  mxfp.bf16_matmul %a, %b into %c
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  return
+}
