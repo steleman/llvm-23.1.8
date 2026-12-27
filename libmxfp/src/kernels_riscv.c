@@ -85,8 +85,25 @@ RVV static void rvv_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
   }
 }
 
+RVV static void rvv_f64_block_sums(const double *A, const double *B,
+                                   size_t NBlocks, double *Out) {
+  size_t VLMax = __riscv_vsetvlmax_e64m4();
+  const vfloat64m1_t Zero = __riscv_vfmv_s_f_f64m1(0.0, 1);
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk) {
+    vfloat64m4_t Acc = __riscv_vfmv_v_f_f64m4(0.0, VLMax);
+    for (size_t Left = 32, VL; Left; Left -= VL, A += VL, B += VL) {
+      VL = __riscv_vsetvl_e64m4(Left);
+      Acc = __riscv_vfmacc_vv_f64m4_tu(Acc, __riscv_vle64_v_f64m4(A, VL),
+                                       __riscv_vle64_v_f64m4(B, VL), VL);
+    }
+    Out[Blk] = __riscv_vfmv_f_s_f64m1_f64(
+        __riscv_vfredusum_vs_f64m4_f64m1(Acc, Zero, VLMax));
+  }
+}
+
 static const mxfp_kernels RvvKernels = {"rvv", rvv_fp4_block_sums,
-                                        rvv_e4m3_block_sums};
+                                        rvv_e4m3_block_sums,
+                                        rvv_f64_block_sums};
 
 const mxfp_kernels *mxfp_kernels_native(void) {
   // Bit 'V' of the ISA extension word: the vector extension, version 1.0.

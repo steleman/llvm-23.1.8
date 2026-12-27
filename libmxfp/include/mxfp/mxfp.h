@@ -173,7 +173,9 @@ MXFP_API int mxfp_dot(const mxfp_tensor *a, size_t arow, const mxfp_tensor *b,
                       size_t brow, float *result);
 
 /* c = a * transpose(b): `c` is a->rows x b->rows floats, row-major, and
-   c[i][j] is the dot product of row i of `a` and row j of `b`. */
+   c[i][j] is the dot product of row i of `a` and row j of `b`, with the
+   same bits as mxfp_dot gives.  It allocates working memory, and returns
+   MXFP_ERR_MEMORY if it cannot. */
 MXFP_API int mxfp_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                            float *c);
 

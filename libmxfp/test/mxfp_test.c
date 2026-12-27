@@ -572,12 +572,50 @@ static void test_kernels(void) {
       CHECK(mxfp_gemm_f32(&TA, &TB, Ref) == MXFP_OK, "gemm");
       CHECK(mxfp_select_kernel(Native) == MXFP_OK, "native");
       CHECK(mxfp_gemm_f32(&TA, &TB, Got) == MXFP_OK, "gemm");
-      for (int I = 0; I < M * N; ++I)
+      for (int I = 0; I < M * N; ++I) {
         CHECK(bits_of(Ref[I]) == bits_of(Got[I]) ||
                   (isnan(Ref[I]) && isnan(Got[I])),
               "pair %zu, %zu columns, c[%d]: %s %a, reference %a", P, K, I,
               Native, Got[I], Ref[I]);
+        // A single dot product takes a different path from the matrix
+        // product and must agree with it.
+        float Dot = 0;
+        CHECK(mxfp_dot(&TA, I / N, &TB, I % N, &Dot) == MXFP_OK, "dot");
+        CHECK(bits_of(Dot) == bits_of(Got[I]) || (isnan(Dot) && isnan(Got[I])),
+              "pair %zu, %zu columns, c[%d]: dot %a, gemm %a", P, K, I, Dot,
+              Got[I]);
+      }
     }
+
+  // A matrix product large enough to be decoded in several groups of rows
+  // and ranges of columns, with a NaN in one row of each operand.
+  enum { TM = 67, TN = 19, TK = 1000 };
+  static float TAF[TM * TK], TBF[TN * TK], TC[TM * TN];
+  static uint8_t TAD[TM * TK], TBD[TN * TK], TAS[TM * (TK / 32 + 1)],
+      TBS[TN * (TK / 32 + 1)];
+  for (int I = 0; I < TM * TK; ++I)
+    TAF[I] = rnd_normal();
+  for (int I = 0; I < TN * TK; ++I)
+    TBF[I] = rnd_normal() * 9.0f;
+  TAF[2 * TK + 5] = NAN;
+  TBF[17 * TK + 999] = NAN;
+  mxfp_tensor TA = {MXFP_FMT_MXFP8_E4M3, TAD, TAS, 0, TM, TK};
+  mxfp_tensor TB = {MXFP_FMT_MXFP8_E4M3, TBD, TBS, 0, TN, TK};
+  mxfp_quantize_f32(TA.format, TAF, TM, TK, TAD, TAS, NULL, NULL);
+  mxfp_quantize_f32(TB.format, TBF, TN, TK, TBD, TBS, NULL, NULL);
+  CHECK(mxfp_gemm_f32(&TA, &TB, TC) == MXFP_OK, "gemm");
+  CHECK(mxfp_select_kernel("reference") == MXFP_OK, "reference");
+  for (int I = 0; I < TM; ++I)
+    for (int J = 0; J < TN; ++J) {
+      float Dot = 0;
+      mxfp_dot(&TA, I, &TB, J, &Dot);
+      CHECK(isnan(Dot) == (I == 2 || J == 17), "NaN at %d, %d", I, J);
+      CHECK(bits_of(Dot) == bits_of(TC[I * TN + J]) ||
+                (isnan(Dot) && isnan(TC[I * TN + J])),
+            "c[%d][%d]: reference dot %a, %s gemm %a", I, J, Dot, Native,
+            TC[I * TN + J]);
+    }
+  mxfp_select_kernel(NULL);
 }
 
 int main(void) {

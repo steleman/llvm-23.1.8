@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // This file is compiled without -mavx2: the kernels carry a target
-// attribute, so nothing else in the library can end up using AVX2.
+// attribute, so nothing else in the library can end up using AVX2 or FMA.
 //
 // E4M3 decoding, used by all the vector kernels: for a magnitude code M
 // (the low seven bits), the float with the same value has the bit pattern
@@ -24,7 +24,7 @@
 #include <cpuid.h>
 #include <immintrin.h>
 
-#define AVX2 __attribute__((target("avx2")))
+#define AVX2 __attribute__((target("avx2,fma")))
 
 AVX2 static __m256i e2m1_values(__m256i Nibbles) {
   const __m256i Table =
@@ -106,13 +106,32 @@ AVX2 static void avx2_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
   }
 }
 
+AVX2 static void avx2_f64_block_sums(const double *A, const double *B,
+                                     size_t NBlocks, double *Out) {
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk, A += 32, B += 32) {
+    __m256d Acc0 = _mm256_setzero_pd(), Acc1 = Acc0;
+    for (int I = 0; I < 32; I += 8) {
+      Acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(A + I), _mm256_loadu_pd(B + I),
+                             Acc0);
+      Acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(A + I + 4),
+                             _mm256_loadu_pd(B + I + 4), Acc1);
+    }
+    __m256d Acc = _mm256_add_pd(Acc0, Acc1);
+    __m128d S = _mm_add_pd(_mm256_castpd256_pd128(Acc),
+                           _mm256_extractf128_pd(Acc, 1));
+    Out[Blk] = _mm_cvtsd_f64(_mm_add_sd(S, _mm_unpackhi_pd(S, S)));
+  }
+}
+
 static const mxfp_kernels Avx2Kernels = {"avx2", avx2_fp4_block_sums,
-                                         avx2_e4m3_block_sums};
+                                         avx2_e4m3_block_sums,
+                                         avx2_f64_block_sums};
 
 const mxfp_kernels *mxfp_kernels_native(void) {
   unsigned A, B, C, D;
-  // The processor has AVX2 and the system saves the YMM registers.
-  if (!__get_cpuid(1, &A, &B, &C, &D) || !(C & (1u << 27))) // OSXSAVE
+  // The processor has AVX2 and FMA, and the system saves the YMM registers.
+  if (!__get_cpuid(1, &A, &B, &C, &D) || !(C & (1u << 27)) || // OSXSAVE
+      !(C & (1u << 12)))                                      // FMA
     return NULL;
   unsigned XCR0Lo, XCR0Hi;
   __asm__("xgetbv" : "=a"(XCR0Lo), "=d"(XCR0Hi) : "c"(0));

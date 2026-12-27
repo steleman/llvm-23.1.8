@@ -35,6 +35,15 @@ typedef struct mxfp_kernels {
   // whatever the order of the additions.  A NaN element gives a NaN.
   void (*e4m3_block_sums)(const uint8_t *A, const uint8_t *B, size_t NBlocks,
                           double *Out);
+
+  // Rows that were decoded to doubles beforehand, which is what a matrix
+  // product uses: each row takes part in many products, and decoding costs
+  // more than multiplying.  A and B hold NBlocks blocks of 32 values, and
+  // Out[i] is the sum of products of block i.  Only used where that sum is
+  // exact (E4M3 x E4M3, see above), so the order of the additions and the
+  // use of fused multiply-add do not matter.
+  void (*f64_block_sums)(const double *A, const double *B, size_t NBlocks,
+                         double *Out);
 } mxfp_kernels;
 
 extern const mxfp_kernels mxfp_kernels_reference;

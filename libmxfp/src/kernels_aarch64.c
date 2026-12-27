@@ -79,8 +79,24 @@ static void neon_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
   }
 }
 
+static void neon_f64_block_sums(const double *A, const double *B,
+                                size_t NBlocks, double *Out) {
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk, A += 32, B += 32) {
+    float64x2_t Acc0 = vdupq_n_f64(0.0), Acc1 = Acc0, Acc2 = Acc0, Acc3 = Acc0;
+    for (int I = 0; I < 32; I += 8) {
+      Acc0 = vfmaq_f64(Acc0, vld1q_f64(A + I), vld1q_f64(B + I));
+      Acc1 = vfmaq_f64(Acc1, vld1q_f64(A + I + 2), vld1q_f64(B + I + 2));
+      Acc2 = vfmaq_f64(Acc2, vld1q_f64(A + I + 4), vld1q_f64(B + I + 4));
+      Acc3 = vfmaq_f64(Acc3, vld1q_f64(A + I + 6), vld1q_f64(B + I + 6));
+    }
+    Out[Blk] =
+        vaddvq_f64(vaddq_f64(vaddq_f64(Acc0, Acc1), vaddq_f64(Acc2, Acc3)));
+  }
+}
+
 static const mxfp_kernels NeonKernels = {"neon", neon_fp4_block_sums,
-                                         neon_e4m3_block_sums};
+                                         neon_e4m3_block_sums,
+                                         neon_f64_block_sums};
 
 const mxfp_kernels *mxfp_kernels_native(void) { return &NeonKernels; }
 

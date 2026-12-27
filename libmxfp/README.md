@@ -66,7 +66,7 @@ That step has vector implementations, chosen when the library is first used:
 
 | Name | Where | Used when |
 |---|---|---|
-| `avx2` | `src/kernels_x86.c` | the processor and system support AVX2 |
+| `avx2` | `src/kernels_x86.c` | the processor and system support AVX2 and FMA |
 | `neon` | `src/kernels_aarch64.c` | always on AArch64 |
 | `rvv` | `src/kernels_riscv.c` | Linux reports the V extension; any vector length |
 | `reference` | `src/mxfp.c` | otherwise |
@@ -78,6 +78,13 @@ same bits as the reference code and results do not depend on the processor.
 Products involving E5M2, whose block sums are not exact, and mixed element
 formats use the reference code. Quantization and dequantization are not
 vectorized yet.
+
+A matrix product of E4M3 operands does not multiply the encoded bytes:
+decoding an element costs more than multiplying it, and every row takes part
+in many products. `mxfp_gemm_f32` decodes rows to doubles, a group of rows
+and a range of columns at a time so that the decoded values stay in the
+cache, and the kernels then only run fused multiply-adds. A single
+`mxfp_dot` still works on the encoded rows. Both give the same bits.
 
 `mxfp_kernel_name()` reports the set in use and `mxfp_select_kernel()`
 switches sets, which the tests use to compare them.

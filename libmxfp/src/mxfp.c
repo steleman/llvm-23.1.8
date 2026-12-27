@@ -192,10 +192,15 @@ float mxfp_decode_element(mxfp_element E, uint8_t Code) {
 // loaded: the inner loops look values up here.
 static float DecodeTable[3][256];
 
+// E4M3 values as doubles, for rows decoded ahead of a matrix product.
+static double E4M3F64[256];
+
 __attribute__((constructor)) static void init_decode_table(void) {
   for (int E = 0; E < 3; ++E)
     for (int C = 0; C < 256; ++C)
       DecodeTable[E][C] = mxfp_decode_element((mxfp_element)E, (uint8_t)C);
+  for (int C = 0; C < 256; ++C)
+    E4M3F64[C] = (double)DecodeTable[MXFP_ELEM_E4M3][C];
 }
 
 uint8_t mxfp_e8m0_from_f32(float X) {
@@ -512,8 +517,19 @@ static void ref_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
   }
 }
 
+static void ref_f64_block_sums(const double *A, const double *B,
+                               size_t NBlocks, double *Out) {
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk) {
+    double Acc = 0.0;
+    for (size_t I = Blk * 32; I < (Blk + 1) * 32; ++I)
+      Acc += A[I] * B[I];
+    Out[Blk] = Acc;
+  }
+}
+
 const mxfp_kernels mxfp_kernels_reference = {"reference", ref_fp4_block_sums,
-                                             ref_e4m3_block_sums};
+                                             ref_e4m3_block_sums,
+                                             ref_f64_block_sums};
 
 //--- Kernel selection -------------------------------------------------------//
 
@@ -636,6 +652,106 @@ static float dot_rows(const Operand *A, const Operand *B, size_t Cols,
   return (float)Sum;
 }
 
+//--- Products of E4M3 rows decoded beforehand -------------------------------//
+
+static void e4m3_decode_row(const uint8_t *Row, size_t Cols, double *Out) {
+  for (size_t I = 0; I < Cols; ++I)
+    Out[I] = E4M3F64[Row[I]];
+}
+
+// Adds to *Acc the products of Cols decoded values, the same way dot_rows
+// does: per block of 32, times the two block scales, in block order.
+static void dot_decoded(const double *A, const double *B, size_t Cols,
+                        const double *FA, const double *FB, double *Acc) {
+  enum { Chunk = 64 };
+  const mxfp_kernels *K = kernels();
+  size_t Full = Cols / 32, Blk = 0;
+  double Sum = *Acc;
+  double Sums[Chunk];
+  while (Blk < Full) {
+    size_t N = Full - Blk < Chunk ? Full - Blk : Chunk;
+    K->f64_block_sums(A + Blk * 32, B + Blk * 32, N, Sums);
+    for (size_t I = 0; I < N; ++I, ++Blk)
+      Sum += Sums[I] * FA[Blk] * FB[Blk];
+  }
+  if (Blk * 32 < Cols) { // a short last block
+    double Partial = 0.0;
+    for (size_t I = Blk * 32; I < Cols; ++I)
+      Partial += A[I] * B[I];
+    Sum += Partial * FA[Blk] * FB[Blk];
+  }
+  *Acc = Sum;
+}
+
+// c = a * transpose(b) for E4M3 operands.  Decoding an element costs more
+// than multiplying it, and every row takes part in many products, so rows
+// are decoded to doubles first.  To keep the decoded values in the cache
+// this is done for a group of rows and a range of columns at a time:
+//
+//   for each group of GA rows of A               (decoded: second-level cache)
+//     for each range of W columns
+//       decode that range of the group's rows
+//       for each group of GB rows of B           (decoded: first-level cache)
+//         decode that range of them, and multiply the two groups
+//
+// The ranges are taken in order and each product keeps a running sum, so
+// the additions happen in the same order as in dot_rows.
+static int gemm_e4m3(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
+                     const double *FB, size_t NBlk) {
+  enum { W = 256, GAMax = 64, GBMax = 8 };
+  size_t Cols = A->cols;
+  size_t GA = A->rows < GAMax ? A->rows : GAMax;
+  size_t GB = B->rows < GBMax ? B->rows : GBMax;
+  size_t ARowBytes = mxfp_data_bytes(A->format, Cols);
+  size_t BRowBytes = mxfp_data_bytes(B->format, Cols);
+  const mxfp_format_info *IA = mxfp_get_format_info(A->format);
+
+  double *D = malloc((GA + GB) * W * sizeof(double));
+  double *FA = malloc(GA * (NBlk + 1) * sizeof(double));
+  double *Acc = malloc(GA * B->rows * sizeof(double));
+  if (!D || !FA || !Acc) {
+    free(D);
+    free(FA);
+    free(Acc);
+    return MXFP_ERR_MEMORY;
+  }
+  double *DA = D, *DB = D + GA * W;
+
+  for (size_t I0 = 0; I0 < A->rows; I0 += GA) {
+    size_t IN = A->rows - I0 < GA ? A->rows - I0 : GA;
+    for (size_t I = 0; I < IN; ++I) {
+      Operand OA = {IA, A->data + (I0 + I) * ARowBytes,
+                    A->scales ? A->scales + (I0 + I) * NBlk : NULL, A->global};
+      row_factors(&OA, NBlk, FA + I * NBlk);
+    }
+    for (size_t K = 0; K < IN * B->rows; ++K)
+      Acc[K] = 0.0;
+
+    for (size_t C0 = 0; C0 < Cols; C0 += W) {
+      size_t CN = Cols - C0 < W ? Cols - C0 : W;
+      size_t Blk0 = C0 / 32;
+      for (size_t I = 0; I < IN; ++I)
+        e4m3_decode_row(A->data + (I0 + I) * ARowBytes + C0, CN, DA + I * W);
+      for (size_t J0 = 0; J0 < B->rows; J0 += GB) {
+        size_t JN = B->rows - J0 < GB ? B->rows - J0 : GB;
+        for (size_t J = 0; J < JN; ++J)
+          e4m3_decode_row(B->data + (J0 + J) * BRowBytes + C0, CN, DB + J * W);
+        for (size_t I = 0; I < IN; ++I)
+          for (size_t J = 0; J < JN; ++J)
+            dot_decoded(DA + I * W, DB + J * W, CN, FA + I * NBlk + Blk0,
+                        FB + (J0 + J) * NBlk + Blk0,
+                        &Acc[I * B->rows + J0 + J]);
+      }
+    }
+    for (size_t K = 0; K < IN * B->rows; ++K)
+      C[I0 * B->rows + K] = (float)Acc[K];
+  }
+  free(D);
+  free(FA);
+  free(Acc);
+  return MXFP_OK;
+}
+
 static Operand row_of(const mxfp_tensor *T, const mxfp_format_info *I,
                       size_t Row) {
   Operand O = {I, T->data + Row * mxfp_data_bytes(T->format, T->cols),
@@ -687,13 +803,21 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
     Operand OB = row_of(B, IB, J);
     row_factors(&OB, NBlk, F + J * NBlk);
   }
+
+  size_t Cols = A->cols;
+  if (IA->element == MXFP_ELEM_E4M3 && IB->element == MXFP_ELEM_E4M3 && Cols &&
+      A->rows && B->rows) {
+    int Result = gemm_e4m3(A, B, C, F, NBlk);
+    free(F);
+    return Result;
+  }
+
   for (size_t I = 0; I < A->rows; ++I) {
     Operand OA = row_of(A, IA, I);
     row_factors(&OA, NBlk, FA);
     for (size_t J = 0; J < B->rows; ++J) {
       Operand OB = row_of(B, IB, J);
-      C[I * B->rows + J] =
-          dot_rows(&OA, &OB, A->cols, Block, FA, F + J * NBlk);
+      C[I * B->rows + J] = dot_rows(&OA, &OB, Cols, Block, FA, F + J * NBlk);
     }
   }
   free(F);
