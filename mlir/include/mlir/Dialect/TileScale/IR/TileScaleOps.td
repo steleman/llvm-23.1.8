@@ -360,4 +360,23 @@ def TileScale_ValuesMatmulOp : TileScale_Op<"values_matmul"> {
   let hasVerifier = 1;
 }
 
+def TileScale_ConvertOp : TileScale_Op<"convert"> {
+  let summary = "Copy a matrix of values to the other value type";
+  let description = [{
+    Copies a matrix of `f32` or `bf16` values to a matrix of the same shape
+    of either type. `bf16` to `f32` is exact; `f32` to `bf16` rounds to
+    nearest, ties to even, and keeps a NaN a NaN. It is computed on the
+    bits and does not depend on how a target converts to `bf16`.
+
+    ```mlir
+    tilescale.convert %c into %h : memref<128x64xf32>, memref<128x64xbf16>
+    ```
+  }];
+  let arguments = (ins TileScale_Values:$src, TileScale_Values:$dst);
+  let assemblyFormat = [{
+    $src `into` $dst attr-dict `:` type($src) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
 #endif // MLIR_DIALECT_TILESCALE_IR_TILESCALEOPS_TD

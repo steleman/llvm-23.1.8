@@ -546,6 +546,17 @@ void lower(MatmulTransposedOp op) {
   op.erase();
 }
 
+void lower(ConvertOp op) {
+  OpBuilder b(op);
+  Emitter e{b, op.getLoc()};
+  Value src = op.getSrc(), dst = op.getDst();
+  forEach(b, op.getLoc(), e.dim(src, 0), e.dim(src, 1),
+          [&](Emitter &t, Value i, Value j) {
+            t.storeValue(t.loadValue(src, i, j), dst, i, j);
+          });
+  op.erase();
+}
+
 void lower(ValuesMatmulOp op) {
   OpBuilder b(op);
   Value lhs = op.getLhs(), rhs = op.getRhs();
@@ -595,6 +606,8 @@ struct ConvertTileScaleToLoops
         lower(matmul);
       else if (auto values = dyn_cast<ValuesMatmulOp>(op))
         lower(values);
+      else if (auto convert = dyn_cast<ConvertOp>(op))
+        lower(convert);
       else
         llvm_unreachable("unhandled operation");
     }

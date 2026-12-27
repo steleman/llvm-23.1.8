@@ -161,3 +161,19 @@ func.func @values(%a: memref<8x64xbf16>, %b: memref<64x4xbf16>,
       : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
   return
 }
+
+// To bfloat16: rounded on the bits, with no conversion operation.
+
+// CHECK-LABEL: func @convert(
+// CHECK:       scf.for
+// CHECK:         scf.for
+// CHECK:           %[[V:.*]] = memref.load %{{.*}} : memref<8x4xf32>
+// CHECK:           arith.bitcast %[[V]] : f32 to i32
+// CHECK-NOT:       arith.truncf
+// CHECK:           %[[H:.*]] = arith.bitcast %{{.*}} : i16 to bf16
+// CHECK:           memref.store %[[H]], %{{.*}} : memref<8x4xbf16>
+// CHECK-NOT:   tilescale.
+func.func @convert(%f: memref<8x4xf32>, %h: memref<8x4xbf16>) {
+  tilescale.convert %f into %h : memref<8x4xf32>, memref<8x4xbf16>
+  return
+}

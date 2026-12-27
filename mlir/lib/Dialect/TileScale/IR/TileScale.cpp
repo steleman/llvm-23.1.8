@@ -213,6 +213,10 @@ LogicalResult MatmulTransposedOp::verify() {
   return success();
 }
 
+LogicalResult ConvertOp::verify() {
+  return verifySameShape(*this, getSrc(), getDst());
+}
+
 LogicalResult ValuesMatmulOp::verify() {
   if (getGroup() < 1)
     return emitOpError() << "group must be at least 1 but is " << getGroup();

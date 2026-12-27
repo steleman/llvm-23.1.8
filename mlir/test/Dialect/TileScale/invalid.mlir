@@ -172,3 +172,11 @@ func.func @values_result(%a: memref<8x64xbf16>, %b: memref<4x64xbf16>,
       : memref<8x64xbf16>, memref<4x64xbf16>, memref<4x8xf32>
   return
 }
+
+// -----
+
+func.func @convert_shape(%f: memref<8x4xf32>, %h: memref<4x8xbf16>) {
+  // expected-error @+1 {{source and destination must have the same shape, but have 8x4 and 4x8}}
+  tilescale.convert %f into %h : memref<8x4xf32>, memref<4x8xbf16>
+  return
+}

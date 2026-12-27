@@ -96,3 +96,12 @@ func.func @values(%a: memref<8x64xbf16>, %b: memref<64x4xbf16>,
       : memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>
   return
 }
+
+// CHECK-LABEL: func @convert(
+func.func @convert(%f: memref<8x4xf32>, %h: memref<8x4xbf16>) {
+  // CHECK: tilescale.convert %{{.*}} into %{{.*}} : memref<8x4xf32>, memref<8x4xbf16>
+  tilescale.convert %f into %h : memref<8x4xf32>, memref<8x4xbf16>
+  // CHECK: tilescale.convert %{{.*}} into %{{.*}} : memref<8x4xbf16>, memref<8x4xf32>
+  tilescale.convert %h into %f : memref<8x4xbf16>, memref<8x4xf32>
+  return
+}
