@@ -96,7 +96,8 @@ typedef struct mxfp_quantize_options {
 enum {
   MXFP_OK = 0,
   MXFP_ERR_FORMAT = -1,  /* unknown format */
-  MXFP_ERR_ARGUMENT = -2 /* null pointer or unsupported option */
+  MXFP_ERR_ARGUMENT = -2, /* null pointer or unsupported option */
+  MXFP_ERR_MEMORY = -3    /* out of memory */
 };
 
 /* Returns NULL for an unknown format. */
@@ -175,6 +176,19 @@ MXFP_API int mxfp_dot(const mxfp_tensor *a, size_t arow, const mxfp_tensor *b,
    c[i][j] is the dot product of row i of `a` and row j of `b`. */
 MXFP_API int mxfp_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                            float *c);
+
+/*--- Kernels ----------------------------------------------------------------*/
+
+/* The products use vector instructions where the processor has them: "avx2"
+   on x86-64, "neon" on AArch64, "rvv" on RISC-V with the V extension, and
+   otherwise the portable "reference" code.  All of them give the same
+   results, bit for bit, except for the sign and payload of a NaN.
+   mxfp_select_kernel() switches to the named set, or back to the best one
+   for this processor when given NULL; it returns MXFP_ERR_ARGUMENT for a set
+   that this processor or this build does not have.  It is meant for testing
+   and must not run while another thread is using the library. */
+MXFP_API const char *mxfp_kernel_name(void);
+MXFP_API int mxfp_select_kernel(const char *name);
 
 #ifdef __cplusplus
 }

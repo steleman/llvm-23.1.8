@@ -31,7 +31,14 @@ option(LIBMXFP_INCLUDE_TESTS "Build the libmxfp tests." ON)
 set(LIBMXFP_INSTALL_LIBRARY_DIR "${CMAKE_INSTALL_LIBDIR}" CACHE STRING
   "Directory, relative to the install prefix, for the libraries.")
 
-set(LIBMXFP_SOURCES src/mxfp.c)
+# Each kernel file is empty except on its own architecture, where it defines
+# mxfp_kernels_native(); kernels_generic.c defines it everywhere else.
+set(LIBMXFP_SOURCES
+  src/mxfp.c
+  src/kernels_aarch64.c
+  src/kernels_generic.c
+  src/kernels_riscv.c
+  src/kernels_x86.c)
 
 # The results are defined bit for bit: keep the compiler from contracting
 # or reassociating floating-point operations.

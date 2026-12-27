@@ -56,6 +56,28 @@ cmake -S runtimes -B build -G Ninja -DLLVM_ENABLE_RUNTIMES=libmxfp
 When cross-compiling, `check-mxfp` runs the test under
 `CMAKE_CROSSCOMPILING_EMULATOR`.
 
+## Kernels
+
 `src/mxfp.c` is the portable reference implementation: integer and
 float/double operations only, so that every target produces the same bytes.
-Target-specific kernels are to be checked against it.
+
+The products spend their time summing the element products of one block.
+That step has vector implementations, chosen when the library is first used:
+
+| Name | Where | Used when |
+|---|---|---|
+| `avx2` | `src/kernels_x86.c` | the processor and system support AVX2 |
+| `neon` | `src/kernels_aarch64.c` | always on AArch64 |
+| `rvv` | `src/kernels_riscv.c` | Linux reports the V extension; any vector length |
+| `reference` | `src/mxfp.c` | otherwise |
+
+They cover E2M1 x E2M1 (NVFP4, MXFP4) and E4M3 x E4M3 (MXFP8, per-tensor
+FP8). Both block sums are exact - a small integer for E2M1, and at most 41
+significant bits for 32 E4M3 products - so the vector kernels return the
+same bits as the reference code and results do not depend on the processor.
+Products involving E5M2, whose block sums are not exact, and mixed element
+formats use the reference code. Quantization and dequantization are not
+vectorized yet.
+
+`mxfp_kernel_name()` reports the set in use and `mxfp_select_kernel()`
+switches sets, which the tests use to compare them.

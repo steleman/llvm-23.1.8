@@ -19,7 +19,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "mxfp/mxfp.h"
+#include "mxfp_internal.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define FLT_MAX_ 3.40282346638528859811704183484516925e+38F
@@ -184,6 +186,16 @@ float mxfp_decode_element(mxfp_element E, uint8_t Code) {
         Sign | f32_bits((float)Mant * (float)pow2(1 - D->Bias - D->MantBits)));
   return f32_from_bits(Sign | ((ExpField - (uint32_t)D->Bias + 127u) << 23) |
                        (Mant << (23 - D->MantBits)));
+}
+
+// Every code of every element format, decoded once when the library is
+// loaded: the inner loops look values up here.
+static float DecodeTable[3][256];
+
+__attribute__((constructor)) static void init_decode_table(void) {
+  for (int E = 0; E < 3; ++E)
+    for (int C = 0; C < 256; ++C)
+      DecodeTable[E][C] = mxfp_decode_element((mxfp_element)E, (uint8_t)C);
 }
 
 uint8_t mxfp_e8m0_from_f32(float X) {
@@ -419,7 +431,7 @@ static float block_scale(const mxfp_format_info *I, const uint8_t *RowScales,
   case MXFP_SCALE_E8M0:
     return mxfp_e8m0_to_f32(RowScales[B]);
   case MXFP_SCALE_E4M3:
-    return mxfp_decode_element(MXFP_ELEM_E4M3, RowScales[B]) * Global;
+    return DecodeTable[MXFP_ELEM_E4M3][RowScales[B]] * Global;
   default:
     return Global;
   }
@@ -444,8 +456,7 @@ static int dequantize(mxfp_format Fmt, const uint8_t *Data,
       float S = block_scale(I, Scales ? Scales + Row * RowScales : NULL, B,
                             Global);
       for (size_t K = 0; K < N; ++K) {
-        float V =
-            mxfp_decode_element(I->element, get_code(I, RowData, Col + K)) * S;
+        float V = DecodeTable[I->element][get_code(I, RowData, Col + K)] * S;
         if (F32)
           F32[Row * Cols + Col + K] = V;
         else
@@ -473,8 +484,69 @@ int mxfp_dequantize_bf16(mxfp_format Fmt, const uint8_t *Data,
 //===----------------------------------------------------------------------===//
 
 // E2M1 values times two: small integers, so a block of products sums exactly.
-static const int8_t E2M1x2[16] = {0, 1, 2, 3, 4, 6, 8, 12,
-                                  0, -1, -2, -3, -4, -6, -8, -12};
+const int8_t mxfp_e2m1_x2[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+                                 0, -1, -2, -3, -4, -6, -8, -12};
+
+//--- The portable kernels ---------------------------------------------------//
+
+static void ref_fp4_block_sums(const uint8_t *A, const uint8_t *B,
+                               size_t NBlocks, size_t BlockBytes,
+                               int32_t *Out) {
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk) {
+    int32_t Acc = 0;
+    for (size_t I = Blk * BlockBytes; I < (Blk + 1) * BlockBytes; ++I)
+      Acc += mxfp_e2m1_x2[A[I] & 0xf] * mxfp_e2m1_x2[B[I] & 0xf] +
+             mxfp_e2m1_x2[A[I] >> 4] * mxfp_e2m1_x2[B[I] >> 4];
+    Out[Blk] = Acc;
+  }
+}
+
+static void ref_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
+                                size_t NBlocks, double *Out) {
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk) {
+    double Acc = 0.0;
+    for (size_t I = Blk * 32; I < (Blk + 1) * 32; ++I)
+      Acc += (double)DecodeTable[MXFP_ELEM_E4M3][A[I]] *
+             (double)DecodeTable[MXFP_ELEM_E4M3][B[I]];
+    Out[Blk] = Acc;
+  }
+}
+
+const mxfp_kernels mxfp_kernels_reference = {"reference", ref_fp4_block_sums,
+                                             ref_e4m3_block_sums};
+
+//--- Kernel selection -------------------------------------------------------//
+
+// Written once with the same value by any thread that gets here first.
+static const mxfp_kernels *Selected;
+
+static const mxfp_kernels *kernels(void) {
+  const mxfp_kernels *K = __atomic_load_n(&Selected, __ATOMIC_RELAXED);
+  if (!K) {
+    K = mxfp_kernels_native();
+    if (!K)
+      K = &mxfp_kernels_reference;
+    __atomic_store_n(&Selected, K, __ATOMIC_RELAXED);
+  }
+  return K;
+}
+
+const char *mxfp_kernel_name(void) { return kernels()->name; }
+
+int mxfp_select_kernel(const char *Name) {
+  const mxfp_kernels *Native = mxfp_kernels_native();
+  const mxfp_kernels *K;
+  if (!Name)
+    K = Native ? Native : &mxfp_kernels_reference;
+  else if (!strcmp(Name, mxfp_kernels_reference.name))
+    K = &mxfp_kernels_reference;
+  else if (Native && !strcmp(Name, Native->name))
+    K = Native;
+  else
+    return MXFP_ERR_ARGUMENT;
+  __atomic_store_n(&Selected, K, __ATOMIC_RELAXED);
+  return MXFP_OK;
+}
 
 typedef struct Operand {
   const mxfp_format_info *Info;
@@ -483,8 +555,9 @@ typedef struct Operand {
   float Global;
 } Operand;
 
-// Returns the block size the two operands share (the whole row if neither
-// has blocks), or 0 if they cannot be multiplied.
+// Returns the block size the two operands share, or 0 if they cannot be
+// multiplied.  Operands without block scales are summed in blocks of 32, so
+// that their partial sums are exact as well.
 static size_t common_block(const mxfp_tensor *A, const mxfp_tensor *B,
                            const mxfp_format_info **IA,
                            const mxfp_format_info **IB) {
@@ -496,32 +569,69 @@ static size_t common_block(const mxfp_tensor *A, const mxfp_tensor *B,
     return 0;
   if (!A->data || !B->data || ((*IA)->block_size && (!A->scales || !B->scales)))
     return 0;
-  return (*IA)->block_size ? (*IA)->block_size : (A->cols ? A->cols : 1);
+  return (*IA)->block_size ? (*IA)->block_size : 32;
 }
 
+// The sum of the element products of N elements starting at Col.
+static double partial_sum(const Operand *A, const Operand *B, size_t Col,
+                          size_t N) {
+  if (A->Info->element_bits == 4 && B->Info->element_bits == 4) {
+    int32_t Acc = 0;
+    for (size_t K = 0; K < N; ++K)
+      Acc += mxfp_e2m1_x2[get_code(A->Info, A->Data, Col + K)] *
+             mxfp_e2m1_x2[get_code(B->Info, B->Data, Col + K)];
+    return Acc * 0.25;
+  }
+  const float *TA = DecodeTable[A->Info->element];
+  const float *TB = DecodeTable[B->Info->element];
+  double Partial = 0.0;
+  for (size_t K = 0; K < N; ++K)
+    Partial += (double)TA[get_code(A->Info, A->Data, Col + K)] *
+               (double)TB[get_code(B->Info, B->Data, Col + K)];
+  return Partial;
+}
+
+// The factors that decoding the first N blocks of a row multiplies by.
+static void row_factors(const Operand *O, size_t N, double *Out) {
+  for (size_t Blk = 0; Blk < N; ++Blk)
+    Out[Blk] = (double)block_scale(O->Info, O->Scales, Blk, O->Global);
+}
+
+// Each block's products are summed, that sum is multiplied by the two block
+// scales (FA and FB, from row_factors), and the results are added in block
+// order, all in double.
 static float dot_rows(const Operand *A, const Operand *B, size_t Cols,
-                      size_t Block) {
-  int BothFP4 = A->Info->element_bits == 4 && B->Info->element_bits == 4;
+                      size_t Block, const double *FA, const double *FB) {
+  enum { Chunk = 64 };
+  const mxfp_kernels *K = kernels();
+  size_t Full = Cols / Block; // whole blocks
+  size_t Blk = 0;
   double Sum = 0.0;
-  for (size_t Col = 0, Blk = 0; Col < Cols; Col += Block, ++Blk) {
-    size_t N = Cols - Col < Block ? Cols - Col : Block;
-    double Partial;
-    if (BothFP4) {
-      int32_t Acc = 0;
-      for (size_t K = 0; K < N; ++K)
-        Acc += E2M1x2[get_code(A->Info, A->Data, Col + K)] *
-               E2M1x2[get_code(B->Info, B->Data, Col + K)];
-      Partial = Acc * 0.25;
-    } else {
-      Partial = 0.0;
-      for (size_t K = 0; K < N; ++K)
-        Partial += (double)mxfp_decode_element(
-                       A->Info->element, get_code(A->Info, A->Data, Col + K)) *
-                   (double)mxfp_decode_element(
-                       B->Info->element, get_code(B->Info, B->Data, Col + K));
+
+  if (A->Info->element == MXFP_ELEM_E2M1 && B->Info->element == MXFP_ELEM_E2M1) {
+    int32_t Sums[Chunk];
+    size_t BlockBytes = Block / 2;
+    while (Blk < Full) {
+      size_t N = Full - Blk < Chunk ? Full - Blk : Chunk;
+      K->fp4_block_sums(A->Data + Blk * BlockBytes, B->Data + Blk * BlockBytes,
+                        N, BlockBytes, Sums);
+      for (size_t I = 0; I < N; ++I, ++Blk)
+        Sum += Sums[I] * 0.25 * FA[Blk] * FB[Blk];
     }
-    Sum += Partial * (double)block_scale(A->Info, A->Scales, Blk, A->Global) *
-           (double)block_scale(B->Info, B->Scales, Blk, B->Global);
+  } else if (A->Info->element == MXFP_ELEM_E4M3 &&
+             B->Info->element == MXFP_ELEM_E4M3 && Block == 32) {
+    double Sums[Chunk];
+    while (Blk < Full) {
+      size_t N = Full - Blk < Chunk ? Full - Blk : Chunk;
+      K->e4m3_block_sums(A->Data + Blk * 32, B->Data + Blk * 32, N, Sums);
+      for (size_t I = 0; I < N; ++I, ++Blk)
+        Sum += Sums[I] * FA[Blk] * FB[Blk];
+    }
+  }
+  // Other element combinations, and a short last block.
+  for (size_t Col = Blk * Block; Col < Cols; Col += Block, ++Blk) {
+    size_t N = Cols - Col < Block ? Cols - Col : Block;
+    Sum += partial_sum(A, B, Col, N) * FA[Blk] * FB[Blk];
   }
   return (float)Sum;
 }
@@ -545,8 +655,15 @@ int mxfp_dot(const mxfp_tensor *A, size_t ARow, const mxfp_tensor *B,
   size_t Block = common_block(A, B, &IA, &IB);
   if (!Block || ARow >= A->rows || BRow >= B->rows)
     return MXFP_ERR_ARGUMENT;
+  size_t NBlk = A->cols / Block + (A->cols % Block != 0);
+  double *F = malloc(2 * (NBlk + 1) * sizeof(double));
+  if (!F)
+    return MXFP_ERR_MEMORY;
   Operand OA = row_of(A, IA, ARow), OB = row_of(B, IB, BRow);
-  *Result = dot_rows(&OA, &OB, A->cols, Block);
+  row_factors(&OA, NBlk, F);
+  row_factors(&OB, NBlk, F + NBlk);
+  *Result = dot_rows(&OA, &OB, A->cols, Block, F, F + NBlk);
+  free(F);
   return MXFP_OK;
 }
 
@@ -559,12 +676,26 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
   size_t Block = common_block(A, B, &IA, &IB);
   if (!Block)
     return MXFP_ERR_ARGUMENT;
+  // Decode the block scales once: those of every row of B, and of one row
+  // of A at a time.
+  size_t NBlk = A->cols / Block + (A->cols % Block != 0);
+  double *F = malloc((B->rows + 1) * (NBlk + 1) * sizeof(double));
+  if (!F)
+    return MXFP_ERR_MEMORY;
+  double *FA = F + B->rows * NBlk;
+  for (size_t J = 0; J < B->rows; ++J) {
+    Operand OB = row_of(B, IB, J);
+    row_factors(&OB, NBlk, F + J * NBlk);
+  }
   for (size_t I = 0; I < A->rows; ++I) {
     Operand OA = row_of(A, IA, I);
+    row_factors(&OA, NBlk, FA);
     for (size_t J = 0; J < B->rows; ++J) {
       Operand OB = row_of(B, IB, J);
-      C[I * B->rows + J] = dot_rows(&OA, &OB, A->cols, Block);
+      C[I * B->rows + J] =
+          dot_rows(&OA, &OB, A->cols, Block, FA, F + J * NBlk);
     }
   }
+  free(F);
   return MXFP_OK;
 }

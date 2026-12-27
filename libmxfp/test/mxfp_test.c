@@ -428,7 +428,9 @@ static void test_round_trip(void) {
     // power-of-two scales, which may leave the top binade unused, and 7%
     // for the rounding of an E4M3 scale.  A value just below the maximum
     // may round up past it by the same amount.
-    double Tol = I->element_bits == 4 ? 1.07 / 6 : 0.0625;
+    double Tol = I->element_bits == 4            ? 1.07 / 6
+                 : I->element == MXFP_ELEM_E5M2 ? 0.125
+                                                : 0.0625;
     double Over = I->element_bits == 4 ? 1.21 : 1.0 + Tol; // 5.01 -> 6
     if (I->scale == MXFP_SCALE_E8M0)
       Tol *= 2;
@@ -527,7 +529,59 @@ static void test_products(void) {
   CHECK(fabsf(Dot - (18 + 4 - 3 - 3)) < 1e-4f, "dot = %g, want 16", Dot);
 }
 
+// Every kernel set gives the same bits as the portable one.
+static void test_kernels(void) {
+  enum { M = 5, N = 4, MaxK = 32 * 70 + 16 };
+  static float A[M * MaxK], B[N * MaxK], Ref[M * N], Got[M * N];
+  static uint8_t AData[M * MaxK], BData[N * MaxK], AScales[M * MaxK],
+      BScales[N * MaxK];
+  static const mxfp_format Pairs[][2] = {
+      {MXFP_FMT_NVFP4, MXFP_FMT_NVFP4},
+      {MXFP_FMT_MXFP4, MXFP_FMT_MXFP4},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3},
+      {MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E4M3},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2},
+  };
+  // Whole blocks, a short last block, an odd number of blocks, an odd
+  // number of elements, and more blocks than are handed over at once.
+  static const size_t Cols[] = {16, 32, 48, 80, 100, 101, 144, 7, 1,
+                                32 * 70 + 16};
+  CHECK(mxfp_select_kernel("no such kernel") == MXFP_ERR_ARGUMENT, "name");
+  CHECK(mxfp_select_kernel(NULL) == MXFP_OK, "best");
+  const char *Native = mxfp_kernel_name();
+  printf("kernels: %s\n", Native);
+
+  for (size_t P = 0; P < sizeof(Pairs) / sizeof(Pairs[0]); ++P)
+    for (size_t CI = 0; CI < sizeof(Cols) / sizeof(Cols[0]); ++CI) {
+      mxfp_format FA = Pairs[P][0], FB = Pairs[P][1];
+      size_t K = Cols[CI];
+      for (size_t I = 0; I < M * K; ++I)
+        A[I] = rnd_normal() * (I % 7 ? 1.0f : 1e-3f);
+      for (size_t I = 0; I < N * K; ++I)
+        B[I] = rnd_normal() * 50.0f;
+      mxfp_tensor TA = {FA, AData, AScales, 0, M, K};
+      mxfp_tensor TB = {FB, BData, BScales, 0, N, K};
+      mxfp_quantize_f32(FA, A, M, K, AData, AScales, &TA.global, NULL);
+      mxfp_quantize_f32(FB, B, N, K, BData, BScales, &TB.global, NULL);
+      // Make the elements cover every code, small ones and NaN included.
+      if (CI % 2)
+        for (size_t I = 0; I < M * mxfp_data_bytes(FA, K); ++I)
+          AData[I] = (uint8_t)rnd();
+
+      CHECK(mxfp_select_kernel("reference") == MXFP_OK, "reference");
+      CHECK(mxfp_gemm_f32(&TA, &TB, Ref) == MXFP_OK, "gemm");
+      CHECK(mxfp_select_kernel(Native) == MXFP_OK, "native");
+      CHECK(mxfp_gemm_f32(&TA, &TB, Got) == MXFP_OK, "gemm");
+      for (int I = 0; I < M * N; ++I)
+        CHECK(bits_of(Ref[I]) == bits_of(Got[I]) ||
+                  (isnan(Ref[I]) && isnan(Got[I])),
+              "pair %zu, %zu columns, c[%d]: %s %a, reference %a", P, K, I,
+              Native, Got[I], Ref[I]);
+    }
+}
+
 int main(void) {
+  test_kernels();
   test_elements();
   test_stochastic();
   test_e8m0();
