@@ -61,4 +61,37 @@ def LowerToRuntimeCallsPass
   ];
 }
 
+def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
+  let summary = "Write mxfp conversions as tiles, scales and encodings";
+  let description = [{
+    Replaces `mxfp.quantize` and `mxfp.dequantize` by what the format of the
+    matrix is made of, in the `tilescale` and `arith` dialects: the tile
+    shape, the element and scale formats, and the arithmetic that relates
+    the scales. A quantization leaves an `mxfp.pack` of the buffers that it
+    filled, so the rest of the program is unchanged.
+
+    | Format | Tile | Elements | Scales | Global scale |
+    |---|---|---|---|---|
+    | `mxfp8_e4m3`, `mxfp8_e5m2` | 1 x 32 | E4M3, E5M2 | E8M0 | no |
+    | `mxfp4` | 1 x 32 | E2M1 | E8M0 | no |
+    | `nvfp4` | 1 x 16 | E2M1 | E4M3 | yes |
+    | `fp8_e4m3`, `fp8_e5m2` | the matrix | E4M3, E5M2 | none | yes |
+    | `fp8_b128_e4m3`, `fp8_b128_e5m2` | 1 x 128 | E4M3, E5M2 | E8M0 | no |
+
+    `tile_rows(n)` makes the tile `n` rows high, and `stochastic` carries
+    over. The element data, the scales and the global scale are those that
+    the `libmxfp` runtime library produces, to the last bit, so the two
+    paths can be mixed: after `convert-tilescale-to-loops` the conversions
+    need no runtime library, and the products that remain still go to it.
+
+    Left as they are: `mxfp.quantize ... transposed`, and an
+    `mxfp.dequantize` of a matrix that is not the result of an `mxfp.pack`
+    in the same function (after this pass, that of a quantization is).
+  }];
+  let dependentDialects = [
+    "arith::ArithDialect", "memref::MemRefDialect",
+    "tilescale::TileScaleDialect"
+  ];
+}
+
 #endif // MLIR_DIALECT_MXFP_TRANSFORMS_PASSES_TD

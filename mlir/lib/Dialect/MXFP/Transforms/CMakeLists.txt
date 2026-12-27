@@ -1,4 +1,5 @@
 add_mlir_dialect_library(MLIRMXFPTransforms
+  DecomposeToTileScale.cpp
   LowerToRuntimeCalls.cpp
 
   ADDITIONAL_HEADER_DIRS
@@ -16,4 +17,5 @@ add_mlir_dialect_library(MLIRMXFPTransforms
   MLIRMemRefDialect
   MLIRMXFPDialect
   MLIRPass
+  MLIRTileScaleDialect
   )
