@@ -280,12 +280,14 @@ define bfloat @sitofp_bf_i164(i64 %a) nounwind ssp {
 ; CHECK-NEXT:    // kill: def $x9 killed $w9
 ; CHECK-NEXT:    orr x8, x8, x9
 ; CHECK-NEXT:    fmov d0, x8
-; CHECK-NEXT:    fcvtxn s0, d0
-; CHECK-NEXT:    fmov w9, s0
-; CHECK-NEXT:    ubfx w8, w9, #16, #1
-; CHECK-NEXT:    add w8, w8, w9
-; CHECK-NEXT:    mov w9, #32767 // =0x7fff
-; CHECK-NEXT:    add w8, w8, w9
+; CHECK-NEXT:    fcvtxn s1, d0
+; CHECK-NEXT:    fmov w8, s1
+; CHECK-NEXT:    ubfx w9, w8, #16, #1
+; CHECK-NEXT:    add w9, w9, w8
+; CHECK-NEXT:    mov w10, #32767 // =0x7fff
+; CHECK-NEXT:    add w9, w9, w10
+; CHECK-NEXT:    fcmp d0, d0
+; CHECK-NEXT:    csel w8, w8, w9, vs
 ; CHECK-NEXT:    lsr w8, w8, #16
 ; CHECK-NEXT:    fmov s0, w8
 ; CHECK-NEXT:    // kill: def $h0 killed $h0 killed $s0
@@ -392,12 +394,14 @@ define bfloat @uitofp_bf_i64(i64 %a) nounwind ssp {
 ; CHECK-NEXT:    // kill: def $x9 killed $w9
 ; CHECK-NEXT:    orr x8, x8, x9
 ; CHECK-NEXT:    fmov d0, x8
-; CHECK-NEXT:    fcvtxn s0, d0
-; CHECK-NEXT:    fmov w9, s0
-; CHECK-NEXT:    ubfx w8, w9, #16, #1
-; CHECK-NEXT:    add w8, w8, w9
-; CHECK-NEXT:    mov w9, #32767 // =0x7fff
-; CHECK-NEXT:    add w8, w8, w9
+; CHECK-NEXT:    fcvtxn s1, d0
+; CHECK-NEXT:    fmov w8, s1
+; CHECK-NEXT:    ubfx w9, w8, #16, #1
+; CHECK-NEXT:    add w9, w9, w8
+; CHECK-NEXT:    mov w10, #32767 // =0x7fff
+; CHECK-NEXT:    add w9, w9, w10
+; CHECK-NEXT:    fcmp d0, d0
+; CHECK-NEXT:    csel w8, w8, w9, vs
 ; CHECK-NEXT:    lsr w8, w8, #16
 ; CHECK-NEXT:    fmov s0, w8
 ; CHECK-NEXT:    // kill: def $h0 killed $h0 killed $s0

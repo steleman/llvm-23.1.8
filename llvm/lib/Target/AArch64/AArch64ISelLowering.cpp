@@ -4942,9 +4942,14 @@ SDValue AArch64TargetLowering::LowerFP_ROUND(SDValue Op,
 
       Narrow = getSVESafeBitCast(I32, SrcVal, DAG);
 
-      // Set the quiet bit.
-      if (!DAG.isKnownNeverSNaN(SrcVal) && !Flags.hasNoNaNs())
-        NaN = DAG.getNode(ISD::OR, DL, I32, Narrow, ImmV(0x400000));
+      // A NaN must not go through the rounding below, which adds to its
+      // bits: a quiet one with a large payload would carry into the sign and
+      // come out as a zero.  Set the quiet bit unless that is known to be
+      // set already.
+      if (!DAG.isKnownNeverNaN(SrcVal) && !Flags.hasNoNaNs())
+        NaN = DAG.isKnownNeverSNaN(SrcVal)
+                  ? Narrow
+                  : DAG.getNode(ISD::OR, DL, I32, Narrow, ImmV(0x400000));
     } else if (SrcVT == MVT::nxv2f64 &&
                (Subtarget->hasSVE2() || Subtarget->isStreamingSVEAvailable())) {
       // Round to float without introducing rounding errors and try again.
@@ -4996,17 +5001,26 @@ SDValue AArch64TargetLowering::LowerFP_ROUND(SDValue Op,
     SDValue NaN;
     EVT I32 = SrcVT.changeElementType(*DAG.getContext(), MVT::i32);
     EVT F32 = SrcVT.changeElementType(*DAG.getContext(), MVT::f32);
+    // A NaN must not go through the rounding below, which adds to its bits:
+    // a quiet one with a large payload would carry into the sign and come
+    // out as a zero.  That holds for every NaN, not only for signaling ones.
+    bool MaybeNaN =
+        !DAG.isKnownNeverNaN(SrcVal) && !Op->getFlags().hasNoNaNs();
     if (SrcVT.getScalarType() == MVT::f32) {
       bool NeverSNaN = DAG.isKnownNeverSNaN(Narrow);
       Narrow = DAG.getNode(ISD::BITCAST, DL, I32, Narrow);
-      if (!NeverSNaN) {
-        // Set the quiet bit.
-        NaN = DAG.getNode(ISD::OR, DL, I32, Narrow,
-                          DAG.getConstant(0x400000, DL, I32));
+      if (MaybeNaN) {
+        // Set the quiet bit, unless it is known to be set.
+        NaN = NeverSNaN ? Narrow
+                        : DAG.getNode(ISD::OR, DL, I32, Narrow,
+                                      DAG.getConstant(0x400000, DL, I32));
       }
     } else if (SrcVT.getScalarType() == MVT::f64) {
       Narrow = DAG.getNode(AArch64ISD::FCVTXN, DL, F32, Narrow);
       Narrow = DAG.getNode(ISD::BITCAST, DL, I32, Narrow);
+      // The conversion has made a NaN quiet.
+      if (MaybeNaN)
+        NaN = Narrow;
     } else {
       return SDValue();
     }

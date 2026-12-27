@@ -348,13 +348,15 @@ define { bfloat, i32 } @test_frexp_bf16_i32(bfloat %a) nounwind {
 ; WINDOWS-NEXT:    shll v0.4s, v0.4h, #16
 ; WINDOWS-NEXT:    fcvt d0, s0
 ; WINDOWS-NEXT:    bl frexp
-; WINDOWS-NEXT:    fcvtxn s0, d0
+; WINDOWS-NEXT:    fcvtxn s1, d0
 ; WINDOWS-NEXT:    mov w8, #32767 // =0x7fff
+; WINDOWS-NEXT:    fcmp d0, d0
 ; WINDOWS-NEXT:    ldr w0, [sp, #12]
-; WINDOWS-NEXT:    fmov w9, s0
+; WINDOWS-NEXT:    fmov w9, s1
 ; WINDOWS-NEXT:    ubfx w10, w9, #16, #1
 ; WINDOWS-NEXT:    add w8, w9, w8
 ; WINDOWS-NEXT:    add w8, w10, w8
+; WINDOWS-NEXT:    csel w8, w9, w8, vs
 ; WINDOWS-NEXT:    lsr w8, w8, #16
 ; WINDOWS-NEXT:    fmov s0, w8
 ; WINDOWS-NEXT:    // kill: def $h0 killed $h0 killed $s0

@@ -15,9 +15,11 @@ define i32 @testmuwbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintm s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -31,9 +33,11 @@ define i32 @testmuwbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintm s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -91,9 +95,11 @@ define i64 @testmuxbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintm s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -107,9 +113,11 @@ define i64 @testmuxbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintm s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -281,9 +289,11 @@ define i32 @testpuwbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintp s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -297,9 +307,11 @@ define i32 @testpuwbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintp s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -357,9 +369,11 @@ define i64 @testpuxbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintp s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -373,9 +387,11 @@ define i64 @testpuxbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintp s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -547,9 +563,11 @@ define i32 @testzuwbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintz s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -563,9 +581,11 @@ define i32 @testzuwbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintz s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -623,9 +643,11 @@ define i64 @testzuxbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintz s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -639,9 +661,11 @@ define i64 @testzuxbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintz s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -813,9 +837,11 @@ define i32 @testauwbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frinta s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -829,9 +855,11 @@ define i32 @testauwbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frinta s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -889,9 +917,11 @@ define i64 @testauxbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frinta s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -905,9 +935,11 @@ define i64 @testauxbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frinta s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -1079,9 +1111,11 @@ define i32 @testnuwbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintn s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -1095,9 +1129,11 @@ define i32 @testnuwbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintn s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
@@ -1155,9 +1191,11 @@ define i64 @testnuxbf(bfloat %a) {
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-CVT-NEXT:    frintn s0, s0
 ; CHECK-CVT-NEXT:    fmov w9, s0
+; CHECK-CVT-NEXT:    fcmp s0, s0
 ; CHECK-CVT-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-CVT-NEXT:    add w8, w9, w8
 ; CHECK-CVT-NEXT:    add w8, w10, w8
+; CHECK-CVT-NEXT:    csel w8, w9, w8, vs
 ; CHECK-CVT-NEXT:    lsr w8, w8, #16
 ; CHECK-CVT-NEXT:    fmov s0, w8
 ; CHECK-CVT-NEXT:    shll v0.4s, v0.4h, #16
@@ -1171,9 +1209,11 @@ define i64 @testnuxbf(bfloat %a) {
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-FP16-NEXT:    frintn s0, s0
 ; CHECK-FP16-NEXT:    fmov w9, s0
+; CHECK-FP16-NEXT:    fcmp s0, s0
 ; CHECK-FP16-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-FP16-NEXT:    add w8, w9, w8
 ; CHECK-FP16-NEXT:    add w8, w10, w8
+; CHECK-FP16-NEXT:    csel w8, w9, w8, vs
 ; CHECK-FP16-NEXT:    lsr w8, w8, #16
 ; CHECK-FP16-NEXT:    fmov s0, w8
 ; CHECK-FP16-NEXT:    shll v0.4s, v0.4h, #16

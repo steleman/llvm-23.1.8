@@ -296,11 +296,13 @@ define bfloat @t7_strict(bfloat %x) #0 {
 ; CHECK-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-NEXT:    fcvtzs w9, s0
 ; CHECK-NEXT:    scvtf d0, w9
-; CHECK-NEXT:    fcvtxn s0, d0
-; CHECK-NEXT:    fmov w9, s0
+; CHECK-NEXT:    fcvtxn s1, d0
+; CHECK-NEXT:    fcmp d0, d0
+; CHECK-NEXT:    fmov w9, s1
 ; CHECK-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-NEXT:    add w8, w9, w8
 ; CHECK-NEXT:    add w8, w10, w8
+; CHECK-NEXT:    csel w8, w9, w8, vs
 ; CHECK-NEXT:    lsr w8, w8, #16
 ; CHECK-NEXT:    fmov s0, w8
 ; CHECK-NEXT:    // kill: def $h0 killed $h0 killed $s0
@@ -319,11 +321,13 @@ define bfloat @t8_strict(bfloat %x) #0 {
 ; CHECK-NEXT:    shll v0.4s, v0.4h, #16
 ; CHECK-NEXT:    fcvtzu w9, s0
 ; CHECK-NEXT:    ucvtf d0, w9
-; CHECK-NEXT:    fcvtxn s0, d0
-; CHECK-NEXT:    fmov w9, s0
+; CHECK-NEXT:    fcvtxn s1, d0
+; CHECK-NEXT:    fcmp d0, d0
+; CHECK-NEXT:    fmov w9, s1
 ; CHECK-NEXT:    ubfx w10, w9, #16, #1
 ; CHECK-NEXT:    add w8, w9, w8
 ; CHECK-NEXT:    add w8, w10, w8
+; CHECK-NEXT:    csel w8, w9, w8, vs
 ; CHECK-NEXT:    lsr w8, w8, #16
 ; CHECK-NEXT:    fmov s0, w8
 ; CHECK-NEXT:    // kill: def $h0 killed $h0 killed $s0
