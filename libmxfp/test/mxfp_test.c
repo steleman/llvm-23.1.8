@@ -916,9 +916,73 @@ static void test_accelerator(void) {
   mxfp_rt_matrix_release(HB);
   mxfp_rt_matrix_release(NULL);
 
-  static const mxfp_rt_accelerator Acc = {
-      test_accelerator_gemm, test_accelerator_create, test_accelerator_destroy,
-      test_accelerator_matrix_gemm};
+  // Results that are kept, and quantized again, without an accelerator:
+  // everything happens here, with the bits of the ordinary functions.
+  {
+    void *XA = mxfp_rt_matrix_to_device(F, AD, AS, AG, M, K);
+    void *XB = mxfp_rt_matrix_to_device(F, BD, BS, BG, N, K);
+    void *V = mxfp_rt_device_gemm(XA, XB);
+    memset(Got, 0, sizeof(Got));
+    mxfp_rt_values_to_host(V, Got);
+    CHECK(!memcmp(Want, Got, sizeof(Want)), "kept result");
+    // M x N floats quantized to MXFP4 are a matrix of M rows of N columns.
+    void *Q = mxfp_rt_values_quantize(V, MXFP_FMT_MXFP4);
+    uint8_t QD[M * N], QS[M];
+    float QOut[M * M], QWant[M * M];
+    mxfp_quantize_f32(MXFP_FMT_MXFP4, Want, M, N, QD, QS, NULL, NULL);
+    mxfp_tensor TQ = {MXFP_FMT_MXFP4, QD, QS, 1.0f, M, N};
+    mxfp_gemm_f32(&TQ, &TQ, QWant);
+    mxfp_rt_device_gemm_f32(Q, Q, QOut);
+    CHECK(!memcmp(QWant, QOut, sizeof(QWant)), "quantized result");
+    mxfp_rt_values_release(V);
+    mxfp_rt_values_release(NULL);
+    mxfp_rt_matrix_release(Q);
+    mxfp_rt_matrix_release(XA);
+    mxfp_rt_matrix_release(XB);
+  }
+
+  // The scales from the largest magnitudes are the ones of quantization.
+  for (int FI = 0; FI < MXFP_FORMAT_COUNT; ++FI) {
+    const mxfp_format_info *Info = mxfp_get_format_info((mxfp_format)FI);
+    size_t NS = mxfp_scale_count((mxfp_format)FI, K);
+    uint8_t D[M * K], S[M * 4], S2[M * 4];
+    float BlockMax[M * 4], Factors[M * 4], G = 1, G2 = 1, TMax = 0;
+    mxfp_quantize_f32((mxfp_format)FI, A, M, K, D, S, &G, NULL);
+    for (int X = 0; X < M * K; ++X)
+      TMax = fmaxf(TMax, fabsf(A[X]));
+    for (size_t R = 0; R < M; ++R)
+      for (size_t Bk = 0; Bk < NS; ++Bk) {
+        float Mx = 0;
+        for (size_t X = Bk * Info->block_size;
+             X < (Bk + 1) * Info->block_size && X < K; ++X)
+          Mx = fmaxf(Mx, fabsf(A[R * K + X]));
+        BlockMax[R * NS + Bk] = Mx;
+      }
+    CHECK(mxfp_scales_from_amax((mxfp_format)FI, BlockMax, M * NS, TMax, S2,
+                                Factors, &G2) == MXFP_OK,
+          "%s: scales from amax", Info->name);
+    CHECK(!memcmp(S, S2, M * NS) && (!Info->has_global_scale || G == G2),
+          "%s: scales from amax differ", Info->name);
+    // And the factors encode the elements to the same codes.
+    for (int X = 0; X < M * K; ++X) {
+      float Fc = Factors[NS ? X / K * NS + X % K / Info->block_size : 0];
+      uint8_t Code = mxfp_encode_element(Info->element, A[X] * Fc,
+                                         MXFP_ROUND_NEAREST_EVEN, 0);
+      uint8_t Have = Info->element_bits == 8
+                         ? D[X]
+                         : (D[X / K * (K / 2) + X % K / 2] >> (X % 2 * 4)) & 15;
+      CHECK(Code == Have, "%s: element %d from its factor", Info->name, X);
+    }
+  }
+
+  static const mxfp_rt_accelerator Acc = {test_accelerator_gemm,
+                                          test_accelerator_create,
+                                          test_accelerator_destroy,
+                                          test_accelerator_matrix_gemm,
+                                          NULL,
+                                          NULL,
+                                          NULL,
+                                          NULL};
   mxfp_rt_set_accelerator(&Acc);
   AcceleratorResult = MXFP_ERR_UNSUPPORTED; // declines: computed here
   mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);

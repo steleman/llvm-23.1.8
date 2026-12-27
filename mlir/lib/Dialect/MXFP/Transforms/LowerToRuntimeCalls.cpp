@@ -58,7 +58,10 @@ private:
   MLIRContext *ctx() { return module.getContext(); }
 
   static bool isMatrix(Type type) { return isa<MatrixType>(type); }
-  static bool isDevice(Type type) { return isa<DeviceMatrixType>(type); }
+  /// A matrix or a result that is kept on a device: one handle.
+  static bool isDevice(Type type) {
+    return isa<DeviceMatrixType, DeviceValuesType>(type);
+  }
   /// A type that this pass replaces.
   static bool isOurs(Type type) { return isMatrix(type) || isDevice(type); }
 
@@ -158,6 +161,8 @@ private:
   void define(QuantizeOp op);
   void define(func::CallOp op);
   void define(ToDeviceOp op);
+  void define(DeviceMatmulTransposedKeepOp op);
+  void define(DeviceQuantizeOp op);
 
   void lower(DequantizeOp op);
   void lower(GlobalScaleOp op);
@@ -165,6 +170,7 @@ private:
   void lower(DotOp op);
   void lower(ReleaseOp op);
   void lower(DeviceMatmulTransposedOp op);
+  void lower(FromDeviceOp op);
   void lower(func::ReturnOp op);
   void lower(cf::BranchOp op);
   void lower(cf::CondBranchOp op);
@@ -210,6 +216,10 @@ Value Lowering::handleOf(Value deviceMatrix) {
   assert(def && "the handles of block arguments are recorded first");
   if (auto toDevice = dyn_cast<ToDeviceOp>(def))
     define(toDevice);
+  else if (auto keep = dyn_cast<DeviceMatmulTransposedKeepOp>(def))
+    define(keep);
+  else if (auto quantize = dyn_cast<DeviceQuantizeOp>(def))
+    define(quantize);
   else
     define(cast<func::CallOp>(def));
   return handles.lookup(deviceMatrix);
@@ -328,10 +338,47 @@ void Lowering::define(ToDeviceOp op) {
   replaced.push_back(op);
 }
 
+void Lowering::define(DeviceMatmulTransposedKeepOp op) {
+  if (!defined.insert(op).second)
+    return;
+  Value lhs = handleOf(op.getLhs()), rhs = handleOf(op.getRhs());
+  OpBuilder b(op);
+  handles[op.getResult()] =
+      callRuntime(b, op.getLoc(), "mxfp_rt_device_gemm",
+                  LLVM::LLVMPointerType::get(ctx()), {lhs, rhs});
+  replaced.push_back(op);
+}
+
+void Lowering::define(DeviceQuantizeOp op) {
+  if (!defined.insert(op).second)
+    return;
+  Value values = handleOf(op.getValues());
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  handles[op.getResult()] = callRuntime(
+      b, loc, "mxfp_rt_values_quantize", LLVM::LLVMPointerType::get(ctx()),
+      {values,
+       constI32(b, loc,
+                static_cast<int32_t>(op.getResult().getType().getFormat()))});
+  replaced.push_back(op);
+}
+
+void Lowering::lower(FromDeviceOp op) {
+  Value values = handleOf(op.getValues());
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  callRuntime(b, loc, "mxfp_rt_values_to_host", Type(),
+              {values, toPointer(b, loc, op.getDst())});
+  op.erase();
+}
+
 void Lowering::lower(ReleaseOp op) {
   Value handle = handleOf(op.getMatrix());
   OpBuilder b(op);
-  callRuntime(b, op.getLoc(), "mxfp_rt_matrix_release", Type(), {handle});
+  bool isValues = isa<DeviceValuesType>(op.getMatrix().getType());
+  callRuntime(b, op.getLoc(),
+              isValues ? "mxfp_rt_values_release" : "mxfp_rt_matrix_release",
+              Type(), {handle});
   op.erase();
 }
 
@@ -461,6 +508,12 @@ LogicalResult Lowering::run() {
       define(call);
     else if (auto toDevice = dyn_cast<ToDeviceOp>(op))
       define(toDevice);
+    else if (auto keep = dyn_cast<DeviceMatmulTransposedKeepOp>(op))
+      define(keep);
+    else if (auto deviceQuantize = dyn_cast<DeviceQuantizeOp>(op))
+      define(deviceQuantize);
+    else if (auto fromDevice = dyn_cast<FromDeviceOp>(op))
+      lower(fromDevice);
     else if (auto release = dyn_cast<ReleaseOp>(op))
       lower(release);
     else if (auto deviceMatmul = dyn_cast<DeviceMatmulTransposedOp>(op))

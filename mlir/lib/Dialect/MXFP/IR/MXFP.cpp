@@ -286,6 +286,67 @@ LogicalResult MatmulTransposedOp::verify() {
   return success();
 }
 
+LogicalResult
+DeviceValuesType::verify(function_ref<InFlightDiagnostic()> emitError,
+                         ArrayRef<int64_t> shape) {
+  return verifyShape(emitError, shape);
+}
+
+Type DeviceValuesType::parse(AsmParser &parser) {
+  SmallVector<int64_t, 2> shape;
+  SMLoc shapeLoc;
+  if (parser.parseLess() || parser.getCurrentLocation(&shapeLoc) ||
+      parser.parseDimensionList(shape, /*allowDynamic=*/true,
+                                /*withTrailingX=*/false) ||
+      parser.parseGreater())
+    return {};
+  return parser.getChecked<DeviceValuesType>(shapeLoc, parser.getContext(),
+                                             ArrayRef<int64_t>(shape));
+}
+
+void DeviceValuesType::print(AsmPrinter &printer) const {
+  printer << "<";
+  printer.printDimensionList(getShape());
+  printer << ">";
+}
+
+LogicalResult DeviceMatmulTransposedKeepOp::verify() {
+  MatrixType lhs = getLhs().getType().getHostType();
+  MatrixType rhs = getRhs().getType().getHostType();
+  if (failed(verifyOperands(*this, lhs, rhs)))
+    return failure();
+  DeviceValuesType result = getResult().getType();
+  if (!compatible(lhs.getRows(), result.getRows()) ||
+      !compatible(rhs.getRows(), result.getCols()))
+    return emitOpError() << "result must have the rows of the first operand "
+                            "by the rows of the second ("
+                         << lhs.getRows() << "x" << rhs.getRows() << ") but is "
+                         << result;
+  return success();
+}
+
+LogicalResult DeviceQuantizeOp::verify() {
+  DeviceValuesType values = getValues().getType();
+  MatrixType matrix = getResult().getType().getHostType();
+  if (!compatible(values.getRows(), matrix.getRows()) ||
+      !compatible(values.getCols(), matrix.getCols()))
+    return emitOpError() << "result must have the shape of the operand, "
+                         << values << ", but is " << getResult().getType();
+  return success();
+}
+
+LogicalResult FromDeviceOp::verify() {
+  if (failed(verifyContiguous(*this, getDst(), "the destination")))
+    return failure();
+  DeviceValuesType values = getValues().getType();
+  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  if (!compatible(values.getRows(), shape[0]) ||
+      !compatible(values.getCols(), shape[1]))
+    return emitOpError() << "shape of the destination (" << shape[0] << "x"
+                         << shape[1] << ") does not match " << values;
+  return success();
+}
+
 LogicalResult ToDeviceOp::verify() {
   if (getResult().getType().getHostType() != getMatrix().getType())
     return emitOpError() << "result must have the format and the shape of "

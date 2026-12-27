@@ -211,3 +211,32 @@ func.func @device_caller(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
   mxfp.release %x : !mxfp.device_matrix<nvfp4, 4x64>
   return
 }
+
+// Results that are kept on a device: a handle as well, with its own release.
+
+// CHECK-LABEL: func.func @chain(
+// CHECK-SAME:    %[[X:.*]]: !llvm.ptr, %[[W:.*]]: !llvm.ptr, %[[C:.*]]: memref<8x64xf32>) -> !llvm.ptr
+// CHECK:       %[[R:.*]] = call @mxfp_rt_device_gemm(%[[X]], %[[W]]) : (!llvm.ptr, !llvm.ptr) -> !llvm.ptr
+// CHECK:       %[[FMT:.*]] = arith.constant 3 : i32
+// CHECK:       %[[H:.*]] = call @mxfp_rt_values_quantize(%[[R]], %[[FMT]]) : (!llvm.ptr, i32) -> !llvm.ptr
+// CHECK:       call @mxfp_rt_values_release(%[[R]])
+// CHECK:       %[[R2:.*]] = call @mxfp_rt_device_gemm(%[[H]], %[[W]])
+// CHECK:       call @mxfp_rt_matrix_release(%[[H]])
+// CHECK:       call @mxfp_rt_values_to_host(%[[R2]], %{{.*}}) : (!llvm.ptr, !llvm.ptr) -> ()
+// CHECK:       return %[[R2]] : !llvm.ptr
+func.func @chain(%x: !mxfp.device_matrix<nvfp4, 8x64>,
+                 %w: !mxfp.device_matrix<nvfp4, 64x64>, %c: memref<8x64xf32>)
+    -> !mxfp.device_values<8x64> {
+  %r = mxfp.device_matmul_transposed_keep %x, %w
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 64x64>
+        to !mxfp.device_values<8x64>
+  %h = mxfp.device_quantize %r
+      : !mxfp.device_values<8x64> to !mxfp.device_matrix<nvfp4, 8x64>
+  mxfp.release %r : !mxfp.device_values<8x64>
+  %r2 = mxfp.device_matmul_transposed_keep %h, %w
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 64x64>
+        to !mxfp.device_values<8x64>
+  mxfp.release %h : !mxfp.device_matrix<nvfp4, 8x64>
+  mxfp.from_device %r2 into %c : !mxfp.device_values<8x64>, memref<8x64xf32>
+  return %r2 : !mxfp.device_values<8x64>
+}

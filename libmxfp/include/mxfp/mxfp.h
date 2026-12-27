@@ -171,6 +171,19 @@ MXFP_API int mxfp_dequantize_bf16(mxfp_format fmt, const uint8_t *data,
                                   const uint8_t *scales, float global,
                                   size_t rows, size_t cols, uint16_t *dst);
 
+/* The second half of quantization, for code that finds the largest
+   magnitudes itself (libmxfp_cuda does, on the GPU): from the largest
+   magnitude of each of `nblocks` blocks and of the whole tensor, the block
+   scales, the factor that each block's elements are multiplied by before
+   they are encoded, and the global scale.  For a format without block scales
+   there is one factor and `block_amax`, `nblocks` and `scales` are unused;
+   `tensor_amax` is only used by the formats with a global scale, and
+   `global` may be NULL. */
+MXFP_API int mxfp_scales_from_amax(mxfp_format fmt, const float *block_amax,
+                                   size_t nblocks, float tensor_amax,
+                                   uint8_t *scales, float *factors,
+                                   float *global);
+
 /*--- Arithmetic on quantized data ------------------------------------------*/
 
 /* One operand of a product: `rows` x `cols`, blocks along the rows. */
@@ -271,6 +284,14 @@ typedef struct mxfp_rt_accelerator {
   void *(*matrix_create)(const mxfp_tensor *host);
   void (*matrix_destroy)(void *matrix);
   int (*matrix_gemm)(const void *a, const void *b, float *c);
+  /* The same product with the result left on the device, as rows of floats,
+     or NULL; its copy to host memory; its release; and its quantization on
+     the device to a matrix as matrix_create returns, or NULL, with the
+     global scale stored through `global`. */
+  void *(*values_gemm)(const void *a, const void *b);
+  int (*values_download)(const void *values, float *dst);
+  void (*values_destroy)(void *values);
+  void *(*values_quantize)(const void *values, mxfp_format fmt, float *global);
 } mxfp_rt_accelerator;
 
 /* The structure must stay valid while it is installed. */
@@ -295,6 +316,25 @@ MXFP_API void *mxfp_rt_matrix_to_device(int32_t fmt, const uint8_t *data,
                                         size_t rows, size_t cols);
 MXFP_API void mxfp_rt_matrix_release(void *matrix);
 MXFP_API void mxfp_rt_device_gemm_f32(const void *a, const void *b, float *c);
+
+/* Results that stay on a device as well (the dialect's !mxfp.device_values).
+
+   mxfp_rt_device_gemm is the same product with the result kept: it returns
+   a handle for rows(a) x rows(b) floats, on the device if the operands are
+   there.  mxfp_rt_values_to_host copies them to host memory, and
+   mxfp_rt_values_release frees the handle.
+
+   mxfp_rt_values_quantize quantizes such a result to a format, to nearest
+   even, and returns a matrix handle as mxfp_rt_matrix_to_device does, to be
+   released with mxfp_rt_matrix_release.  With an accelerator that can, this
+   happens on the device, so that the result of one product becomes an
+   operand of the next without leaving it; the bytes are the ones that
+   mxfp_quantize_f32 produces.  Otherwise it happens here, in buffers that
+   belong to the handle. */
+MXFP_API void *mxfp_rt_device_gemm(const void *a, const void *b);
+MXFP_API void mxfp_rt_values_to_host(const void *values, float *dst);
+MXFP_API void mxfp_rt_values_release(void *values);
+MXFP_API void *mxfp_rt_values_quantize(const void *values, int32_t fmt);
 
 /*--- Kernels ----------------------------------------------------------------*/
 

@@ -84,6 +84,22 @@ MXFP_API void mxfp_cuda_matrix_destroy(mxfp_cuda_matrix *matrix);
 MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
                                        const mxfp_cuda_matrix *b, float *c);
 
+/* Quantizes floats that are on the device, `values` being rows x cols of
+   them row-major, to a matrix on the device, to nearest even.  The result
+   has the bytes that mxfp_quantize_f32 produces from the same floats.  The
+   number of columns must be a multiple of 32 and the format one with block
+   scales. */
+MXFP_API int mxfp_cuda_quantize_f32_device(mxfp_format format,
+                                           const float *values, size_t rows,
+                                           size_t cols,
+                                           mxfp_cuda_matrix **matrix);
+
+/* Copies a matrix back: its element data, its block scales in the row-major
+   order of libmxfp, and its global scale (`global` may be NULL). */
+MXFP_API int mxfp_cuda_matrix_download(const mxfp_cuda_matrix *matrix,
+                                       uint8_t *data, uint8_t *scales,
+                                       float *global);
+
 /*--- Code that a compiler generated -----------------------------------------*/
 
 /* When this library is loaded it installs itself as the accelerator of the
@@ -91,7 +107,9 @@ MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
    are what the MLIR `mxfp` dialect lowers its products to:
    mxfp_rt_gemm_f32 for `mxfp.matmul_transposed`, and
    mxfp_rt_matrix_to_device and mxfp_rt_device_gemm_f32 for matrices that
-   the program keeps on the device (`!mxfp.device_matrix`).  A program compiled
+   the program keeps on the device (`!mxfp.device_matrix`), and
+   mxfp_rt_device_gemm and mxfp_rt_values_quantize for results that stay
+   there (`!mxfp.device_values`).  A program compiled
    from that dialect therefore uses the GPU when it is linked with, or simply
    loads, this library, and the processor otherwise, without being recompiled.
 

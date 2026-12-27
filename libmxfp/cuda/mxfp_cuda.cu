@@ -32,6 +32,8 @@
 #include "cutlass/gemm/kernel/tile_scheduler_params.h"
 #include "cutlass/util/packed_stride.hpp"
 
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -283,6 +285,213 @@ int gemmOnDevice(const mxfp_cuda_matrix &A, const mxfp_cuda_matrix &B,
 
 } // namespace
 
+//--- Quantization on the device ---------------------------------------------//
+//
+// The largest magnitude of each block is found on the device and the
+// elements are encoded there.  In between, the scales are computed by
+// libmxfp on the host from those magnitudes, which are a small fraction of
+// the data, so that they are the ones that mxfp_quantize_f32 chooses.  The
+// encodings are the device's own conversions, which the tests in test/gpu
+// show to agree with libmxfp's.
+//
+// The kernels are static rather than in the unnamed namespace, which nvcc
+// does not accept for kernels when that namespace is opened more than once.
+
+/// Out[b] = the largest magnitude in block b, ignoring NaNs.
+static __global__ void blockAmaxKernel(const float *X, size_t Cols, int Block,
+                                size_t BlocksPerRow, size_t NBlocks,
+                                float *Out) {
+  size_t B = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (B >= NBlocks)
+    return;
+  const float *P = X + (B / BlocksPerRow) * Cols + (B % BlocksPerRow) * Block;
+  float Max = 0.0f;
+  for (int I = 0; I < Block; ++I) {
+    float A = fabsf(P[I]);
+    if (A > Max)
+      Max = A;
+  }
+  Out[B] = Max;
+}
+
+/// One element, scaled and encoded as mxfp_encode_element does to nearest
+/// even.  A NaN keeps its sign in the 8-bit formats, as in libmxfp on a
+/// processor whose multiplication keeps it; the sign is taken from the
+/// element itself because the device's multiplication does not.
+static __device__ inline uint8_t encodeElement(float X, float Factor,
+                                               int Element) {
+  float V = X * Factor;
+  if (Element == MXFP_ELEM_E2M1)
+    return __nv_cvt_float_to_fp4(V, __NV_E2M1, cudaRoundNearest);
+  if (V != V)
+    return (uint8_t)((signbit(X) ? 0x80 : 0) |
+                     (Element == MXFP_ELEM_E4M3 ? 0x7f : 0x7e));
+  return __nv_cvt_float_to_fp8(V, __NV_SATFINITE,
+                               Element == MXFP_ELEM_E4M3 ? __NV_E4M3
+                                                         : __NV_E5M2);
+}
+
+/// One byte of element data per thread: an 8-bit element, or two 4-bit ones
+/// with the first in the low four bits.
+static __global__ void encodeKernel(const float *X, const float *Factors, size_t Cols,
+                             int Block, size_t BlocksPerRow, size_t RowBytes,
+                             size_t NBytes, int Element, uint8_t *Out) {
+  size_t I = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (I >= NBytes)
+    return;
+  size_t Row = I / RowBytes, Byte = I % RowBytes;
+  const float *XRow = X + Row * Cols;
+  const float *FRow = Factors + Row * BlocksPerRow;
+  if (Element != MXFP_ELEM_E2M1) {
+    Out[I] = encodeElement(XRow[Byte], FRow[Byte / Block], Element);
+    return;
+  }
+  size_t Col = 2 * Byte; // the number of columns is even
+  uint8_t Lo = encodeElement(XRow[Col], FRow[Col / Block], Element);
+  uint8_t Hi = encodeElement(XRow[Col + 1], FRow[(Col + 1) / Block], Element);
+  Out[I] = (uint8_t)(Lo | (Hi << 4));
+}
+
+static unsigned gridFor(size_t N) { return (unsigned)((N + 255) / 256); }
+
+extern "C" int mxfp_cuda_quantize_f32_device(mxfp_format Format,
+                                             const float *Values, size_t Rows,
+                                             size_t Cols,
+                                             mxfp_cuda_matrix **Out) {
+  if (!Values || !Out)
+    return MXFP_ERR_ARGUMENT;
+  if (int Status = checkShape(Format, Rows, Cols))
+    return Status;
+  const mxfp_format_info *I = mxfp_get_format_info(Format);
+  size_t Block = I->block_size, BlocksPerRow = Cols / Block;
+  if (Cols % Block != 0) // only whole blocks
+    return MXFP_ERR_UNSUPPORTED;
+  size_t NBlocks = Rows * BlocksPerRow;
+  size_t RowBytes = mxfp_data_bytes(Format, Cols), Padded = padRows(Rows);
+
+  // The largest magnitudes, to the host; the scales and factors, back.
+  DeviceBuffer DAMax, DFactors, DData, DScales;
+  if (!DAMax.alloc(NBlocks * sizeof(float)))
+    return MXFP_ERR_MEMORY;
+  blockAmaxKernel<<<gridFor(NBlocks), 256>>>(
+      Values, Cols, (int)Block, BlocksPerRow, NBlocks,
+      static_cast<float *>(DAMax.Ptr));
+  std::vector<float> AMax(NBlocks), Factors(NBlocks);
+  if (cudaMemcpy(AMax.data(), DAMax.Ptr, NBlocks * sizeof(float),
+                 cudaMemcpyDeviceToHost) != cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  float TensorAMax = 0.0f, Global = 1.0f;
+  for (float A : AMax)
+    if (A > TensorAMax)
+      TensorAMax = A;
+  std::vector<uint8_t> Scales(NBlocks);
+  if (int Status =
+          mxfp_scales_from_amax(Format, AMax.data(), NBlocks, TensorAMax,
+                                Scales.data(), Factors.data(), &Global))
+    return Status;
+  std::vector<uint8_t> Tiled(mxfp_swizzled_scale_bytes(Rows, BlocksPerRow));
+  mxfp_swizzle_scales(Scales.data(), Rows, BlocksPerRow, Tiled.data());
+
+  if (!DFactors.upload(Factors.data(), NBlocks * sizeof(float)) ||
+      !DScales.upload(Tiled.data(), Tiled.size()) ||
+      !DData.alloc(Padded * RowBytes))
+    return MXFP_ERR_MEMORY;
+  if (cudaMemset(DData.Ptr, 0, Padded * RowBytes) != cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  encodeKernel<<<gridFor(Rows * RowBytes), 256>>>(
+      Values, static_cast<const float *>(DFactors.Ptr), Cols, (int)Block,
+      BlocksPerRow, RowBytes, Rows * RowBytes, (int)I->element,
+      static_cast<uint8_t *>(DData.Ptr));
+  if (cudaDeviceSynchronize() != cudaSuccess)
+    return MXFP_ERR_DEVICE;
+
+  mxfp_cuda_matrix *Matrix = new (std::nothrow) mxfp_cuda_matrix{
+      Format,      Rows,         Cols, I->has_global_scale ? Global : 1.0f,
+      DData.Ptr,   DScales.Ptr,  Tiled.size(), true, true};
+  if (!Matrix)
+    return MXFP_ERR_MEMORY;
+  DData.Ptr = DScales.Ptr = nullptr; // the matrix owns them now
+  *Out = Matrix;
+  return MXFP_OK;
+}
+
+extern "C" int mxfp_cuda_matrix_download(const mxfp_cuda_matrix *Matrix,
+                                         uint8_t *Data, uint8_t *Scales,
+                                         float *Global) {
+  if (!Matrix || !Data || !Scales)
+    return MXFP_ERR_ARGUMENT;
+  size_t RowBytes = mxfp_data_bytes(Matrix->Format, Matrix->Cols);
+  size_t RowScales = mxfp_scale_count(Matrix->Format, Matrix->Cols);
+  std::vector<uint8_t> Tiled(Matrix->ScaleBytes);
+  if (cudaMemcpy(Data, Matrix->Data, Matrix->Rows * RowBytes,
+                 cudaMemcpyDeviceToHost) != cudaSuccess ||
+      cudaMemcpy(Tiled.data(), Matrix->Scales, Tiled.size(),
+                 cudaMemcpyDeviceToHost) != cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  mxfp_unswizzle_scales(Tiled.data(), Matrix->Rows, RowScales, Scales);
+  if (Global)
+    *Global = Matrix->Global;
+  return MXFP_OK;
+}
+
+//--- The accelerator of the mxfp_rt_ functions ------------------------------//
+
+/// A product that stays on the device.
+struct CudaValues {
+  float *Ptr;
+  size_t Rows, Cols;
+};
+
+static void *acceleratedValuesGemm(const void *AMatrix, const void *BMatrix) {
+  auto *A = static_cast<const mxfp_cuda_matrix *>(AMatrix);
+  auto *B = static_cast<const mxfp_cuda_matrix *>(BMatrix);
+  DeviceBuffer DC;
+  if (!DC.alloc(A->Rows * B->Rows * sizeof(float)) ||
+      mxfp_cuda_gemm_f32_device(A, B, static_cast<float *>(DC.Ptr)) != MXFP_OK)
+    return nullptr;
+  CudaValues *V = new (std::nothrow)
+      CudaValues{static_cast<float *>(DC.Ptr), A->Rows, B->Rows};
+  if (V)
+    DC.Ptr = nullptr;
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (V && Verbose)
+    fprintf(stderr,
+            "libmxfp_cuda: %zu x %zu x %zu product of %s and %s kept on the "
+            "device: %s\n",
+            A->Rows, B->Rows, A->Cols, mxfp_get_format_info(A->Format)->name,
+            mxfp_get_format_info(B->Format)->name, device().Name);
+  return V;
+}
+
+static int acceleratedValuesDownload(const void *Values, float *Dst) {
+  auto *V = static_cast<const CudaValues *>(Values);
+  return cudaMemcpy(Dst, V->Ptr, V->Rows * V->Cols * sizeof(float),
+                    cudaMemcpyDeviceToHost) == cudaSuccess
+             ? MXFP_OK
+             : MXFP_ERR_DEVICE;
+}
+
+static void acceleratedValuesDestroy(void *Values) {
+  auto *V = static_cast<CudaValues *>(Values);
+  cudaFree(V->Ptr);
+  delete V;
+}
+
+static void *acceleratedValuesQuantize(const void *Values, mxfp_format Format,
+                                       float *Global) {
+  auto *V = static_cast<const CudaValues *>(Values);
+  mxfp_cuda_matrix *Matrix = nullptr;
+  if (mxfp_cuda_quantize_f32_device(Format, V->Ptr, V->Rows, V->Cols,
+                                    &Matrix) != MXFP_OK)
+    return nullptr;
+  *Global = Matrix->Global;
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (Verbose)
+    fprintf(stderr, "libmxfp_cuda: %zu x %zu quantized to %s on the device\n",
+            V->Rows, V->Cols, mxfp_get_format_info(Format)->name);
+  return Matrix;
+}
+
 // The accelerator of mxfp_rt_gemm_f32: products that are large enough to
 // be worth the copies go to the GPU; the others, and whatever the GPU has
 // no kernel for, are declined and computed by libmxfp.
@@ -338,8 +547,10 @@ static int acceleratedMatrixGemm(const void *AMatrix, const void *BMatrix,
 }
 
 static const mxfp_rt_accelerator CudaAccelerator = {
-    acceleratedGemm, acceleratedCreate, acceleratedDestroy,
-    acceleratedMatrixGemm};
+    acceleratedGemm,           acceleratedCreate,
+    acceleratedDestroy,        acceleratedMatrixGemm,
+    acceleratedValuesGemm,     acceleratedValuesDownload,
+    acceleratedValuesDestroy,  acceleratedValuesQuantize};
 
 // Loading the library is enough: nothing has to be compiled for it.
 __attribute__((constructor)) static void installAccelerator() {

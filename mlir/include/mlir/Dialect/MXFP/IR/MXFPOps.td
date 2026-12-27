@@ -164,6 +164,35 @@ def MXFP_DeviceMatrix : TypeDef<MXFP_Dialect, "DeviceMatrix"> {
   }];
 }
 
+def MXFP_DeviceValues : TypeDef<MXFP_Dialect, "DeviceValues"> {
+  let mnemonic = "device_values";
+  let summary = "A matrix of floats that stays on a device";
+  let description = [{
+    Syntax:
+
+    ```
+    device-values-type ::= `!mxfp.device_values` `<` dim `x` dim `>`
+    ```
+
+    The result of a product, as `f32` values, left where it was computed:
+    on a GPU if the program runs with one, in the runtime's memory
+    otherwise. It can be quantized there into an operand of the next
+    product (`mxfp.device_quantize`), copied to a `memref`
+    (`mxfp.from_device`), and must be given up with `mxfp.release`.
+
+    Example: `!mxfp.device_values<128x4096>`
+  }];
+  let parameters = (ins ArrayRefParameter<"int64_t">:$shape);
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    int64_t getRows() const { return getShape()[0]; }
+    int64_t getCols() const { return getShape()[1]; }
+  }];
+}
+
+def MXFP_AnyDevice : AnyTypeOf<[MXFP_DeviceMatrix, MXFP_DeviceValues]>;
+
 //===----------------------------------------------------------------------===//
 // Operations
 //===----------------------------------------------------------------------===//
@@ -322,13 +351,17 @@ def MXFP_ToDeviceOp : MXFP_Op<"to_device"> {
 def MXFP_ReleaseOp : MXFP_Op<"release"> {
   let summary = "Give up a matrix that was kept for products";
   let description = [{
-    Frees what `mxfp.to_device` made. The value must not be used afterwards.
+    Frees a matrix or a result that is kept on a device: what
+    `mxfp.to_device`, `mxfp.device_quantize` or
+    `mxfp.device_matmul_transposed_keep` made. The value must not be used
+    afterwards.
 
     ```mlir
     mxfp.release %w : !mxfp.device_matrix<nvfp4, 4096x4096>
+    mxfp.release %r : !mxfp.device_values<128x4096>
     ```
   }];
-  let arguments = (ins MXFP_DeviceMatrix:$matrix);
+  let arguments = (ins MXFP_AnyDevice:$matrix);
   let assemblyFormat = "$matrix attr-dict `:` qualified(type($matrix))";
 }
 
@@ -352,6 +385,75 @@ def MXFP_DeviceMatmulTransposedOp : MXFP_Op<"device_matmul_transposed"> {
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict
     `:` qualified(type($lhs)) `,` qualified(type($rhs)) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DeviceMatmulTransposedKeepOp
+    : MXFP_Op<"device_matmul_transposed_keep"> {
+  let summary = "Product of two kept matrices, with the result kept as well";
+  let description = [{
+    `c = a * transpose(b)` as `mxfp.device_matmul_transposed` computes it,
+    with the result left where it was computed instead of copied to host
+    memory: rows of the first operand by rows of the second.
+
+    ```mlir
+    %r = mxfp.device_matmul_transposed_keep %x, %w
+        : !mxfp.device_matrix<nvfp4, 128x4096>,
+          !mxfp.device_matrix<nvfp4, 4096x4096>
+          to !mxfp.device_values<128x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceMatrix:$lhs, MXFP_DeviceMatrix:$rhs);
+  let results = (outs MXFP_DeviceValues:$result);
+  let assemblyFormat = [{
+    $lhs `,` $rhs attr-dict `:` qualified(type($lhs)) `,`
+    qualified(type($rhs)) `to` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DeviceQuantizeOp : MXFP_Op<"device_quantize"> {
+  let summary = "Quantize a kept result into a kept matrix";
+  let description = [{
+    Quantizes a result that is kept on a device to the format of the result
+    type, to nearest even, into a matrix that is kept there as well: the
+    result of one product becomes an operand of the next without being
+    copied to host memory and back. The matrix has the element data and the
+    scales that `mxfp.quantize` gives for the same values. Blocks run along
+    the rows of the result.
+
+    Both the operand and the result still have to be released.
+
+    ```mlir
+    %h = mxfp.device_quantize %r
+        : !mxfp.device_values<128x4096> to !mxfp.device_matrix<nvfp4, 128x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceValues:$values);
+  let results = (outs MXFP_DeviceMatrix:$result);
+  let assemblyFormat = [{
+    $values attr-dict `:` qualified(type($values)) `to`
+    qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_FromDeviceOp : MXFP_Op<"from_device"> {
+  let summary = "Copy a kept result to host memory";
+  let description = [{
+    Copies the values of a result that is kept on a device to a `memref` of
+    `f32`.
+
+    ```mlir
+    mxfp.from_device %r into %c
+        : !mxfp.device_values<128x4096>, memref<128x4096xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceValues:$values,
+                       MemRefRankOf<[F32], [2]>:$dst);
+  let assemblyFormat = [{
+    $values `into` $dst attr-dict `:` qualified(type($values)) `,` type($dst)
   }];
   let hasVerifier = 1;
 }

@@ -91,3 +91,24 @@ func.func @device(%data: memref<?xi8>, %scales: memref<?xi8>, %global: f32,
   mxfp.release %d : !mxfp.device_matrix<nvfp4, 8x64>
   return
 }
+
+// CHECK-LABEL: func @device_values(
+// CHECK-SAME: !mxfp.device_values<?x64>
+func.func @device_values(%a: !mxfp.device_matrix<nvfp4, 8x64>,
+                         %b: !mxfp.device_matrix<nvfp4, 64x64>,
+                         %other: !mxfp.device_values<?x64>,
+                         %c: memref<8x64xf32>) {
+  // CHECK: mxfp.device_matmul_transposed_keep %{{.*}}, %{{.*}} : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 64x64> to !mxfp.device_values<8x64>
+  %r = mxfp.device_matmul_transposed_keep %a, %b
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 64x64>
+        to !mxfp.device_values<8x64>
+  // CHECK: mxfp.device_quantize %{{.*}} : !mxfp.device_values<8x64> to !mxfp.device_matrix<mxfp8_e4m3, 8x64>
+  %q = mxfp.device_quantize %r
+      : !mxfp.device_values<8x64> to !mxfp.device_matrix<mxfp8_e4m3, 8x64>
+  // CHECK: mxfp.from_device %{{.*}} into %{{.*}} : !mxfp.device_values<8x64>, memref<8x64xf32>
+  mxfp.from_device %r into %c : !mxfp.device_values<8x64>, memref<8x64xf32>
+  // CHECK: mxfp.release %{{.*}} : !mxfp.device_values<8x64>
+  mxfp.release %r : !mxfp.device_values<8x64>
+  mxfp.release %q : !mxfp.device_matrix<mxfp8_e4m3, 8x64>
+  return
+}

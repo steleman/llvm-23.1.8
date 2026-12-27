@@ -112,6 +112,16 @@ this library is loaded and a reference to the host buffers when it is not,
 and `mxfp_rt_device_gemm_f32()` multiplies two handles where they are. The
 MLIR type `!mxfp.device_matrix` lowers to these.
 
+Results can stay there too. `mxfp_rt_device_gemm()` keeps the product on the
+device, `mxfp_rt_values_quantize()` quantizes it there into the operand of
+the next product, and `mxfp_rt_values_to_host()` fetches it
+(`!mxfp.device_values` in MLIR). The quantization on the GPU,
+`mxfp_cuda_quantize_f32_device()`, finds the largest magnitudes and encodes
+the elements on the device, and has libmxfp compute the scales from those
+magnitudes on the host (`mxfp_scales_from_amax()`), so that the result has
+the bytes of `mxfp_quantize_f32`; `mxfp_cuda_matrix_download()` brings a
+matrix back. It is to nearest even only, and for whole blocks.
+
 Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
 kernel for the operands, without computing anything, so that the caller can
 use `mxfp_gemm_f32` instead.

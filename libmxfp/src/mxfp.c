@@ -367,6 +367,62 @@ static float src_amax(const mxfp_kernels *K, const Source *S, size_t N) {
   return Max;
 }
 
+// The global scale: maps the tensor's largest magnitude to the largest value
+// a block can hold.  Enc is what encoding multiplies by, Dec its reciprocal.
+static void global_scales(const mxfp_format_info *I, float AMax, float *Enc,
+                          float *Dec) {
+  float Range =
+      I->scale == MXFP_SCALE_E4M3 ? 448.0f * I->element_max : I->element_max;
+  *Enc = f32_min(Range / AMax, FLT_MAX_);
+  if (AMax == 0.0f || *Enc == 0.0f)
+    *Enc = 1.0f;
+  *Dec = (float)(1.0 / (double)*Enc);
+}
+
+// The scales of N blocks from their largest magnitudes, and the factors that
+// move the elements of each block into the element range.
+static void block_scales(const mxfp_format_info *I, const float *AMax, size_t N,
+                         float GlobalEnc, float GlobalDec, uint8_t *Scales,
+                         float *Enc) {
+  float MaxRcp = 1.0f / I->element_max;
+  if (I->scale == MXFP_SCALE_E8M0) {
+    for (size_t J = 0; J < N; ++J) {
+      uint8_t S = mxfp_e8m0_from_f32(AMax[J] * MaxRcp);
+      Scales[J] = S;
+      Enc[J] = e8m0_reciprocal(S);
+    }
+    return;
+  }
+  for (size_t J = 0; J < N; ++J) { // E4M3
+    float Dec = AMax[J] * (GlobalEnc * MaxRcp);
+    uint8_t S = mxfp_encode_element(MXFP_ELEM_E4M3, f32_min(Dec, FLT_MAX_),
+                                    MXFP_ROUND_NEAREST_EVEN, 0);
+    Scales[J] = S;
+    Enc[J] =
+        f32_min(1.0f / (DecodeTable[MXFP_ELEM_E4M3][S] * GlobalDec), FLT_MAX_);
+  }
+}
+
+int mxfp_scales_from_amax(mxfp_format Fmt, const float *BlockAMax,
+                          size_t NBlocks, float TensorAMax, uint8_t *Scales,
+                          float *Factors, float *Global) {
+  const mxfp_format_info *I = mxfp_get_format_info(Fmt);
+  if (!I)
+    return MXFP_ERR_FORMAT;
+  if (!Factors || (I->block_size && NBlocks && (!BlockAMax || !Scales)))
+    return MXFP_ERR_ARGUMENT;
+  float GlobalEnc = 1.0f, GlobalDec = 1.0f;
+  if (I->has_global_scale)
+    global_scales(I, TensorAMax, &GlobalEnc, &GlobalDec);
+  if (Global)
+    *Global = GlobalDec;
+  if (I->block_size)
+    block_scales(I, BlockAMax, NBlocks, GlobalEnc, GlobalDec, Scales, Factors);
+  else
+    Factors[0] = GlobalEnc;
+  return MXFP_OK;
+}
+
 static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
                     size_t Cols, uint8_t *Data, uint8_t *Scales, float *Global,
                     const mxfp_quantize_options *Options) {
@@ -389,19 +445,12 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
   // value a block can hold.  Decoding multiplies by its reciprocal.
   float GlobalEnc = 1.0f, GlobalDec = 1.0f;
   if (I->has_global_scale) {
-    float AMax = src_amax(K, Src, Rows * Cols);
-    float Range =
-        I->scale == MXFP_SCALE_E4M3 ? 448.0f * I->element_max : I->element_max;
-    GlobalEnc = f32_min(Range / AMax, FLT_MAX_);
-    if (AMax == 0.0f || GlobalEnc == 0.0f)
-      GlobalEnc = 1.0f;
-    GlobalDec = (float)(1.0 / (double)GlobalEnc);
+    global_scales(I, src_amax(K, Src, Rows * Cols), &GlobalEnc, &GlobalDec);
     *Global = GlobalDec;
   }
 
   size_t RowBytes = mxfp_data_bytes(Fmt, Cols);
   size_t RowScales = mxfp_scale_count(Fmt, Cols);
-  float MaxRcp = 1.0f / I->element_max;
   float Tmp[MaxRun], AMax[MaxBlocks], Enc[MaxBlocks];
   uint8_t Codes[MaxRun], RBits[MaxRun];
 
@@ -438,36 +487,14 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
       const float *X = src_run(Src, Row * Cols + Col, N, Tmp);
 
       // The factor that moves each block into the element range.
-      switch (I->scale) {
-      case MXFP_SCALE_E8M0:
+      if (I->block_size) {
         if (TileAMax)
           memcpy(AMax, TileAMax + B, NB * sizeof(float));
         else
           K->amax_f32(X, NB, Run, AMax);
-        for (size_t J = 0; J < NB; ++J) {
-          uint8_t S = mxfp_e8m0_from_f32(AMax[J] * MaxRcp);
-          RowScale[B + J] = S;
-          Enc[J] = e8m0_reciprocal(S);
-        }
-        break;
-      case MXFP_SCALE_E4M3:
-        if (TileAMax)
-          memcpy(AMax, TileAMax + B, NB * sizeof(float));
-        else
-          K->amax_f32(X, NB, Run, AMax);
-        for (size_t J = 0; J < NB; ++J) {
-          float Dec = AMax[J] * (GlobalEnc * MaxRcp);
-          uint8_t S =
-              mxfp_encode_element(MXFP_ELEM_E4M3, f32_min(Dec, FLT_MAX_),
-                                  MXFP_ROUND_NEAREST_EVEN, 0);
-          RowScale[B + J] = S;
-          Enc[J] = f32_min(1.0f / (DecodeTable[MXFP_ELEM_E4M3][S] * GlobalDec),
-                           FLT_MAX_);
-        }
-        break;
-      default:
+        block_scales(I, AMax, NB, GlobalEnc, GlobalDec, RowScale + B, Enc);
+      } else {
         Enc[0] = GlobalEnc;
-        break;
       }
 
       // One random byte per element, in element order.
@@ -1235,21 +1262,36 @@ void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
 // accelerator that made the copy are kept with it, so that it is used and
 // released correctly whatever is installed later.
 typedef struct RtMatrix {
-  mxfp_tensor Host;
+  mxfp_tensor Host; // data is NULL if the matrix only exists on the device
+  void *Device;     // NULL: only on the host
+  const mxfp_rt_accelerator *Owner;
+  uint8_t *OwnedData, *OwnedScales; // host buffers that belong to the handle
+} RtMatrix;
+
+// The same for a matrix of floats: the result of a product.
+typedef struct RtValues {
+  float *Host;  // NULL if it only exists on the device
   void *Device; // NULL: only on the host
   const mxfp_rt_accelerator *Owner;
-} RtMatrix;
+  size_t Rows, Cols;
+} RtValues;
+
+static void *rt_alloc(size_t Bytes, const char *What) {
+  void *P = malloc(Bytes ? Bytes : 1);
+  rt_check(P ? MXFP_OK : MXFP_ERR_MEMORY, What);
+  return P;
+}
 
 void *mxfp_rt_matrix_to_device(int32_t Fmt, const uint8_t *Data,
                                const uint8_t *Scales, float Global, size_t Rows,
                                size_t Cols) {
-  RtMatrix *M = malloc(sizeof(RtMatrix));
-  rt_check(M ? MXFP_OK : MXFP_ERR_MEMORY, "moving a matrix to a device");
+  RtMatrix *M = rt_alloc(sizeof(RtMatrix), "moving a matrix to a device");
   mxfp_tensor Host = {(mxfp_format)Fmt, Data, Scales, Global, Rows, Cols};
   rt_check(mxfp_get_format_info(Host.format) ? MXFP_OK : MXFP_ERR_FORMAT,
            "moving a matrix to a device");
   M->Host = Host;
   M->Device = NULL;
+  M->OwnedData = M->OwnedScales = NULL;
   M->Owner = accelerator();
   if (M->Owner && M->Owner->matrix_create && M->Owner->matrix_destroy &&
       M->Owner->matrix_gemm)
@@ -1263,17 +1305,115 @@ void mxfp_rt_matrix_release(void *Matrix) {
     return;
   if (M->Device)
     M->Owner->matrix_destroy(M->Device);
+  free(M->OwnedData);
+  free(M->OwnedScales);
   free(M);
+}
+
+// Whether a product of the two can run on their device.
+static int both_on_device(const RtMatrix *A, const RtMatrix *B) {
+  return A->Device && B->Device && A->Owner == B->Owner;
+}
+
+// The product on the host, which needs the operands there.
+static void host_gemm(const RtMatrix *A, const RtMatrix *B, float *C) {
+  rt_check(A->Host.data && B->Host.data ? MXFP_OK : MXFP_ERR_UNSUPPORTED,
+           "matrix product of a matrix that only exists on a device");
+  rt_check(mxfp_gemm_f32(&A->Host, &B->Host, C), "matrix product");
 }
 
 void mxfp_rt_device_gemm_f32(const void *AMatrix, const void *BMatrix,
                              float *C) {
   const RtMatrix *A = AMatrix, *B = BMatrix;
   rt_check(A && B && C ? MXFP_OK : MXFP_ERR_ARGUMENT, "matrix product");
-  if (A->Device && B->Device && A->Owner == B->Owner &&
+  if (both_on_device(A, B) &&
       A->Owner->matrix_gemm(A->Device, B->Device, C) == MXFP_OK)
     return;
-  rt_check(mxfp_gemm_f32(&A->Host, &B->Host, C), "matrix product");
+  host_gemm(A, B, C);
+}
+
+void *mxfp_rt_device_gemm(const void *AMatrix, const void *BMatrix) {
+  const RtMatrix *A = AMatrix, *B = BMatrix;
+  rt_check(A && B ? MXFP_OK : MXFP_ERR_ARGUMENT, "matrix product");
+  RtValues *V = rt_alloc(sizeof(RtValues), "matrix product");
+  V->Rows = A->Host.rows;
+  V->Cols = B->Host.rows;
+  V->Host = NULL;
+  V->Device = NULL;
+  V->Owner = A->Owner;
+  if (both_on_device(A, B) && A->Owner->values_gemm &&
+      A->Owner->values_download && A->Owner->values_destroy)
+    V->Device = A->Owner->values_gemm(A->Device, B->Device);
+  if (!V->Device) {
+    V->Host = rt_alloc(V->Rows * V->Cols * sizeof(float), "matrix product");
+    mxfp_rt_device_gemm_f32(A, B, V->Host);
+  }
+  return V;
+}
+
+void mxfp_rt_values_to_host(const void *Values, float *Dst) {
+  const RtValues *V = Values;
+  rt_check(V && Dst ? MXFP_OK : MXFP_ERR_ARGUMENT, "copying from a device");
+  if (V->Device)
+    rt_check(V->Owner->values_download(V->Device, Dst),
+             "copying from a device");
+  else
+    memcpy(Dst, V->Host, V->Rows * V->Cols * sizeof(float));
+}
+
+void mxfp_rt_values_release(void *Values) {
+  RtValues *V = Values;
+  if (!V)
+    return;
+  if (V->Device)
+    V->Owner->values_destroy(V->Device);
+  free(V->Host);
+  free(V);
+}
+
+void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt) {
+  const RtValues *V = Values;
+  const mxfp_format_info *I = mxfp_get_format_info((mxfp_format)Fmt);
+  rt_check(V ? MXFP_OK : MXFP_ERR_ARGUMENT, "quantizing on a device");
+  rt_check(I ? MXFP_OK : MXFP_ERR_FORMAT, "quantizing on a device");
+  RtMatrix *M = rt_alloc(sizeof(RtMatrix), "quantizing on a device");
+  mxfp_tensor Host = {(mxfp_format)Fmt, NULL, NULL, 1.0f, V->Rows, V->Cols};
+  M->Host = Host;
+  M->Device = NULL;
+  M->OwnedData = M->OwnedScales = NULL;
+  M->Owner = V->Owner;
+  // On the device, if the values are there and it can.
+  if (V->Device && V->Owner->values_quantize && V->Owner->matrix_destroy &&
+      V->Owner->matrix_gemm) {
+    M->Device =
+        V->Owner->values_quantize(V->Device, M->Host.format, &M->Host.global);
+    if (M->Device)
+      return M;
+  }
+  // Otherwise here, into buffers that belong to the handle, and from there
+  // to the device again if an accelerator takes the result.
+  float *Floats = V->Host;
+  if (!Floats) {
+    Floats = rt_alloc(V->Rows * V->Cols * sizeof(float), "quantizing");
+    mxfp_rt_values_to_host(V, Floats);
+  }
+  M->OwnedData = rt_alloc(V->Rows * mxfp_data_bytes(M->Host.format, V->Cols),
+                          "quantizing");
+  M->OwnedScales = rt_alloc(V->Rows * mxfp_scale_count(M->Host.format, V->Cols),
+                            "quantizing");
+  rt_check(mxfp_quantize_f32(M->Host.format, Floats, V->Rows, V->Cols,
+                             M->OwnedData, M->OwnedScales, &M->Host.global,
+                             NULL),
+           "quantizing");
+  if (Floats != V->Host)
+    free(Floats);
+  M->Host.data = M->OwnedData;
+  M->Host.scales = M->OwnedScales;
+  M->Owner = accelerator();
+  if (M->Owner && M->Owner->matrix_create && M->Owner->matrix_destroy &&
+      M->Owner->matrix_gemm)
+    M->Device = M->Owner->matrix_create(&M->Host);
+  return M;
 }
 
 float mxfp_rt_dot(int32_t AFmt, const uint8_t *AData, const uint8_t *AScales,

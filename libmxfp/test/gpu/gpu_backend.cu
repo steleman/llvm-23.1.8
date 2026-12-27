@@ -213,6 +213,95 @@ int main() {
            ok ? "ok" : "WRONG");
   }
 
+  // Quantization on the device: the bytes of mxfp_quantize_f32, for every
+  // format that has a kernel, with special values among the inputs.
+  {
+    size_t M = 37, N = 96;
+    std::vector<float> v(M * N);
+    for (size_t i = 0; i < M * N; ++i)
+      v[i] = rnd_normal() *
+             std::ldexp(1.0f, (int)((i / N * 5 + i % N / 16 * 3) % 15) - 7);
+    v[5] = 0.0f;
+    v[6] = -0.0f;
+    v[40] = INFINITY;
+    v[200] = -INFINITY;
+    v[300] = NAN;
+    v[301] = -NAN;
+    for (size_t i = 16 * 3; i < 16 * 4; ++i)
+      v[i] = 0.0f; // a block of zeros
+    float *dv;
+    cudaMalloc(&dv, M * N * sizeof(float));
+    cudaMemcpy(dv, v.data(), M * N * sizeof(float), cudaMemcpyHostToDevice);
+    static const mxfp_format fmts[] = {MXFP_FMT_NVFP4, MXFP_FMT_MXFP4,
+                                       MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2,
+                                       MXFP_FMT_FP8_B128_E4M3};
+    for (mxfp_format f : fmts) {
+      size_t bytes = M * mxfp_data_bytes(f, N);
+      size_t ns = M * mxfp_scale_count(f, N);
+      std::vector<uint8_t> wd(bytes), ws(ns), gd(bytes, 0xee), gs(ns, 0xee);
+      float wg = 1, gg = 1;
+      mxfp_quantize_f32(f, v.data(), M, N, wd.data(), ws.data(), &wg, NULL);
+      mxfp_cuda_matrix *q = nullptr;
+      int r = mxfp_cuda_quantize_f32_device(f, dv, M, N, &q);
+      bool ok;
+      if (f == MXFP_FMT_FP8_B128_E4M3) { // 96 columns are not whole blocks
+        ok = r == MXFP_ERR_UNSUPPORTED && q == nullptr;
+      } else {
+        ok = r == MXFP_OK &&
+             mxfp_cuda_matrix_download(q, gd.data(), gs.data(), &gg) ==
+                 MXFP_OK &&
+             gd == wd && gs == ws &&
+             (!mxfp_get_format_info(f)->has_global_scale || gg == wg);
+      }
+      size_t diff = 0;
+      for (size_t i = 0; i < bytes; ++i)
+        diff += gd[i] != wd[i];
+      mxfp_cuda_matrix_destroy(q);
+      failures += !ok;
+      printf("device quantization to %-11s %zu x %zu  status %d, %zu of %zu "
+             "bytes differ  %s\n",
+             mxfp_get_format_info(f)->name, M, N, r,
+             f == MXFP_FMT_FP8_B128_E4M3 ? 0 : diff, bytes,
+             ok ? "ok" : "WRONG");
+    }
+    cudaFree(dv);
+  }
+
+  // The runtime's handles, with this library as their accelerator: a
+  // product kept on the device, quantized there, and multiplied again.
+  {
+    size_t M = 64, N = 96, K = 128;
+    Operands o;
+    make(o, MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3, M, N, K);
+    std::vector<float> want(M * N), got(M * N), again(M * M), againWant(M * M);
+    mxfp_cuda_gemm_f32(&o.ta, &o.tb, want.data());
+    void *ha = mxfp_rt_matrix_to_device(MXFP_FMT_MXFP8_E4M3, o.ad.data(),
+                                        o.as.data(), 1, M, K);
+    void *hb = mxfp_rt_matrix_to_device(MXFP_FMT_MXFP8_E4M3, o.bd.data(),
+                                        o.bs.data(), 1, N, K);
+    void *hv = mxfp_rt_device_gemm(ha, hb);
+    mxfp_rt_values_to_host(hv, got.data());
+    bool ok = !std::memcmp(got.data(), want.data(), M * N * sizeof(float));
+    // M x N floats quantized to NVFP4, times itself transposed: M x M.
+    void *hq = mxfp_rt_values_quantize(hv, MXFP_FMT_NVFP4);
+    mxfp_rt_device_gemm_f32(hq, hq, again.data());
+    std::vector<uint8_t> qd(M * N / 2), qs(M * N / 16);
+    float qg = 1;
+    mxfp_quantize_f32(MXFP_FMT_NVFP4, want.data(), M, N, qd.data(), qs.data(),
+                      &qg, NULL);
+    mxfp_tensor tq = {MXFP_FMT_NVFP4, qd.data(), qs.data(), qg, M, N};
+    mxfp_cuda_gemm_f32(&tq, &tq, againWant.data());
+    ok = ok &&
+         !std::memcmp(again.data(), againWant.data(), M * M * sizeof(float));
+    mxfp_rt_values_release(hv);
+    mxfp_rt_matrix_release(hq);
+    mxfp_rt_matrix_release(ha);
+    mxfp_rt_matrix_release(hb);
+    failures += !ok;
+    printf("chained products through the runtime handles  %s\n",
+           ok ? "ok" : "WRONG");
+  }
+
   // What the GPU library declines, leaving the result untouched.
   struct {
     const char *what;

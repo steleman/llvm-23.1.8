@@ -49,6 +49,9 @@ on 2026-12-27:
   The device interface gives the same bits as the host interface, also for
   wrapped buffers. The operands that it does not support are declined
   without touching the result.
+- Quantization on the device gives the bytes of `mxfp_quantize_f32` for
+  NVFP4, MXFP4 and MXFP8 with E4M3 and with E5M2, on data with zeros,
+  infinities, NaNs of both signs and a block of zeros.
 - CUTLASS therefore covers what cuBLASLt refused on this GPU: MXFP4 and
   MXFP8 with E5M2. Those two were until then checked against the GPU only
   through their conversions.

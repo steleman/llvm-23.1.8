@@ -208,3 +208,40 @@ func.func @device_product_shape(%a: !mxfp.device_matrix<nvfp4, 8x64>,
 
 // expected-error @+1 {{expected two dimensions, rows x columns, but got 1}}
 func.func private @device_rank(!mxfp.device_matrix<nvfp4, 4>)
+
+// -----
+
+func.func @keep_shape(%a: !mxfp.device_matrix<nvfp4, 8x64>,
+                      %b: !mxfp.device_matrix<nvfp4, 4x64>) {
+  // expected-error @+1 {{result must have the rows of the first operand by the rows of the second (8x4) but is '!mxfp.device_values<8x8>'}}
+  %r = mxfp.device_matmul_transposed_keep %a, %b
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 4x64>
+        to !mxfp.device_values<8x8>
+  return
+}
+
+// -----
+
+func.func @device_quantize_shape(%r: !mxfp.device_values<8x64>) {
+  // expected-error @+1 {{result must have the shape of the operand, '!mxfp.device_values<8x64>', but is '!mxfp.device_matrix<nvfp4, 8x32>'}}
+  %q = mxfp.device_quantize %r
+      : !mxfp.device_values<8x64> to !mxfp.device_matrix<nvfp4, 8x32>
+  return
+}
+
+// -----
+
+func.func @from_device_shape(%r: !mxfp.device_values<8x64>,
+                             %c: memref<8x32xf32>) {
+  // expected-error @+1 {{shape of the destination (8x32) does not match '!mxfp.device_values<8x64>'}}
+  mxfp.from_device %r into %c : !mxfp.device_values<8x64>, memref<8x32xf32>
+  return
+}
+
+// -----
+
+func.func @release_host(%m: !mxfp.matrix<nvfp4, 8x64>) {
+  // expected-error @+1 {{operand #0 must be}}
+  mxfp.release %m : !mxfp.matrix<nvfp4, 8x64>
+  return
+}
