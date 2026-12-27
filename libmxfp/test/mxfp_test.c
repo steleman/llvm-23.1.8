@@ -861,7 +861,53 @@ static void test_block128_and_tiles(void) {
   }
 }
 
+// An accelerator of mxfp_rt_gemm_f32 is tried first, may decline, and never
+// touches mxfp_gemm_f32.
+static int AcceleratorCalls, AcceleratorResult;
+static int test_accelerator_fn(const mxfp_tensor *A, const mxfp_tensor *B,
+                               float *C) {
+  ++AcceleratorCalls;
+  if (AcceleratorResult == MXFP_OK)
+    for (size_t I = 0; I < A->rows * B->rows; ++I)
+      C[I] = 12345.0f;
+  return AcceleratorResult;
+}
+
+static void test_accelerator(void) {
+  enum { M = 2, N = 3, K = 64 };
+  static float A[M * K], B[N * K], Want[M * N], Got[M * N];
+  static uint8_t AD[M * K], AS[M * 4], BD[N * K], BS[N * 4];
+  for (int I = 0; I < M * K; ++I)
+    A[I] = rnd_normal();
+  for (int I = 0; I < N * K; ++I)
+    B[I] = rnd_normal();
+  float AG = 1, BG = 1;
+  int F = MXFP_FMT_NVFP4;
+  mxfp_quantize_f32((mxfp_format)F, A, M, K, AD, AS, &AG, NULL);
+  mxfp_quantize_f32((mxfp_format)F, B, N, K, BD, BS, &BG, NULL);
+  mxfp_tensor TA = {(mxfp_format)F, AD, AS, AG, M, K};
+  mxfp_tensor TB = {(mxfp_format)F, BD, BS, BG, N, K};
+  mxfp_gemm_f32(&TA, &TB, Want);
+
+  mxfp_rt_set_gemm_accelerator(test_accelerator_fn);
+  AcceleratorResult = MXFP_ERR_UNSUPPORTED; // declines: computed here
+  mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
+  CHECK(AcceleratorCalls == 1 && !memcmp(Want, Got, sizeof(Want)), "declined");
+  AcceleratorResult = MXFP_ERR_DEVICE; // fails: computed here as well
+  mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
+  CHECK(AcceleratorCalls == 2 && !memcmp(Want, Got, sizeof(Want)), "failed");
+  AcceleratorResult = MXFP_OK; // its result is the result
+  mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
+  CHECK(AcceleratorCalls == 3 && Got[0] == 12345.0f, "accelerated");
+  mxfp_gemm_f32(&TA, &TB, Got); // never accelerated
+  CHECK(AcceleratorCalls == 3 && !memcmp(Want, Got, sizeof(Want)), "gemm");
+  mxfp_rt_set_gemm_accelerator(NULL);
+  mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
+  CHECK(AcceleratorCalls == 3 && !memcmp(Want, Got, sizeof(Want)), "removed");
+}
+
 int main(void) {
+  test_accelerator();
   test_block128_and_tiles();
   test_rt();
   test_swizzle();

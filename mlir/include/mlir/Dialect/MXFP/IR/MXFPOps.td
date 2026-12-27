@@ -244,7 +244,10 @@ def MXFP_MatmulTransposedOp : MXFP_Op<"matmul_transposed"> {
     columns and the same block size; their element formats may differ.
 
     The products of each block are summed, that sum is multiplied by the two
-    block scales, and the results are added in block order.
+    block scales, and the results are added in block order. That is exact to
+    the last bit on a processor. The runtime may compute the product on a
+    GPU instead, where the order of the additions is not defined and the
+    result agrees to rounding only.
 
     ```mlir
     mxfp.matmul_transposed %a, %b into %c

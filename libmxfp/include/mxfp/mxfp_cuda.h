@@ -1,4 +1,5 @@
-/*===-- mxfp/mxfp_cuda.h - Products on an NVIDIA GPU ---------------*- C -*-===*\
+/*===-- mxfp/mxfp_cuda.h - Products on an NVIDIA GPU ---------------*- C
+-*-===*\
 |*
 |* Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 |* See https://llvm.org/LICENSE.txt for license information.
@@ -82,6 +83,23 @@ MXFP_API void mxfp_cuda_matrix_destroy(mxfp_cuda_matrix *matrix);
    function makes a padded copy on the device first. */
 MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
                                        const mxfp_cuda_matrix *b, float *c);
+
+/*--- Code that a compiler generated -----------------------------------------*/
+
+/* When this library is loaded it installs itself as the accelerator of
+   mxfp_rt_gemm_f32 (see mxfp_rt_set_gemm_accelerator in <mxfp/mxfp.h>),
+   which is what the MLIR `mxfp` dialect lowers `mxfp.matmul_transposed`
+   to.  A program compiled from that dialect therefore uses the GPU when it
+   is linked with, or simply loads, this library, and the processor
+   otherwise, without being recompiled.
+
+   The GPU gets the products that it has a kernel for and that are large
+   enough to be worth the copies: at least 4 * 2^20 element products (rows of
+   a times rows of b times columns).  Everything else is computed by
+   libmxfp.  mxfp_cuda_rt_enable(0) switches this off and (1) on again.
+   With the environment variable MXFP_RT_VERBOSE set, each product that
+   reaches the accelerator is reported on stderr. */
+MXFP_API void mxfp_cuda_rt_enable(int enable);
 
 #ifdef __cplusplus
 }

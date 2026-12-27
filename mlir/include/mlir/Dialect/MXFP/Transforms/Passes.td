@@ -38,6 +38,14 @@ def LowerToRuntimeCallsPass
     declarations of functions defined elsewhere. The format is part of the
     type and is not passed.
 
+    `mxfp.matmul_transposed` becomes a call to `mxfp_rt_gemm_f32`, which the
+    runtime computes on the processor unless an accelerator is installed.
+    `libmxfp_cuda` installs one when it is loaded: a program lowered by this
+    pass therefore runs its larger products on an NVIDIA GPU when that
+    library is linked or loaded with it, and needs no change or option for
+    that. Results on a GPU agree with the processor's to rounding, not to
+    the last bit.
+
     Matrices can be defined and used by the operations of this dialect,
     `func.call`, `func.return`, `cf.br` and `cf.cond_br`. Anything else, such
     as a matrix yielded by a region or called through `func.call_indirect`,

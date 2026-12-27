@@ -20,6 +20,10 @@ set(MLIR_LIB_DIR ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 # libmxfp/). They run if this is set to its shared library.
 set(MLIR_MXFP_RUNTIME_LIBRARY "" CACHE FILEPATH
   "Path to the libmxfp shared library, for the mxfp integration tests.")
+# libmxfp_cuda, for the test that runs a product on a GPU. It must be the one
+# that was built with the libmxfp above: it finds it by that file.
+set(MLIR_MXFP_CUDA_RUNTIME_LIBRARY "" CACHE FILEPATH
+  "Path to the libmxfp_cuda shared library, for the mxfp GPU integration test.")
 
 if (MLIR_INCLUDE_INTEGRATION_TESTS)
   set(INTEL_SDE_EXECUTABLE "" CACHE STRING

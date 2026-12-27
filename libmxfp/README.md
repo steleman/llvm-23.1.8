@@ -97,6 +97,15 @@ ninja -C build check-mxfp-cuda        # needs the GPU
   `mxfp_cuda_gemm_f32_device()` multiplies two such matrices into device
   memory, with nothing copied to or from the host.
 
+Loading the library is also enough to move code that a compiler generated
+onto the GPU: it installs itself as the accelerator of `mxfp_rt_gemm_f32`,
+the function that the MLIR `mxfp` dialect lowers `mxfp.matmul_transposed`
+to. Products that it has a kernel for and that are large enough to be worth
+the copies (4 * 2^20 element products or more) then run on the GPU, and
+everything else on the processor as before. `mxfp_cuda_rt_enable(0)`
+switches this off, and `MXFP_RT_VERBOSE` in the environment reports each
+product that reaches the accelerator. `mxfp_gemm_f32` is never redirected.
+
 Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
 kernel for the operands, without computing anything, so that the caller can
 use `mxfp_gemm_f32` instead.

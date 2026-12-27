@@ -112,8 +112,8 @@ typedef struct mxfp_quantize_options {
 
 enum {
   MXFP_OK = 0,
-  MXFP_ERR_FORMAT = -1,   /* unknown format */
-  MXFP_ERR_ARGUMENT = -2, /* null pointer or unsupported option */
+  MXFP_ERR_FORMAT = -1,      /* unknown format */
+  MXFP_ERR_ARGUMENT = -2,    /* null pointer or unsupported option */
   MXFP_ERR_MEMORY = -3,      /* out of memory */
   MXFP_ERR_UNSUPPORTED = -4, /* not possible on this device; see mxfp_cuda.h */
   MXFP_ERR_DEVICE = -5       /* the device reported an error */
@@ -251,6 +251,21 @@ MXFP_API float mxfp_rt_dot(int32_t afmt, const uint8_t *adata,
                            size_t arow, int32_t bfmt, const uint8_t *bdata,
                            const uint8_t *bscales, float bglobal, size_t brows,
                            size_t brow, size_t cols);
+
+/* An accelerator for mxfp_rt_gemm_f32: a function with the interface of
+   mxfp_gemm_f32 that mxfp_rt_gemm_f32 tries first.  If it returns anything
+   but MXFP_OK, the product is computed here as usual, so an accelerator can
+   decline what it does not handle (MXFP_ERR_UNSUPPORTED) and cannot make a
+   product fail.  NULL removes it.
+
+   libmxfp_cuda installs one when it is loaded, which is how code that a
+   compiler generated uses a GPU without being compiled for it.  With an
+   accelerator the results agree with the ones computed here to rounding,
+   not to the last bit.  Only mxfp_rt_gemm_f32 is affected: mxfp_gemm_f32
+   always computes here. */
+typedef int (*mxfp_rt_gemm_fn)(const mxfp_tensor *a, const mxfp_tensor *b,
+                               float *c);
+MXFP_API void mxfp_rt_set_gemm_accelerator(mxfp_rt_gemm_fn accelerator);
 
 /*--- Kernels ----------------------------------------------------------------*/
 

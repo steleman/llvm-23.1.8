@@ -34,6 +34,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -280,6 +282,35 @@ int gemmOnDevice(const mxfp_cuda_matrix &A, const mxfp_cuda_matrix &B,
 }
 
 } // namespace
+
+// The accelerator of mxfp_rt_gemm_f32: products that are large enough to
+// be worth the copies go to the GPU; the others, and whatever the GPU has
+// no kernel for, are declined and computed by libmxfp.
+static int acceleratedGemm(const mxfp_tensor *A, const mxfp_tensor *B,
+                           float *C) {
+  // Element products below which the processor is at least as fast,
+  // copies included.
+  const double Threshold = 4.0 * 1024 * 1024;
+  if ((double)A->rows * (double)B->rows * (double)A->cols < Threshold)
+    return MXFP_ERR_UNSUPPORTED;
+  int Result = mxfp_cuda_gemm_f32(A, B, C);
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (Verbose)
+    fprintf(stderr, "libmxfp_cuda: %zu x %zu x %zu product of %s and %s: %s\n",
+            A->rows, B->rows, A->cols, mxfp_get_format_info(A->format)->name,
+            mxfp_get_format_info(B->format)->name,
+            Result == MXFP_OK ? device().Name : "left to the processor");
+  return Result;
+}
+
+// Loading the library is enough: nothing has to be compiled for it.
+__attribute__((constructor)) static void installAccelerator() {
+  mxfp_rt_set_gemm_accelerator(acceleratedGemm);
+}
+
+extern "C" void mxfp_cuda_rt_enable(int Enable) {
+  mxfp_rt_set_gemm_accelerator(Enable ? acceleratedGemm : nullptr);
+}
 
 extern "C" const char *mxfp_cuda_device_name(void) {
   return device().Usable ? device().Name : nullptr;

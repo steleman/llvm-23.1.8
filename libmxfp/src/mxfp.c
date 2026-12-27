@@ -1207,6 +1207,13 @@ void mxfp_rt_dequantize_bf16(int32_t Fmt, const uint8_t *Data,
       "dequantize");
 }
 
+// Tried first by mxfp_rt_gemm_f32; see mxfp.h.
+static mxfp_rt_gemm_fn GemmAccelerator;
+
+void mxfp_rt_set_gemm_accelerator(mxfp_rt_gemm_fn Accelerator) {
+  __atomic_store_n(&GemmAccelerator, Accelerator, __ATOMIC_RELAXED);
+}
+
 void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
                       const uint8_t *AScales, float AGlobal, size_t ARows,
                       int32_t BFmt, const uint8_t *BData,
@@ -1214,6 +1221,10 @@ void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
                       size_t Cols, float *C) {
   mxfp_tensor A = {(mxfp_format)AFmt, AData, AScales, AGlobal, ARows, Cols};
   mxfp_tensor B = {(mxfp_format)BFmt, BData, BScales, BGlobal, BRows, Cols};
+  mxfp_rt_gemm_fn Accelerator =
+      __atomic_load_n(&GemmAccelerator, __ATOMIC_RELAXED);
+  if (Accelerator && Accelerator(&A, &B, C) == MXFP_OK)
+    return;
   rt_check(mxfp_gemm_f32(&A, &B, C), "matrix product");
 }
 
