@@ -60,7 +60,7 @@ private:
   static bool isMatrix(Type type) { return isa<MatrixType>(type); }
   /// A matrix or a result that is kept on a device: one handle.
   static bool isDevice(Type type) {
-    return isa<DeviceMatrixType, DeviceValuesType>(type);
+    return isa<DeviceMatrixType, DeviceValuesType, DeviceBF16Type>(type);
   }
   /// A type that this pass replaces.
   static bool isOurs(Type type) { return isMatrix(type) || isDevice(type); }
@@ -162,6 +162,9 @@ private:
   void define(func::CallOp op);
   void define(ToDeviceOp op);
   void define(DeviceMatmulTransposedKeepOp op);
+  void define(BF16ToDeviceOp op);
+  void define(DeviceBF16MatmulTransposedKeepOp op);
+  void define(DeviceToBF16Op op);
   void define(DeviceQuantizeOp op);
 
   void lower(DequantizeOp op);
@@ -222,6 +225,12 @@ Value Lowering::handleOf(Value deviceMatrix) {
     define(keep);
   else if (auto quantize = dyn_cast<DeviceQuantizeOp>(def))
     define(quantize);
+  else if (auto bf16 = dyn_cast<BF16ToDeviceOp>(def))
+    define(bf16);
+  else if (auto bf16Keep = dyn_cast<DeviceBF16MatmulTransposedKeepOp>(def))
+    define(bf16Keep);
+  else if (auto toBF16 = dyn_cast<DeviceToBF16Op>(def))
+    define(toBF16);
   else
     define(cast<func::CallOp>(def));
   return handles.lookup(deviceMatrix);
@@ -376,6 +385,46 @@ void Lowering::define(DeviceQuantizeOp op) {
   replaced.push_back(op);
 }
 
+void Lowering::define(BF16ToDeviceOp op) {
+  if (!defined.insert(op).second)
+    return;
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  DeviceBF16Type type = op.getResult().getType();
+  auto size = [&](int64_t extent, unsigned dim) {
+    if (!ShapedType::isDynamic(extent))
+      return constI64(b, loc, extent);
+    return dimOf(b, loc, op.getSrc(), dim);
+  };
+  Value rows = size(type.getRows(), 0), cols = size(type.getCols(), 1);
+  handles[op.getResult()] = callRuntime(
+      b, loc, "mxfp_rt_bf16_to_device", LLVM::LLVMPointerType::get(ctx()),
+      {toPointer(b, loc, op.getSrc()), rows, cols});
+  replaced.push_back(op);
+}
+
+void Lowering::define(DeviceBF16MatmulTransposedKeepOp op) {
+  if (!defined.insert(op).second)
+    return;
+  Value lhs = handleOf(op.getLhs()), rhs = handleOf(op.getRhs());
+  OpBuilder b(op);
+  handles[op.getResult()] =
+      callRuntime(b, op.getLoc(), "mxfp_rt_device_bf16_gemm",
+                  LLVM::LLVMPointerType::get(ctx()), {lhs, rhs});
+  replaced.push_back(op);
+}
+
+void Lowering::define(DeviceToBF16Op op) {
+  if (!defined.insert(op).second)
+    return;
+  Value values = handleOf(op.getValues());
+  OpBuilder b(op);
+  handles[op.getResult()] =
+      callRuntime(b, op.getLoc(), "mxfp_rt_values_to_bf16",
+                  LLVM::LLVMPointerType::get(ctx()), {values});
+  replaced.push_back(op);
+}
+
 void Lowering::lower(BF16MatmulTransposedOp op) {
   OpBuilder b(op);
   Location loc = op.getLoc();
@@ -409,10 +458,11 @@ void Lowering::lower(FromDeviceOp op) {
 void Lowering::lower(ReleaseOp op) {
   Value handle = handleOf(op.getMatrix());
   OpBuilder b(op);
-  bool isValues = isa<DeviceValuesType>(op.getMatrix().getType());
-  callRuntime(b, op.getLoc(),
-              isValues ? "mxfp_rt_values_release" : "mxfp_rt_matrix_release",
-              Type(), {handle});
+  Type type = op.getMatrix().getType();
+  StringRef name = isa<DeviceValuesType>(type) ? "mxfp_rt_values_release"
+                   : isa<DeviceBF16Type>(type) ? "mxfp_rt_bf16_release"
+                                               : "mxfp_rt_matrix_release";
+  callRuntime(b, op.getLoc(), name, Type(), {handle});
   op.erase();
 }
 
@@ -546,6 +596,12 @@ LogicalResult Lowering::run() {
       define(keep);
     else if (auto deviceQuantize = dyn_cast<DeviceQuantizeOp>(op))
       define(deviceQuantize);
+    else if (auto bf16ToDevice = dyn_cast<BF16ToDeviceOp>(op))
+      define(bf16ToDevice);
+    else if (auto bf16Keep = dyn_cast<DeviceBF16MatmulTransposedKeepOp>(op))
+      define(bf16Keep);
+    else if (auto toBF16 = dyn_cast<DeviceToBF16Op>(op))
+      define(toBF16);
     else if (auto fromDevice = dyn_cast<FromDeviceOp>(op))
       lower(fromDevice);
     else if (auto bf16T = dyn_cast<BF16MatmulTransposedOp>(op))

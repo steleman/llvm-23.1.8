@@ -1554,6 +1554,100 @@ void mxfp_rt_values_release(void *Values) {
   free(V);
 }
 
+// A bfloat16 matrix that may have a copy on a device.
+typedef struct RtBf16 {
+  const uint16_t *Host; // NULL if it only exists on the device
+  uint16_t *Owned;      // a host buffer that belongs to the handle
+  void *Device;         // NULL: only on the host
+  const mxfp_rt_accelerator *Owner;
+  size_t Rows, Cols;
+} RtBf16;
+
+static int has_bf16_device(const mxfp_rt_accelerator *Acc) {
+  return Acc && Acc->bf16_create && Acc->bf16_destroy &&
+         Acc->bf16_values_gemm && Acc->values_download && Acc->values_destroy;
+}
+
+void *mxfp_rt_bf16_to_device(const uint16_t *Data, size_t Rows, size_t Cols) {
+  RtBf16 *M = rt_alloc(sizeof(RtBf16), "moving a matrix to a device");
+  M->Host = Data;
+  M->Owned = NULL;
+  M->Rows = Rows;
+  M->Cols = Cols;
+  M->Owner = accelerator();
+  M->Device = has_bf16_device(M->Owner)
+                  ? M->Owner->bf16_create(Data, Rows, Cols)
+                  : NULL;
+  return M;
+}
+
+void mxfp_rt_bf16_release(void *Matrix) {
+  RtBf16 *M = Matrix;
+  if (!M)
+    return;
+  if (M->Device)
+    M->Owner->bf16_destroy(M->Device);
+  free(M->Owned);
+  free(M);
+}
+
+void *mxfp_rt_device_bf16_gemm(const void *AMatrix, const void *BMatrix) {
+  const RtBf16 *A = AMatrix, *B = BMatrix;
+  rt_check(A && B && A->Cols == B->Cols ? MXFP_OK : MXFP_ERR_ARGUMENT,
+           "bfloat16 matrix product");
+  RtValues *V = rt_alloc(sizeof(RtValues), "bfloat16 matrix product");
+  V->Rows = A->Rows;
+  V->Cols = B->Rows;
+  V->Host = NULL;
+  V->Device = NULL;
+  V->Owner = A->Owner;
+  if (A->Device && B->Device && A->Owner == B->Owner)
+    V->Device = A->Owner->bf16_values_gemm(A->Device, B->Device);
+  if (!V->Device) {
+    rt_check(A->Host && B->Host ? MXFP_OK : MXFP_ERR_UNSUPPORTED,
+             "bfloat16 product of a matrix that only exists on a device");
+    V->Host = rt_alloc(V->Rows * V->Cols * sizeof(float), "matrix product");
+    rt_check(mxfp_bf16_gemm_f32(A->Host, A->Rows, B->Host, B->Rows, A->Cols,
+                                V->Host),
+             "bfloat16 matrix product");
+  }
+  return V;
+}
+
+void *mxfp_rt_values_to_bf16(const void *Values) {
+  const RtValues *V = Values;
+  rt_check(V ? MXFP_OK : MXFP_ERR_ARGUMENT, "converting to bfloat16");
+  RtBf16 *M = rt_alloc(sizeof(RtBf16), "converting to bfloat16");
+  M->Host = NULL;
+  M->Owned = NULL;
+  M->Device = NULL;
+  M->Rows = V->Rows;
+  M->Cols = V->Cols;
+  M->Owner = V->Owner;
+  // On the device, if the values are there and it can.
+  if (V->Device && has_bf16_device(V->Owner) && V->Owner->values_to_bf16) {
+    M->Device = V->Owner->values_to_bf16(V->Device);
+    if (M->Device)
+      return M;
+  }
+  // Otherwise here, in a buffer that belongs to the handle.
+  size_t N = V->Rows * V->Cols;
+  float *Floats = V->Host;
+  if (!Floats) {
+    Floats = rt_alloc(N * sizeof(float), "converting to bfloat16");
+    mxfp_rt_values_to_host(V, Floats);
+  }
+  M->Owned = rt_alloc(N * sizeof(uint16_t), "converting to bfloat16");
+  mxfp_bf16_from_f32_n(Floats, N, M->Owned);
+  if (Floats != V->Host)
+    free(Floats);
+  M->Host = M->Owned;
+  M->Owner = accelerator();
+  if (has_bf16_device(M->Owner))
+    M->Device = M->Owner->bf16_create(M->Host, M->Rows, M->Cols);
+  return M;
+}
+
 void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt,
                               int32_t Stochastic, uint64_t Seed,
                               uint64_t TileRows) {

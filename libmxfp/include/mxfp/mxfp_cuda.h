@@ -126,7 +126,10 @@ MXFP_API int mxfp_cuda_matrix_download(const mxfp_cuda_matrix *matrix,
    mxfp_rt_matrix_to_device and mxfp_rt_device_gemm_f32 for matrices that
    the program keeps on the device (`!mxfp.device_matrix`), and
    mxfp_rt_device_gemm and mxfp_rt_values_quantize for results that stay
-   there (`!mxfp.device_values`).  A program compiled
+   there (`!mxfp.device_values`); and the same for bfloat16 matrices
+   (`!mxfp.device_bf16`): mxfp_rt_bf16_to_device, mxfp_rt_device_bf16_gemm
+   and mxfp_rt_values_to_bf16, the last of which rounds a result to bfloat16
+   on the device with the bits of mxfp_bf16_from_f32.  A program compiled
    from that dialect therefore uses the GPU when it is linked with, or simply
    loads, this library, and the processor otherwise, without being recompiled.
 

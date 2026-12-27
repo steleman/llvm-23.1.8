@@ -427,6 +427,68 @@ LogicalResult BF16MatmulOp::verify() {
   return verifyBF16Product(*this, getLhs(), getRhs(), getDst(), 0);
 }
 
+LogicalResult
+DeviceBF16Type::verify(function_ref<InFlightDiagnostic()> emitError,
+                       ArrayRef<int64_t> shape) {
+  return verifyShape(emitError, shape);
+}
+
+Type DeviceBF16Type::parse(AsmParser &parser) {
+  SmallVector<int64_t, 2> shape;
+  SMLoc shapeLoc;
+  if (parser.parseLess() || parser.getCurrentLocation(&shapeLoc) ||
+      parser.parseDimensionList(shape, /*allowDynamic=*/true,
+                                /*withTrailingX=*/false) ||
+      parser.parseGreater())
+    return {};
+  return parser.getChecked<DeviceBF16Type>(shapeLoc, parser.getContext(),
+                                           ArrayRef<int64_t>(shape));
+}
+
+void DeviceBF16Type::print(AsmPrinter &printer) const {
+  printer << "<";
+  printer.printDimensionList(getShape());
+  printer << ">";
+}
+
+LogicalResult BF16ToDeviceOp::verify() {
+  if (failed(verifyContiguous(*this, getSrc(), "the source")))
+    return failure();
+  ArrayRef<int64_t> shape = getSrc().getType().getShape();
+  DeviceBF16Type result = getResult().getType();
+  if (!compatible(result.getRows(), shape[0]) ||
+      !compatible(result.getCols(), shape[1]))
+    return emitOpError() << "shape of the source (" << shape[0] << "x"
+                         << shape[1] << ") does not match " << result;
+  return success();
+}
+
+LogicalResult DeviceBF16MatmulTransposedKeepOp::verify() {
+  DeviceBF16Type lhs = getLhs().getType(), rhs = getRhs().getType();
+  if (!compatible(lhs.getCols(), rhs.getCols()))
+    return emitOpError() << "operands do not fit: the first has "
+                         << lhs.getCols() << " columns and the second "
+                         << rhs.getCols() << " columns";
+  DeviceValuesType result = getResult().getType();
+  if (!compatible(lhs.getRows(), result.getRows()) ||
+      !compatible(rhs.getRows(), result.getCols()))
+    return emitOpError() << "result must have the rows of the first operand "
+                            "by the rows of the second ("
+                         << lhs.getRows() << "x" << rhs.getRows() << ") but is "
+                         << result;
+  return success();
+}
+
+LogicalResult DeviceToBF16Op::verify() {
+  DeviceValuesType values = getValues().getType();
+  DeviceBF16Type result = getResult().getType();
+  if (!compatible(values.getRows(), result.getRows()) ||
+      !compatible(values.getCols(), result.getCols()))
+    return emitOpError() << "result must have the shape of the operand, "
+                         << values << ", but is " << result;
+  return success();
+}
+
 LogicalResult DotOp::verify() {
   return verifyOperands(*this, getLhs().getType(), getRhs().getType());
 }

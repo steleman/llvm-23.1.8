@@ -191,7 +191,34 @@ def MXFP_DeviceValues : TypeDef<MXFP_Dialect, "DeviceValues"> {
   }];
 }
 
-def MXFP_AnyDevice : AnyTypeOf<[MXFP_DeviceMatrix, MXFP_DeviceValues]>;
+def MXFP_DeviceBF16 : TypeDef<MXFP_Dialect, "DeviceBF16"> {
+  let mnemonic = "device_bf16";
+  let summary = "A matrix of bfloat16 that stays on a device";
+  let description = [{
+    Syntax:
+
+    ```
+    device-bf16-type ::= `!mxfp.device_bf16` `<` dim `x` dim `>`
+    ```
+
+    A matrix of `bf16` values kept for products: on a GPU if the program
+    runs with one, in host memory otherwise. `mxfp.bf16_to_device` makes one
+    from a `memref`, `mxfp.device_to_bf16` from the result of a product, and
+    it must be given up with `mxfp.release`.
+
+    Example: `!mxfp.device_bf16<128x4096>`
+  }];
+  let parameters = (ins ArrayRefParameter<"int64_t">:$shape);
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    int64_t getRows() const { return getShape()[0]; }
+    int64_t getCols() const { return getShape()[1]; }
+  }];
+}
+
+def MXFP_AnyDevice
+    : AnyTypeOf<[MXFP_DeviceMatrix, MXFP_DeviceValues, MXFP_DeviceBF16]>;
 
 //===----------------------------------------------------------------------===//
 // Operations
@@ -377,6 +404,7 @@ def MXFP_ReleaseOp : MXFP_Op<"release"> {
     ```mlir
     mxfp.release %w : !mxfp.device_matrix<nvfp4, 4096x4096>
     mxfp.release %r : !mxfp.device_values<128x4096>
+    mxfp.release %h : !mxfp.device_bf16<128x4096>
     ```
   }];
   let arguments = (ins MXFP_AnyDevice:$matrix);
@@ -526,6 +554,74 @@ def MXFP_BF16MatmulOp : MXFP_Op<"bf16_matmul"> {
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict
     `:` type($lhs) `,` type($rhs) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_BF16ToDeviceOp : MXFP_Op<"bf16_to_device"> {
+  let summary = "Keep a bfloat16 matrix for products";
+  let description = [{
+    Makes a matrix of `bf16` that stays where products are computed: with a
+    GPU the values are copied to it once, here. Without one the result
+    refers to the `memref`. Either way the `memref` must stay valid and
+    unchanged until the result is released with `mxfp.release`.
+
+    ```mlir
+    %w = mxfp.bf16_to_device %weights
+        : memref<4096x4096xbf16> to !mxfp.device_bf16<4096x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_BF16Values:$src);
+  let results = (outs MXFP_DeviceBF16:$result);
+  let assemblyFormat = [{
+    $src attr-dict `:` type($src) `to` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DeviceBF16MatmulTransposedKeepOp
+    : MXFP_Op<"device_bf16_matmul_transposed_keep"> {
+  let summary = "Product of two kept bfloat16 matrices, kept as well";
+  let description = [{
+    `c = a * transpose(b)` as `mxfp.bf16_matmul_transposed` computes it, for
+    two matrices that are kept for products, with the result left where it
+    was computed: rows of the first operand by rows of the second, as
+    `f32`. On a GPU nothing is copied. `mxfp.from_device` copies the result
+    to a `memref`, `mxfp.device_to_bf16` and `mxfp.device_quantize` make it
+    the operand of a next product.
+
+    ```mlir
+    %r = mxfp.device_bf16_matmul_transposed_keep %x, %w
+        : !mxfp.device_bf16<128x4096>, !mxfp.device_bf16<4096x4096>
+          to !mxfp.device_values<128x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceBF16:$lhs, MXFP_DeviceBF16:$rhs);
+  let results = (outs MXFP_DeviceValues:$result);
+  let assemblyFormat = [{
+    $lhs `,` $rhs attr-dict `:` qualified(type($lhs)) `,`
+    qualified(type($rhs)) `to` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DeviceToBF16Op : MXFP_Op<"device_to_bf16"> {
+  let summary = "Round a kept result to a kept bfloat16 matrix";
+  let description = [{
+    Rounds a result that is kept on a device to `bf16`, to nearest even,
+    where it is: the values are those of `arith.truncf` from `f32`. Both
+    the operand and the result still have to be released.
+
+    ```mlir
+    %h = mxfp.device_to_bf16 %r
+        : !mxfp.device_values<128x4096> to !mxfp.device_bf16<128x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceValues:$values);
+  let results = (outs MXFP_DeviceBF16:$result);
+  let assemblyFormat = [{
+    $values attr-dict `:` qualified(type($values)) `to`
+    qualified(type($result))
   }];
   let hasVerifier = 1;
 }

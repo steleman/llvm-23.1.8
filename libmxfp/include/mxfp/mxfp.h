@@ -214,11 +214,11 @@ MXFP_API int mxfp_quantize_transposed_f32(mxfp_format fmt, const float *src,
                                           uint8_t *data, uint8_t *scales,
                                           float *global,
                                           const mxfp_quantize_options *options);
-MXFP_API int mxfp_quantize_transposed_bf16(mxfp_format fmt,
-                                           const uint16_t *src, size_t rows,
-                                           size_t cols, uint8_t *data,
-                                           uint8_t *scales, float *global,
-                                           const mxfp_quantize_options *options);
+MXFP_API int
+mxfp_quantize_transposed_bf16(mxfp_format fmt, const uint16_t *src, size_t rows,
+                              size_t cols, uint8_t *data, uint8_t *scales,
+                              float *global,
+                              const mxfp_quantize_options *options);
 
 /* The reverse.  `global` is ignored by formats that do not use it. */
 MXFP_API int mxfp_dequantize_f32(mxfp_format fmt, const uint8_t *data,
@@ -309,19 +309,12 @@ MXFP_API float mxfp_rt_quantize_bf16(int32_t fmt, const uint16_t *src,
                                      uint8_t *scales, int32_t stochastic,
                                      uint64_t seed, uint64_t tile_rows);
 /* The same for the transpose of `src`, as mxfp_quantize_transposed_f32. */
-MXFP_API float mxfp_rt_quantize_transposed_f32(int32_t fmt, const float *src,
-                                               size_t rows, size_t cols,
-                                               uint8_t *data, uint8_t *scales,
-                                               int32_t stochastic,
-                                               uint64_t seed,
-                                               uint64_t tile_rows);
-MXFP_API float mxfp_rt_quantize_transposed_bf16(int32_t fmt,
-                                                const uint16_t *src,
-                                                size_t rows, size_t cols,
-                                                uint8_t *data, uint8_t *scales,
-                                                int32_t stochastic,
-                                                uint64_t seed,
-                                                uint64_t tile_rows);
+MXFP_API float mxfp_rt_quantize_transposed_f32(
+    int32_t fmt, const float *src, size_t rows, size_t cols, uint8_t *data,
+    uint8_t *scales, int32_t stochastic, uint64_t seed, uint64_t tile_rows);
+MXFP_API float mxfp_rt_quantize_transposed_bf16(
+    int32_t fmt, const uint16_t *src, size_t rows, size_t cols, uint8_t *data,
+    uint8_t *scales, int32_t stochastic, uint64_t seed, uint64_t tile_rows);
 /* Products of bfloat16 matrices: mxfp_bf16_gemm_f32 and
    mxfp_bf16_matmul_f32. */
 MXFP_API void mxfp_rt_bf16_gemm_f32(const uint16_t *a, size_t arows,
@@ -378,6 +371,13 @@ typedef struct mxfp_rt_accelerator {
   /* The interface of mxfp_bf16_gemm_f32. */
   int (*bf16_gemm)(const uint16_t *a, size_t arows, const uint16_t *b,
                    size_t brows, size_t cols, float *c);
+  /* bfloat16 matrices on the device: a copy of one, or NULL; its release;
+     the product of two with the result left on the device, as values_gemm
+     returns it; and such a result converted to bfloat16 on the device. */
+  void *(*bf16_create)(const uint16_t *host, size_t rows, size_t cols);
+  void (*bf16_destroy)(void *matrix);
+  void *(*bf16_values_gemm)(const void *a, const void *b);
+  void *(*values_to_bf16)(const void *values);
 } mxfp_rt_accelerator;
 
 /* The structure must stay valid while it is installed. */
@@ -423,6 +423,23 @@ MXFP_API void mxfp_rt_values_release(void *values);
 MXFP_API void *mxfp_rt_values_quantize(const void *values, int32_t fmt,
                                        int32_t stochastic, uint64_t seed,
                                        uint64_t tile_rows);
+
+/* bfloat16 matrices that stay on a device (the dialect's !mxfp.device_bf16).
+
+   mxfp_rt_bf16_to_device returns a handle for a matrix of rows x cols
+   bfloat16 values, a copy on the device if an accelerator takes it and a
+   reference to the buffer otherwise; the buffer must stay valid and
+   unchanged until mxfp_rt_bf16_release.  mxfp_rt_device_bf16_gemm is
+   c = a * transpose(b) with the result kept, a handle as
+   mxfp_rt_device_gemm returns, which mxfp_rt_values_to_host,
+   mxfp_rt_values_quantize and mxfp_rt_values_release take.
+   mxfp_rt_values_to_bf16 rounds such a result to bfloat16, to nearest even,
+   where it is, and returns a matrix handle: the operand of a next product. */
+MXFP_API void *mxfp_rt_bf16_to_device(const uint16_t *data, size_t rows,
+                                      size_t cols);
+MXFP_API void mxfp_rt_bf16_release(void *matrix);
+MXFP_API void *mxfp_rt_device_bf16_gemm(const void *a, const void *b);
+MXFP_API void *mxfp_rt_values_to_bf16(const void *values);
 
 /*--- Kernels ----------------------------------------------------------------*/
 

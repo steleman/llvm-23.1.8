@@ -298,3 +298,47 @@ func.func @quantize_transposed_shape(%src: memref<64x4xf32>,
         to !mxfp.matrix<nvfp4, 64x4>
   return
 }
+
+// -----
+
+func.func @bf16_to_device_shape(%a: memref<8x64xbf16>) {
+  // expected-error @+1 {{shape of the source (8x64) does not match '!mxfp.device_bf16<8x32>'}}
+  %d = mxfp.bf16_to_device %a : memref<8x64xbf16> to !mxfp.device_bf16<8x32>
+  return
+}
+
+// -----
+
+func.func @device_bf16_inner(%a: !mxfp.device_bf16<8x64>,
+                             %b: !mxfp.device_bf16<4x32>) {
+  // expected-error @+1 {{operands do not fit: the first has 64 columns and the second 32 columns}}
+  %r = mxfp.device_bf16_matmul_transposed_keep %a, %b
+      : !mxfp.device_bf16<8x64>, !mxfp.device_bf16<4x32>
+        to !mxfp.device_values<8x4>
+  return
+}
+
+// -----
+
+func.func @device_bf16_result(%a: !mxfp.device_bf16<8x64>,
+                              %b: !mxfp.device_bf16<4x64>) {
+  // expected-error @+1 {{result must have the rows of the first operand by the rows of the second (8x4) but is '!mxfp.device_values<4x8>'}}
+  %r = mxfp.device_bf16_matmul_transposed_keep %a, %b
+      : !mxfp.device_bf16<8x64>, !mxfp.device_bf16<4x64>
+        to !mxfp.device_values<4x8>
+  return
+}
+
+// -----
+
+func.func @device_to_bf16_shape(%r: !mxfp.device_values<8x64>) {
+  // expected-error @+1 {{result must have the shape of the operand, '!mxfp.device_values<8x64>', but is '!mxfp.device_bf16<8x32>'}}
+  %h = mxfp.device_to_bf16 %r
+      : !mxfp.device_values<8x64> to !mxfp.device_bf16<8x32>
+  return
+}
+
+// -----
+
+// expected-error @+1 {{expected two dimensions, rows x columns, but got 1}}
+func.func private @device_bf16_rank(!mxfp.device_bf16<8>)

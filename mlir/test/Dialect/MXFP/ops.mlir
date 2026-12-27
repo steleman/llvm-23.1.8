@@ -151,3 +151,24 @@ func.func @ordinary_products(%a: memref<8x64xbf16>, %bt: memref<4x64xbf16>,
         to !mxfp.matrix<nvfp4, 4x64>
   return
 }
+
+// CHECK-LABEL: func @device_bf16(
+func.func @device_bf16(%a: memref<8x64xbf16>, %b: memref<?x64xbf16>)
+    -> !mxfp.device_bf16<8x?> {
+  // CHECK: %[[A:.*]] = mxfp.bf16_to_device %{{.*}} : memref<8x64xbf16> to !mxfp.device_bf16<8x64>
+  %da = mxfp.bf16_to_device %a : memref<8x64xbf16> to !mxfp.device_bf16<8x64>
+  // CHECK: %[[B:.*]] = mxfp.bf16_to_device %{{.*}} : memref<?x64xbf16> to !mxfp.device_bf16<?x64>
+  %db = mxfp.bf16_to_device %b : memref<?x64xbf16> to !mxfp.device_bf16<?x64>
+  // CHECK: %[[R:.*]] = mxfp.device_bf16_matmul_transposed_keep %[[A]], %[[B]] : !mxfp.device_bf16<8x64>, !mxfp.device_bf16<?x64> to !mxfp.device_values<8x?>
+  %r = mxfp.device_bf16_matmul_transposed_keep %da, %db
+      : !mxfp.device_bf16<8x64>, !mxfp.device_bf16<?x64>
+        to !mxfp.device_values<8x?>
+  // CHECK: %[[H:.*]] = mxfp.device_to_bf16 %[[R]] : !mxfp.device_values<8x?> to !mxfp.device_bf16<8x?>
+  %h = mxfp.device_to_bf16 %r
+      : !mxfp.device_values<8x?> to !mxfp.device_bf16<8x?>
+  // CHECK: mxfp.release %[[A]] : !mxfp.device_bf16<8x64>
+  mxfp.release %da : !mxfp.device_bf16<8x64>
+  mxfp.release %db : !mxfp.device_bf16<?x64>
+  mxfp.release %r : !mxfp.device_values<8x?>
+  return %h : !mxfp.device_bf16<8x?>
+}

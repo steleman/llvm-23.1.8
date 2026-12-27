@@ -751,6 +751,118 @@ extern "C" int mxfp_cuda_bf16_gemm_f32(const uint16_t *A, size_t ARows,
   return MXFP_OK;
 }
 
+//--- bfloat16 matrices that stay on the device ------------------------------//
+
+/// A bfloat16 matrix on the device, with room for padRows(Rows) rows, the
+/// ones beyond Rows being zero.
+struct CudaBf16 {
+  uint16_t *Ptr;
+  size_t Rows, Cols;
+};
+
+static bool bf16Fits(size_t Rows, size_t Cols) {
+  return device().Usable && Rows && Cols && Cols % 8 == 0 &&
+         Rows <= INT32_MAX - 4 && Cols <= INT32_MAX;
+}
+
+static void *acceleratedBf16Create(const uint16_t *Host, size_t Rows,
+                                   size_t Cols) {
+  if (!Host || !bf16Fits(Rows, Cols))
+    return nullptr;
+  size_t RowBytes = Cols * sizeof(uint16_t), Padded = padRows(Rows);
+  DeviceBuffer D;
+  if (!D.alloc(Padded * RowBytes) ||
+      cudaMemset(D.Ptr, 0, Padded * RowBytes) != cudaSuccess ||
+      cudaMemcpy(D.Ptr, Host, Rows * RowBytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess)
+    return nullptr;
+  CudaBf16 *M =
+      new (std::nothrow) CudaBf16{static_cast<uint16_t *>(D.Ptr), Rows, Cols};
+  if (M)
+    D.Ptr = nullptr;
+  return M;
+}
+
+static void acceleratedBf16Destroy(void *Matrix) {
+  auto *M = static_cast<CudaBf16 *>(Matrix);
+  cudaFree(M->Ptr);
+  delete M;
+}
+
+// The operands are on the device and the result stays there.
+static void *acceleratedBf16ValuesGemm(const void *AMatrix,
+                                       const void *BMatrix) {
+  auto *A = static_cast<const CudaBf16 *>(AMatrix);
+  auto *B = static_cast<const CudaBf16 *>(BMatrix);
+  size_t M = A->Rows, N = B->Rows, NPadded = padRows(N);
+  DeviceBuffer DC, DPadded;
+  if (A->Cols != B->Cols || !DC.alloc(M * N * sizeof(float)))
+    return nullptr;
+  float *D = static_cast<float *>(DC.Ptr);
+  if (NPadded != N) { // computed aside, then narrowed
+    if (!DPadded.alloc(M * NPadded * sizeof(float)))
+      return nullptr;
+    D = static_cast<float *>(DPadded.Ptr);
+  }
+  if (Bf16Gemm::run((int)M, (int)NPadded, (int)A->Cols, A->Ptr, B->Ptr, D) !=
+      MXFP_OK)
+    return nullptr;
+  if (D != DC.Ptr &&
+      cudaMemcpy2D(DC.Ptr, N * sizeof(float), D, NPadded * sizeof(float),
+                   N * sizeof(float), M, cudaMemcpyDeviceToDevice) !=
+          cudaSuccess)
+    return nullptr;
+  CudaValues *V =
+      new (std::nothrow) CudaValues{static_cast<float *>(DC.Ptr), M, N};
+  if (V)
+    DC.Ptr = nullptr;
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (V && Verbose)
+    fprintf(stderr,
+            "libmxfp_cuda: %zu x %zu x %zu product of bfloat16 kept on the "
+            "device: %s\n",
+            M, N, A->Cols, device().Name);
+  return V;
+}
+
+/// float to bfloat16, to nearest even, as mxfp_bf16_from_f32 does it.
+static __global__ void toBf16Kernel(const float *X, size_t N, uint16_t *Out) {
+  size_t I = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (I >= N)
+    return;
+  uint32_t Bits = __float_as_uint(X[I]);
+  if ((Bits & 0x7fffffffu) > 0x7f800000u) {
+    Out[I] = (uint16_t)((Bits >> 16) | 0x0040u); // quiet the NaN
+    return;
+  }
+  Bits += 0x7fffu + ((Bits >> 16) & 1);
+  Out[I] = (uint16_t)(Bits >> 16);
+}
+
+static void *acceleratedValuesToBf16(const void *Values) {
+  auto *V = static_cast<const CudaValues *>(Values);
+  if (!bf16Fits(V->Rows, V->Cols))
+    return nullptr;
+  size_t RowBytes = V->Cols * sizeof(uint16_t), Padded = padRows(V->Rows);
+  DeviceBuffer D;
+  if (!D.alloc(Padded * RowBytes) ||
+      cudaMemset(D.Ptr, 0, Padded * RowBytes) != cudaSuccess)
+    return nullptr;
+  size_t N = V->Rows * V->Cols;
+  toBf16Kernel<<<gridFor(N), 256>>>(V->Ptr, N, static_cast<uint16_t *>(D.Ptr));
+  if (cudaDeviceSynchronize() != cudaSuccess)
+    return nullptr;
+  CudaBf16 *M = new (std::nothrow)
+      CudaBf16{static_cast<uint16_t *>(D.Ptr), V->Rows, V->Cols};
+  if (M)
+    D.Ptr = nullptr;
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (M && Verbose)
+    fprintf(stderr, "libmxfp_cuda: %zu x %zu rounded to bfloat16 on the device\n",
+            V->Rows, V->Cols);
+  return M;
+}
+
 // The accelerator's bfloat16 product: as for the block formats, only what
 // is large enough to be worth the copies.
 static int acceleratedBf16Gemm(const uint16_t *A, size_t ARows,
@@ -807,7 +919,9 @@ static const mxfp_rt_accelerator CudaAccelerator = {
     acceleratedDestroy,        acceleratedMatrixGemm,
     acceleratedValuesGemm,     acceleratedValuesDownload,
     acceleratedValuesDestroy,  acceleratedValuesQuantize,
-    acceleratedBf16Gemm};
+    acceleratedBf16Gemm,       acceleratedBf16Create,
+    acceleratedBf16Destroy,    acceleratedBf16ValuesGemm,
+    acceleratedValuesToBf16};
 
 // Loading the library is enough: nothing has to be compiled for it.
 __attribute__((constructor)) static void installAccelerator() {

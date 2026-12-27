@@ -306,3 +306,28 @@ func.func @transposed(%src: memref<64x?xf32>, %data: memref<?xi8>,
   mxfp.dequantize %m into %dst : !mxfp.matrix<nvfp4, ?x64>, memref<?x64xf32>
   return
 }
+
+// bfloat16 matrices kept on a device: one pointer each, also across calls.
+
+// CHECK-LABEL: func.func @device_bf16(
+// CHECK-SAME:    %[[A:.*]]: memref<8x64xbf16>, %[[W:.*]]: !llvm.ptr) -> !llvm.ptr
+// CHECK-DAG:   %[[R8:.*]] = arith.constant 8 : i64
+// CHECK-DAG:   %[[C64:.*]] = arith.constant 64 : i64
+// CHECK:       %[[HA:.*]] = call @mxfp_rt_bf16_to_device(%{{.*}}, %[[R8]], %[[C64]]) : (!llvm.ptr, i64, i64) -> !llvm.ptr
+// CHECK:       %[[V:.*]] = call @mxfp_rt_device_bf16_gemm(%[[HA]], %[[W]]) : (!llvm.ptr, !llvm.ptr) -> !llvm.ptr
+// CHECK:       %[[H:.*]] = call @mxfp_rt_values_to_bf16(%[[V]]) : (!llvm.ptr) -> !llvm.ptr
+// CHECK:       call @mxfp_rt_values_release(%[[V]])
+// CHECK:       call @mxfp_rt_bf16_release(%[[HA]])
+// CHECK:       return %[[H]] : !llvm.ptr
+func.func @device_bf16(%a: memref<8x64xbf16>, %w: !mxfp.device_bf16<?x64>)
+    -> !mxfp.device_bf16<8x?> {
+  %da = mxfp.bf16_to_device %a : memref<8x64xbf16> to !mxfp.device_bf16<8x64>
+  %r = mxfp.device_bf16_matmul_transposed_keep %da, %w
+      : !mxfp.device_bf16<8x64>, !mxfp.device_bf16<?x64>
+        to !mxfp.device_values<8x?>
+  %h = mxfp.device_to_bf16 %r
+      : !mxfp.device_values<8x?> to !mxfp.device_bf16<8x?>
+  mxfp.release %r : !mxfp.device_values<8x?>
+  mxfp.release %da : !mxfp.device_bf16<8x64>
+  return %h : !mxfp.device_bf16<8x?>
+}

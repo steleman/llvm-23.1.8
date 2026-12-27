@@ -983,6 +983,10 @@ static void test_accelerator(void) {
                                           NULL,
                                           NULL,
                                           NULL,
+                                          NULL,
+                                          NULL,
+                                          NULL,
+                                          NULL,
                                           NULL};
   mxfp_rt_set_accelerator(&Acc);
   AcceleratorResult = MXFP_ERR_UNSUPPORTED; // declines: computed here
@@ -1188,6 +1192,30 @@ static void test_ab_products(void) {
   }
   CHECK(mxfp_bf16_matmul_f32(AH, M, K, BH, N, NULL) == MXFP_ERR_ARGUMENT,
         "null");
+
+  // bfloat16 matrices kept for products, without an accelerator: the same
+  // bits as the ordinary functions, also when a result is rounded to
+  // bfloat16 and multiplied again.
+  void *HA = mxfp_rt_bf16_to_device(AH, M, K);
+  void *HB = mxfp_rt_bf16_to_device(BTH, N, K);
+  void *HV = mxfp_rt_device_bf16_gemm(HA, HB);
+  memset(C, 0, sizeof(C));
+  mxfp_rt_values_to_host(HV, C);
+  CHECK(!memcmp(C, Want, sizeof(C)), "kept bf16 product");
+  void *HR = mxfp_rt_values_to_bf16(HV); // M rows of N
+  static uint16_t RH[M * N];
+  static float RR[M * M], RWant[M * M];
+  mxfp_bf16_from_f32_n(Want, M * N, RH);
+  mxfp_bf16_gemm_f32(RH, M, RH, M, N, RWant);
+  void *HV2 = mxfp_rt_device_bf16_gemm(HR, HR);
+  mxfp_rt_values_to_host(HV2, RR);
+  CHECK(!memcmp(RR, RWant, sizeof(RR)), "chained bf16 product");
+  mxfp_rt_values_release(HV);
+  mxfp_rt_values_release(HV2);
+  mxfp_rt_bf16_release(HR);
+  mxfp_rt_bf16_release(HA);
+  mxfp_rt_bf16_release(HB);
+  mxfp_rt_bf16_release(NULL);
 }
 
 int main(void) {

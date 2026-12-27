@@ -371,6 +371,75 @@ int main() {
              M, N, K, worst, t1 - t0, t2 - t1, ok ? "ok" : "WRONG",
              rtOk ? "" : "  RUNTIME ENTRY WRONG");
     }
+    // Kept on the device: the product has the bits of the host interface,
+    // rounding its result to bfloat16 there those of the processor, and a
+    // second product of that the bits of the host interface again.  The
+    // second operand has a number of rows that is not a multiple of four.
+    {
+      size_t M = 64, N = 30, K = 96;
+      std::vector<uint16_t> a(M * K), b(N * K), r(M * N), rdev(M * N);
+      std::vector<float> want(M * N), got(M * N), w2(M * M), g2(M * M);
+      for (auto &v : a)
+        v = mxfp_bf16_from_f32(rnd_normal());
+      for (auto &v : b)
+        v = mxfp_bf16_from_f32(rnd_normal() * 3.0f);
+      mxfp_cuda_bf16_gemm_f32(a.data(), M, b.data(), N, K, want.data());
+      void *ha = mxfp_rt_bf16_to_device(a.data(), M, K);
+      void *hb = mxfp_rt_bf16_to_device(b.data(), N, K);
+      void *hv = mxfp_rt_device_bf16_gemm(ha, hb);
+      mxfp_rt_values_to_host(hv, got.data());
+      bool ok = !std::memcmp(got.data(), want.data(), M * N * sizeof(float));
+      void *hr = mxfp_rt_values_to_bf16(hv); // M rows of N: 30 is not in 8s
+      mxfp_bf16_from_f32_n(want.data(), M * N, r.data());
+      // 30 columns cannot go to the GPU, so this one is the processor's.
+      void *hv2 = mxfp_rt_device_bf16_gemm(hr, hr);
+      mxfp_rt_values_to_host(hv2, g2.data());
+      mxfp_bf16_gemm_f32(r.data(), M, r.data(), M, N, w2.data());
+      ok = ok && !std::memcmp(g2.data(), w2.data(), M * M * sizeof(float));
+      mxfp_rt_values_release(hv);
+      mxfp_rt_values_release(hv2);
+      mxfp_rt_bf16_release(hr);
+      mxfp_rt_bf16_release(ha);
+      mxfp_rt_bf16_release(hb);
+
+      // And with 32 columns in the result, everything stays on the device.
+      size_t N2 = 32;
+      std::vector<uint16_t> b2(N2 * K);
+      for (auto &v : b2)
+        v = mxfp_bf16_from_f32(rnd_normal() * 3.0f);
+      std::vector<float> want3(M * N2), w4(M * M), g4(M * M);
+      std::vector<uint16_t> r3(M * N2);
+      mxfp_cuda_bf16_gemm_f32(a.data(), M, b2.data(), N2, K, want3.data());
+      mxfp_bf16_from_f32_n(want3.data(), M * N2, r3.data());
+      mxfp_cuda_bf16_gemm_f32(r3.data(), M, r3.data(), M, N2, w4.data());
+      ha = mxfp_rt_bf16_to_device(a.data(), M, K);
+      hb = mxfp_rt_bf16_to_device(b2.data(), N2, K);
+      hv = mxfp_rt_device_bf16_gemm(ha, hb);
+      hr = mxfp_rt_values_to_bf16(hv);
+      hv2 = mxfp_rt_device_bf16_gemm(hr, hr);
+      mxfp_rt_values_to_host(hv2, g4.data());
+      ok = ok && !std::memcmp(g4.data(), w4.data(), M * M * sizeof(float));
+      // A kept bfloat16 result can also become a block-format operand.
+      void *hq = mxfp_rt_values_quantize(hv, MXFP_FMT_NVFP4, 0, 0, 0);
+      std::vector<float> q(M * M), qw(M * M);
+      mxfp_rt_device_gemm_f32(hq, hq, q.data());
+      std::vector<uint8_t> qd(M * N2 / 2), qs(M * N2 / 16);
+      float qg = 1;
+      mxfp_quantize_f32(MXFP_FMT_NVFP4, want3.data(), M, N2, qd.data(),
+                        qs.data(), &qg, NULL);
+      mxfp_tensor tq = {MXFP_FMT_NVFP4, qd.data(), qs.data(), qg, M, N2};
+      mxfp_cuda_gemm_f32(&tq, &tq, qw.data());
+      ok = ok && !std::memcmp(q.data(), qw.data(), M * M * sizeof(float));
+      mxfp_rt_matrix_release(hq);
+      mxfp_rt_values_release(hv);
+      mxfp_rt_values_release(hv2);
+      mxfp_rt_bf16_release(hr);
+      mxfp_rt_bf16_release(ha);
+      mxfp_rt_bf16_release(hb);
+      failures += !ok;
+      printf("bf16 kept on the device, chained  %s\n", ok ? "ok" : "WRONG");
+    }
+
     uint16_t x[12] = {0};
     float c = 42.0f;
     bool declined =

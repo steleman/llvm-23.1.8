@@ -155,7 +155,11 @@ use `mxfp_gemm_f32` instead.
 - bfloat16 with bfloat16 (`mxfp_cuda_bf16_gemm_f32`) uses CUTLASS's general
   tensor-core kernel, since its Blackwell builders only cover the 8-, 6- and
   4-bit formats on this class of GPU; the number of columns must be a
-  multiple of 8.
+  multiple of 8. bfloat16 matrices can also stay on the device
+  (`mxfp_rt_bf16_to_device`, `mxfp_rt_device_bf16_gemm`), and a result that
+  was kept there can be rounded to bfloat16 in place
+  (`mxfp_rt_values_to_bf16`, with the bits of `mxfp_bf16_from_f32`), so a
+  chain of bfloat16 products copies nothing between its steps.
 - FP8 with one scale per tensor and FP8 in blocks of 128 use the MXFP8
   kernels: the first is MXFP8 with every block scale one and the tensor's
   scale applied to the whole product, the second MXFP8 with each scale
