@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MLProgram/Transforms/Passes.h"
 #include "mlir/Dialect/MXFP/Transforms/Passes.h"
+#include "mlir/Dialect/TileScale/Transforms/Passes.h"
 #include "mlir/Dialect/Math/Transforms/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/NVGPU/Transforms/Passes.h"
@@ -82,6 +83,7 @@ void mlir::registerAllPasses() {
   LLVM::registerTargetLLVMIRTransformsPasses();
   math::registerMathPasses();
   mxfp::registerMXFPPasses();
+  tilescale::registerTileScalePasses();
   memref::registerMemRefPasses();
   shard::registerShardPasses();
   ml_program::registerMLProgramPasses();

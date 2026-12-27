@@ -1,0 +1,95 @@
+// RUN: mlir-opt %s --convert-tilescale-to-loops | FileCheck %s
+
+// Every operation becomes loops with loads, stores and integer arithmetic.
+// The values that come out are checked by running them: see
+// Integration/Dialect/TileScale.
+
+// CHECK-LABEL: func @amax(
+// CHECK-NOT:   tilescale.
+// CHECK:       scf.for %[[TI:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[TJ:.*]] = %{{.*}} to %{{.*}}
+// The tile, cut short at the end of the matrix.
+// CHECK:           %[[R0:.*]] = arith.muli %[[TI]], %{{.*}}
+// CHECK:           %[[MAX:.*]] = scf.for %{{.*}} = %[[R0]] to %{{.*}} iter_args(%{{.*}} = %{{.*}}) -> (f32)
+// CHECK:             scf.for {{.*}} iter_args(%[[ACC:.*]] = %{{.*}}) -> (f32)
+// CHECK:               %[[X:.*]] = memref.load %{{.*}}
+// CHECK:               arith.andi %{{.*}}, %{{.*}} : i32
+// CHECK:               %[[GT:.*]] = arith.cmpf ogt, %[[A:.*]], %[[ACC]]
+// CHECK:               arith.select %[[GT]], %[[A]], %[[ACC]]
+// CHECK:           memref.store %[[MAX]], %{{.*}}[%[[TI]], %[[TJ]]]
+// CHECK-NOT:   tilescale.
+func.func @amax(%x: memref<?x?xf32>, %t: memref<?x?xf32>) {
+  tilescale.amax %x into %t tile [4, 32] : memref<?x?xf32>, memref<?x?xf32>
+  return
+}
+
+// CHECK-LABEL: func @broadcast(
+// CHECK:       scf.for %[[I:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[J:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           %[[TI:.*]] = arith.divui %[[I]], %{{.*}}
+// CHECK:           %[[V:.*]] = memref.load %{{.*}}[%[[TI]], %[[J]]]
+// CHECK:           memref.store %[[V]], %{{.*}}[%[[I]], %[[J]]]
+// CHECK-NOT:   tilescale.
+func.func @broadcast(%t: memref<3x3xi8>, %r: memref<10x3xi8>) {
+  tilescale.broadcast %t into %r tile [4, 1] : memref<3x3xi8>, memref<10x3xi8>
+  return
+}
+
+// The scales: no floating-point operation but the multiplication.
+
+// CHECK-LABEL: func @scales(
+// CHECK:       scf.for
+// CHECK:           %[[V:.*]] = arith.mulf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.bitcast %[[V]] : f32 to i32
+// CHECK-NOT:       arith.{{[a-z]*}}f
+// CHECK:           memref.store %{{.*}} : memref<8x2xi8>
+// CHECK:       scf.for
+// CHECK:           arith.bitcast %{{.*}} : i32 to f32
+// CHECK:           arith.divf
+// CHECK:           arith.cmpf ogt
+// CHECK-NOT:   tilescale.
+func.func @scales(%a: memref<8x2xf32>, %s: memref<8x2xi8>, %m: f32) {
+  tilescale.encode_scales %a into %s as e8m0 times(%m)
+      : memref<8x2xf32>, memref<8x2xi8>
+  tilescale.decode_scales %s into %a as e8m0 reciprocal
+      : memref<8x2xi8>, memref<8x2xf32>
+  return
+}
+
+// Four-bit elements: a loop over the bytes of a row, two elements in each.
+// bfloat16 is read and written through its bits.
+
+// CHECK-LABEL: func @elements(
+// CHECK:       scf.for %[[I:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[K:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           %[[J0:.*]] = arith.muli %[[K]], %{{.*}}
+// CHECK:           arith.bitcast %{{.*}} : bf16 to i16
+// CHECK:           arith.mulf
+// CHECK:           arith.bitcast %{{.*}} : bf16 to i16
+// CHECK:           arith.mulf
+// CHECK:           memref.store %{{.*}}, %{{.*}}[%[[I]], %[[K]]] : memref<8x32xi8>
+// CHECK:       scf.for
+// CHECK:           arith.bitcast %{{.*}} : i16 to bf16
+// CHECK-NOT:   tilescale.
+func.func @elements(%x: memref<8x63xbf16>, %f: memref<8x2xf32>,
+                    %d: memref<8x32xi8>) {
+  tilescale.quantize %x, %f into %d as e2m1 tile [1, 32]
+      : memref<8x63xbf16>, memref<8x2xf32>, memref<8x32xi8>
+  tilescale.dequantize %d, %f into %x as e2m1 tile [1, 32]
+      : memref<8x32xi8>, memref<8x2xf32>, memref<8x63xbf16>
+  return
+}
+
+// Stochastic rounding: the splitmix64 constants.
+
+// CHECK-LABEL: func @stochastic(
+// CHECK-DAG:   arith.constant -7046029254386353131 : i64
+// CHECK-DAG:   arith.constant -4658895280553007687 : i64
+// CHECK-DAG:   arith.constant -7723592293110705685 : i64
+// CHECK-NOT:   tilescale.
+func.func @stochastic(%x: memref<8x64xf32>, %f: memref<1x1xf32>,
+                      %d: memref<8x64xi8>, %seed: i64) {
+  tilescale.quantize %x, %f into %d as e5m2 tile [0, 0] stochastic(%seed)
+      : memref<8x64xf32>, memref<1x1xf32>, memref<8x64xi8>
+  return
+}
