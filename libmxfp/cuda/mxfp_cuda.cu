@@ -35,6 +35,7 @@
 #include <cuda_runtime.h>
 
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace {
@@ -122,12 +123,47 @@ struct BlockScaledGemm {
   }
 };
 
-using Nvfp4Gemm = BlockScaledGemm<cutlass::nv_float4_t<cutlass::float_e2m1_t>,
-                                  cutlass::nv_float4_t<cutlass::float_e2m1_t>,
-                                  32, 32>;
-using Mxfp8E4M3Gemm =
-    BlockScaledGemm<cutlass::mx_float8_t<cutlass::float_e4m3_t>,
-                    cutlass::mx_float8_t<cutlass::float_e4m3_t>, 16, 16>;
+using E2M1 = cutlass::float_e2m1_t;
+using E4M3 = cutlass::float_e4m3_t;
+using E5M2 = cutlass::float_e5m2_t;
+
+using RunFn = int (*)(int, int, int, const void *, const void *, const void *,
+                      size_t, const void *, size_t, float, float *);
+
+/// The kernels, by the formats of the two operands.  The alignments are
+/// those of CUTLASS's examples: 16 bytes of elements.
+struct KernelEntry {
+  mxfp_format A, B;
+  RunFn Run;
+};
+
+const KernelEntry Kernels[] = {
+    {MXFP_FMT_NVFP4, MXFP_FMT_NVFP4,
+     BlockScaledGemm<cutlass::nv_float4_t<E2M1>, cutlass::nv_float4_t<E2M1>,
+                     32, 32>::run},
+    {MXFP_FMT_MXFP4, MXFP_FMT_MXFP4,
+     BlockScaledGemm<cutlass::mx_float4_t<E2M1>, cutlass::mx_float4_t<E2M1>,
+                     32, 32>::run},
+    {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3,
+     BlockScaledGemm<cutlass::mx_float8_t<E4M3>, cutlass::mx_float8_t<E4M3>,
+                     16, 16>::run},
+    {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2,
+     BlockScaledGemm<cutlass::mx_float8_t<E5M2>, cutlass::mx_float8_t<E5M2>,
+                     16, 16>::run},
+    {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2,
+     BlockScaledGemm<cutlass::mx_float8_t<E4M3>, cutlass::mx_float8_t<E5M2>,
+                     16, 16>::run},
+    {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E4M3,
+     BlockScaledGemm<cutlass::mx_float8_t<E5M2>, cutlass::mx_float8_t<E4M3>,
+                     16, 16>::run},
+};
+
+RunFn kernelFor(mxfp_format A, mxfp_format B) {
+  for (const KernelEntry &E : Kernels)
+    if (E.A == A && E.B == B)
+      return E.Run;
+  return nullptr;
+}
 
 /// The first GPU, if it has block-scaled products.
 struct Device {
@@ -162,75 +198,188 @@ struct DeviceBuffer {
   }
 };
 
+/// The kernels write the result four floats at a time, so they want the
+/// number of rows of B, which is the number of columns of the result, to be
+/// a multiple of four.
+size_t padRows(size_t N) { return (N + 3) / 4 * 4; }
+
+} // namespace
+
+/// A matrix on the device.  The element data has room for padRows(Rows)
+/// rows, the ones beyond Rows being zero, unless it was wrapped.
+struct mxfp_cuda_matrix {
+  mxfp_format Format;
+  size_t Rows, Cols;
+  float Global;
+  void *Data;        // device: element data
+  void *Scales;      // device: block scales in the tiled layout
+  size_t ScaleBytes; // mxfp_swizzled_scale_bytes(Rows, scales per row)
+  bool Owned;        // Data and Scales are freed with the matrix
+  bool Padded;       // Data has padRows(Rows) rows
+};
+
+namespace {
+
+/// Checks that a matrix can be an operand at all.
+int checkShape(mxfp_format Format, size_t Rows, size_t Cols) {
+  const mxfp_format_info *I = mxfp_get_format_info(Format);
+  if (!I)
+    return MXFP_ERR_FORMAT;
+  if (!device().Usable || !I->block_size || !Rows || !Cols || Cols % 32 != 0 ||
+      Rows > INT32_MAX - 4 || Cols > INT32_MAX)
+    return MXFP_ERR_UNSUPPORTED;
+  return MXFP_OK;
+}
+
+/// c = a * transpose(b), everything on the device.
+int gemmOnDevice(const mxfp_cuda_matrix &A, const mxfp_cuda_matrix &B,
+                 float *C) {
+  RunFn Run = kernelFor(A.Format, B.Format);
+  if (!Run || A.Cols != B.Cols)
+    return Run ? MXFP_ERR_ARGUMENT : MXFP_ERR_UNSUPPORTED;
+  size_t M = A.Rows, N = B.Rows, K = A.Cols, NPadded = padRows(N);
+  size_t RowBytes = mxfp_data_bytes(B.Format, K);
+
+  // A second operand without the padding rows gets a padded copy, and a
+  // result that is narrower than the padded one is computed aside.
+  const void *BData = B.Data;
+  DeviceBuffer BCopy, DPadded;
+  if (NPadded != N && !B.Padded) {
+    if (!BCopy.alloc(NPadded * RowBytes))
+      return MXFP_ERR_MEMORY;
+    if (cudaMemset(BCopy.Ptr, 0, NPadded * RowBytes) != cudaSuccess ||
+        cudaMemcpy(BCopy.Ptr, B.Data, N * RowBytes,
+                   cudaMemcpyDeviceToDevice) != cudaSuccess)
+      return MXFP_ERR_DEVICE;
+    BData = BCopy.Ptr;
+  }
+  float *D = C;
+  if (NPadded != N) {
+    if (!DPadded.alloc(M * NPadded * sizeof(float)))
+      return MXFP_ERR_MEMORY;
+    D = static_cast<float *>(DPadded.Ptr);
+  }
+
+  // The global scales of the two operands multiply the whole product.
+  float Alpha = 1.0f;
+  if (mxfp_get_format_info(A.Format)->has_global_scale)
+    Alpha *= A.Global;
+  if (mxfp_get_format_info(B.Format)->has_global_scale)
+    Alpha *= B.Global;
+  int Result = Run((int)M, (int)NPadded, (int)K, A.Data, BData, A.Scales,
+                   A.ScaleBytes, B.Scales, B.ScaleBytes, Alpha, D);
+  if (Result != MXFP_OK)
+    return Result;
+  // Rows of N floats out of rows of NPadded.
+  if (D != C &&
+      cudaMemcpy2D(C, N * sizeof(float), D, NPadded * sizeof(float),
+                   N * sizeof(float), M, cudaMemcpyDeviceToDevice) !=
+          cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  return MXFP_OK;
+}
+
 } // namespace
 
 extern "C" const char *mxfp_cuda_device_name(void) {
   return device().Usable ? device().Name : nullptr;
 }
 
+extern "C" int mxfp_cuda_matrix_create(const mxfp_tensor *Host,
+                                       mxfp_cuda_matrix **Out) {
+  if (!Host || !Out || !Host->data || !Host->scales)
+    return MXFP_ERR_ARGUMENT;
+  if (int Status = checkShape(Host->format, Host->rows, Host->cols))
+    return Status;
+  size_t Rows = Host->rows, Padded = padRows(Rows);
+  size_t RowBytes = mxfp_data_bytes(Host->format, Host->cols);
+  size_t RowScales = mxfp_scale_count(Host->format, Host->cols);
+  std::vector<uint8_t> Scales(mxfp_swizzled_scale_bytes(Rows, RowScales));
+  mxfp_swizzle_scales(Host->scales, Rows, RowScales, Scales.data());
+
+  DeviceBuffer Data, DeviceScales;
+  if (!Data.alloc(Padded * RowBytes) ||
+      !DeviceScales.upload(Scales.data(), Scales.size()))
+    return MXFP_ERR_MEMORY;
+  if (cudaMemset(Data.Ptr, 0, Padded * RowBytes) != cudaSuccess ||
+      cudaMemcpy(Data.Ptr, Host->data, Rows * RowBytes,
+                 cudaMemcpyHostToDevice) != cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  mxfp_cuda_matrix *Matrix = new (std::nothrow) mxfp_cuda_matrix{
+      Host->format, Rows,         Host->cols, Host->global, Data.Ptr,
+      DeviceScales.Ptr, Scales.size(), true,       true};
+  if (!Matrix)
+    return MXFP_ERR_MEMORY;
+  Data.Ptr = DeviceScales.Ptr = nullptr; // the matrix owns them now
+  *Out = Matrix;
+  return MXFP_OK;
+}
+
+extern "C" int mxfp_cuda_matrix_wrap(mxfp_format Format, const void *Data,
+                                     const void *Scales, float Global,
+                                     size_t Rows, size_t Cols,
+                                     mxfp_cuda_matrix **Out) {
+  if (!Data || !Scales || !Out)
+    return MXFP_ERR_ARGUMENT;
+  if (int Status = checkShape(Format, Rows, Cols))
+    return Status;
+  mxfp_cuda_matrix *Matrix = new (std::nothrow) mxfp_cuda_matrix{
+      Format,
+      Rows,
+      Cols,
+      Global,
+      const_cast<void *>(Data),
+      const_cast<void *>(Scales),
+      mxfp_swizzled_scale_bytes(Rows, mxfp_scale_count(Format, Cols)),
+      false,
+      false};
+  if (!Matrix)
+    return MXFP_ERR_MEMORY;
+  *Out = Matrix;
+  return MXFP_OK;
+}
+
+extern "C" void mxfp_cuda_matrix_destroy(mxfp_cuda_matrix *Matrix) {
+  if (!Matrix)
+    return;
+  if (Matrix->Owned) {
+    cudaFree(Matrix->Data);
+    cudaFree(Matrix->Scales);
+  }
+  delete Matrix;
+}
+
+extern "C" int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *A,
+                                         const mxfp_cuda_matrix *B, float *C) {
+  if (!A || !B || !C)
+    return MXFP_ERR_ARGUMENT;
+  return gemmOnDevice(*A, *B, C);
+}
+
 extern "C" int mxfp_cuda_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B,
                                   float *C) {
   if (!A || !B || !C)
     return MXFP_ERR_ARGUMENT;
-  const mxfp_format_info *IA = mxfp_get_format_info(A->format);
-  const mxfp_format_info *IB = mxfp_get_format_info(B->format);
-  if (!IA || !IB)
+  if (!mxfp_get_format_info(A->format) || !mxfp_get_format_info(B->format))
     return MXFP_ERR_FORMAT;
-  if (A->cols != B->cols || !A->data || !B->data || !A->scales || !B->scales)
+  if (A->cols != B->cols)
     return MXFP_ERR_ARGUMENT;
-  if (!device().Usable)
+  if (!kernelFor(A->format, B->format))
     return MXFP_ERR_UNSUPPORTED;
-
-  bool IsNvfp4 = A->format == MXFP_FMT_NVFP4 && B->format == MXFP_FMT_NVFP4;
-  bool IsMxfp8 = A->format == MXFP_FMT_MXFP8_E4M3 &&
-                 B->format == MXFP_FMT_MXFP8_E4M3;
-  size_t M = A->rows, N = B->rows, K = A->cols;
-  if ((!IsNvfp4 && !IsMxfp8) || !M || !N || !K || K % IA->block_size != 0 ||
-      M > INT32_MAX || N > INT32_MAX || K > INT32_MAX)
-    return MXFP_ERR_UNSUPPORTED;
-
-  // The kernels write the result four floats at a time, so they want the
-  // number of rows of B, which is the number of columns of the result, to
-  // be a multiple of four.  Rows of zeros with zero scales make it one; the
-  // columns that they produce are not copied back.
-  size_t NPadded = (N + 3) / 4 * 4;
-
-  // The scales in the layout of the kernels, rows outermost.  The padding
-  // that the layout has anyway covers the added rows.
-  size_t RowScales = K / IA->block_size;
-  std::vector<uint8_t> ScalesA(mxfp_swizzled_scale_bytes(M, RowScales));
-  std::vector<uint8_t> ScalesB(mxfp_swizzled_scale_bytes(NPadded, RowScales));
-  mxfp_swizzle_scales(A->scales, M, RowScales, ScalesA.data());
-  mxfp_swizzle_scales(B->scales, N, RowScales, ScalesB.data());
-
-  size_t RowBytes = mxfp_data_bytes(A->format, K);
-  DeviceBuffer DA, DB, DSA, DSB, DD;
-  if (!DA.upload(A->data, M * RowBytes) || !DB.alloc(NPadded * RowBytes) ||
-      !DSA.upload(ScalesA.data(), ScalesA.size()) ||
-      !DSB.upload(ScalesB.data(), ScalesB.size()) ||
-      !DD.alloc(M * NPadded * sizeof(float)))
-    return MXFP_ERR_MEMORY;
-  if (cudaMemset(DB.Ptr, 0, NPadded * RowBytes) != cudaSuccess ||
-      cudaMemcpy(DB.Ptr, B->data, N * RowBytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess)
-    return MXFP_ERR_DEVICE;
-
-  int Result;
-  if (IsNvfp4) // the global scales multiply the whole product
-    Result = Nvfp4Gemm::run((int)M, (int)NPadded, (int)K, DA.Ptr, DB.Ptr,
-                            DSA.Ptr, ScalesA.size(), DSB.Ptr, ScalesB.size(),
-                            A->global * B->global,
-                            static_cast<float *>(DD.Ptr));
-  else
-    Result = Mxfp8E4M3Gemm::run((int)M, (int)NPadded, (int)K, DA.Ptr, DB.Ptr,
-                                DSA.Ptr, ScalesA.size(), DSB.Ptr,
-                                ScalesB.size(), 1.0f,
-                                static_cast<float *>(DD.Ptr));
-  if (Result != MXFP_OK)
-    return Result;
-  // Rows of N floats out of rows of NPadded.
-  if (cudaMemcpy2D(C, N * sizeof(float), DD.Ptr, NPadded * sizeof(float),
-                   N * sizeof(float), M, cudaMemcpyDeviceToHost) != cudaSuccess)
-    return MXFP_ERR_DEVICE;
-  return MXFP_OK;
+  mxfp_cuda_matrix *DA = nullptr, *DB = nullptr;
+  int Result = mxfp_cuda_matrix_create(A, &DA);
+  if (Result == MXFP_OK)
+    Result = mxfp_cuda_matrix_create(B, &DB);
+  DeviceBuffer DC;
+  size_t Bytes = A->rows * B->rows * sizeof(float);
+  if (Result == MXFP_OK && !DC.alloc(Bytes))
+    Result = MXFP_ERR_MEMORY;
+  if (Result == MXFP_OK)
+    Result = gemmOnDevice(*DA, *DB, static_cast<float *>(DC.Ptr));
+  if (Result == MXFP_OK &&
+      cudaMemcpy(C, DC.Ptr, Bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+    Result = MXFP_ERR_DEVICE;
+  mxfp_cuda_matrix_destroy(DA);
+  mxfp_cuda_matrix_destroy(DB);
+  return Result;
 }

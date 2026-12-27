@@ -43,10 +43,45 @@ MXFP_API const char *mxfp_cuda_device_name(void);
      MXFP_ERR_DEVICE       the GPU reported an error
      MXFP_ERR_FORMAT, MXFP_ERR_ARGUMENT, MXFP_ERR_MEMORY  as mxfp_gemm_f32
 
-   Supported: both operands NVFP4, or both MXFP8 with E4M3 elements, with a
-   number of columns that is a multiple of 32.  Any numbers of rows. */
+   Supported pairs of formats: NVFP4 with NVFP4, MXFP4 with MXFP4, and MXFP8
+   with MXFP8, each of the two with E4M3 or E5M2 elements.  The number of
+   columns must be a multiple of 32; the numbers of rows are free. */
 MXFP_API int mxfp_cuda_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                                 float *c);
+
+/*--- Operands that stay on the device ---------------------------------------*/
+
+/* A matrix whose element data and block scales are in device memory, so that
+   it can take part in many products without being copied again. */
+typedef struct mxfp_cuda_matrix mxfp_cuda_matrix;
+
+/* Copies a matrix to the device.  The scales are put in the layout that the
+   kernels read.  The matrix does not refer to the host buffers afterwards.
+   Returns the same values as mxfp_cuda_gemm_f32. */
+MXFP_API int mxfp_cuda_matrix_create(const mxfp_tensor *host,
+                                     mxfp_cuda_matrix **matrix);
+
+/* Makes a matrix of buffers that are on the device already, without copying
+   them and without taking ownership: `data` holds rows x cols elements in
+   the layout of libmxfp, and `scales` the block scales in the tiled layout
+   of mxfp_swizzle_scales(), mxfp_swizzled_scale_bytes() of them, aligned to
+   16 bytes.  The buffers must outlive the matrix. */
+MXFP_API int mxfp_cuda_matrix_wrap(mxfp_format format, const void *data,
+                                   const void *scales, float global,
+                                   size_t rows, size_t cols,
+                                   mxfp_cuda_matrix **matrix);
+
+/* Frees a matrix, and its buffers if mxfp_cuda_matrix_create() made them.
+   NULL is accepted. */
+MXFP_API void mxfp_cuda_matrix_destroy(mxfp_cuda_matrix *matrix);
+
+/* c = a * transpose(b) with everything on the device: `c` is device memory
+   for rows(a) x rows(b) floats, row-major.  Nothing is copied to or from
+   the host.  When the second operand was wrapped and its number of rows is
+   not a multiple of four, or the result's number of columns is not, the
+   function makes a padded copy on the device first. */
+MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
+                                       const mxfp_cuda_matrix *b, float *c);
 
 #ifdef __cplusplus
 }

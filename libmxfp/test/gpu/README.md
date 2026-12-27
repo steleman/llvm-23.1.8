@@ -43,10 +43,15 @@ on 2026-12-27:
   the two dimensions of the tiling are swapped, when the global scales are
   left out, or when the two elements of a byte are swapped.
 
-- `libmxfp_cuda` (CUTLASS 4.8.1): NVFP4 and MXFP8 with E4M3 from 1 x 1 x 64
-  to 2048 x 2048 x 4096 agree with `mxfp_gemm_f32` to 1.5e-06 of the sum of
-  the magnitudes of the terms; the operands that it does not support are
-  declined without touching the result.
+- `libmxfp_cuda` (CUTLASS 4.8.1): NVFP4, MXFP4, and MXFP8 with E4M3, with
+  E5M2 and with one of each, from 1 x 1 x 64 to 2048 x 2048 x 4096, agree
+  with `mxfp_gemm_f32` to 1.1e-06 of the sum of the magnitudes of the terms.
+  The device interface gives the same bits as the host interface, also for
+  wrapped buffers. The operands that it does not support are declined
+  without touching the result.
+- CUTLASS therefore covers what cuBLASLt refused on this GPU: MXFP4 and
+  MXFP8 with E5M2. Those two were until then checked against the GPU only
+  through their conversions.
 
 Not covered, because cuBLASLt refuses them on this GPU: MXFP8 with E5M2,
 MXFP4 (4-bit elements with power-of-two scales), and a 1 x 1 product. The

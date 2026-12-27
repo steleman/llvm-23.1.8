@@ -88,25 +88,32 @@ cmake -S libmxfp -B build -G Ninja -DLIBMXFP_ENABLE_CUDA=ON \
 ninja -C build check-mxfp-cuda        # needs the GPU
 ```
 
-`<mxfp/mxfp_cuda.h>` has two functions: `mxfp_cuda_device_name()` and
-`mxfp_cuda_gemm_f32()`, which takes the same operands as `mxfp_gemm_f32` in
-host memory. It returns `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU
-or no kernel for the operands, without computing anything, so that the
-caller can use `mxfp_gemm_f32` instead.
+`<mxfp/mxfp_cuda.h>` has two ways to use it:
 
-- Kernels: NVFP4 x NVFP4 and MXFP8 x MXFP8 with E4M3, for compute capability
-  12.x (`-arch=sm_120a`; `LIBMXFP_CUDA_ARCH` changes it). The number of
-  columns must be a multiple of 32.
+- `mxfp_cuda_gemm_f32()` takes the same operands as `mxfp_gemm_f32` in host
+  memory, and copies them to the GPU and the result back.
+- `mxfp_cuda_matrix_create()` copies a matrix to the GPU once,
+  `mxfp_cuda_matrix_wrap()` adopts buffers that are on the GPU already, and
+  `mxfp_cuda_gemm_f32_device()` multiplies two such matrices into device
+  memory, with nothing copied to or from the host.
+
+Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
+kernel for the operands, without computing anything, so that the caller can
+use `mxfp_gemm_f32` instead.
+
+- Kernels, for compute capability 12.x (`-arch=sm_120a`;
+  `LIBMXFP_CUDA_ARCH` changes it): NVFP4 with NVFP4, MXFP4 with MXFP4, and
+  MXFP8 with MXFP8 where each operand has E4M3 or E5M2 elements. The number
+  of columns must be a multiple of 32.
 - CUTLASS 4.x must be among the CUDA toolkit's headers, or at
   `LIBMXFP_CUTLASS_INCLUDE_DIR`.
 - The results agree with `mxfp_gemm_f32` to float rounding, not to the last
   bit.
-- Every call copies the operands to the GPU and the result back. There is no
-  interface yet for operands that are already on the device.
 
-On an RTX PRO 4500 Blackwell a 2048 x 2048 product of rows of 4096 elements
-took about 6 ms including the copies, against about 3 s for the AVX2
-kernels on one loaded core of an i9-13900K.
+On an RTX PRO 4500 Blackwell, a 2048 x 2048 product of rows of 4096 elements
+took 7 to 10 ms through the host interface, nearly all of it copying, and
+about 0.09 ms (4-bit formats) to 0.16 ms (8-bit) on the device, against 3 to
+5 s for the AVX2 kernels on one loaded core of an i9-13900K.
 
 ## Compatibility with NVIDIA software
 

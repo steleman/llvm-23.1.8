@@ -14,6 +14,8 @@
 
 #include "mxfp/mxfp_cuda.h"
 
+#include <cuda_runtime.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -42,7 +44,8 @@ struct Operands {
   mxfp_tensor ta, tb;
 };
 
-static void make(Operands &o, mxfp_format f, size_t M, size_t N, size_t K) {
+static void make(Operands &o, mxfp_format fa, mxfp_format f, size_t M,
+                 size_t N, size_t K) {
   size_t block = mxfp_get_format_info(f)->block_size;
   if (!block)
     block = 32;
@@ -54,14 +57,14 @@ static void make(Operands &o, mxfp_format f, size_t M, size_t N, size_t K) {
   for (size_t i = 0; i < N * K; ++i)
     o.b[i] = rnd_normal() *
              std::ldexp(1.0f, (int)((i / K * 3 + i % K / block * 11) % 9) - 4);
-  o.ad.resize(M * mxfp_data_bytes(f, K));
+  o.ad.resize(M * mxfp_data_bytes(fa, K));
   o.bd.resize(N * mxfp_data_bytes(f, K));
-  o.as.resize(M * mxfp_scale_count(f, K) + 1);
+  o.as.resize(M * mxfp_scale_count(fa, K) + 1);
   o.bs.resize(N * mxfp_scale_count(f, K) + 1);
   float ag = 1, bg = 1;
-  mxfp_quantize_f32(f, o.a.data(), M, K, o.ad.data(), o.as.data(), &ag, NULL);
+  mxfp_quantize_f32(fa, o.a.data(), M, K, o.ad.data(), o.as.data(), &ag, NULL);
   mxfp_quantize_f32(f, o.b.data(), N, K, o.bd.data(), o.bs.data(), &bg, NULL);
-  o.ta = {f, o.ad.data(), o.as.data(), ag, M, K};
+  o.ta = {fa, o.ad.data(), o.as.data(), ag, M, K};
   o.tb = {f, o.bd.data(), o.bs.data(), bg, N, K};
 }
 
@@ -74,17 +77,28 @@ int main() {
   printf("GPU: %s\n", name);
   int failures = 0;
 
-  static const mxfp_format formats[] = {MXFP_FMT_NVFP4, MXFP_FMT_MXFP8_E4M3};
+  static const mxfp_format formats[][2] = {
+      {MXFP_FMT_NVFP4, MXFP_FMT_NVFP4},
+      {MXFP_FMT_MXFP4, MXFP_FMT_MXFP4},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3},
+      {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E4M3},
+  };
   static const size_t shapes[][3] = {{128, 128, 128}, {256, 128, 512},
                                      {100, 60, 192},  {1, 1, 64},
                                      {3, 517, 96},    {300, 130, 4096},
                                      {129, 5, 32},    {7, 2, 1024},
                                      {2048, 2048, 4096}};
-  for (mxfp_format f : formats)
+  for (const auto &pair : formats)
     for (const auto &s : shapes) {
       size_t M = s[0], N = s[1], K = s[2];
+      mxfp_format fa = pair[0], f = pair[1];
+      char label[64];
+      snprintf(label, sizeof(label), "%s x %s", mxfp_get_format_info(fa)->name,
+               mxfp_get_format_info(f)->name);
       Operands o;
-      make(o, f, M, N, K);
+      make(o, fa, f, M, N, K);
       std::vector<float> want(M * N), got(M * N, -1.0f);
       double t0 = seconds();
       mxfp_gemm_f32(&o.ta, &o.tb, want.data());
@@ -92,15 +106,14 @@ int main() {
       int r = mxfp_cuda_gemm_f32(&o.ta, &o.tb, got.data());
       double t2 = seconds();
       if (r != MXFP_OK) {
-        printf("%-11s %4zu x %4zu x %4zu  GPU status %d\n",
-               mxfp_get_format_info(f)->name, M, N, K, r);
+        printf("%-23s %4zu x %4zu x %4zu  GPU status %d\n", label, M, N, K, r);
         ++failures;
         continue;
       }
       // The error relative to the sum of the magnitudes of the terms,
       // for a sample of the results when there are many.
       std::vector<float> da(M * K), db(N * K);
-      mxfp_dequantize_f32(f, o.ad.data(), o.as.data(), o.ta.global, M, K,
+      mxfp_dequantize_f32(fa, o.ad.data(), o.as.data(), o.ta.global, M, K,
                           da.data());
       mxfp_dequantize_f32(f, o.bd.data(), o.bs.data(), o.tb.global, N, K,
                           db.data());
@@ -118,11 +131,87 @@ int main() {
       }
       bool ok = worst < 1e-5;
       failures += !ok;
-      printf("%-11s %4zu x %4zu x %4zu  largest relative error %.2e, %zu of "
-             "%zu bit-identical; CPU %.3f s, GPU %.3f s with transfers  %s\n",
-             mxfp_get_format_info(f)->name, M, N, K, worst, same, count,
-             t1 - t0, t2 - t1, ok ? "ok" : "MISMATCH");
+      // The same on the device: the operands created once, the result
+      // fetched afterwards.  It must give the bits of the host interface.
+      std::vector<float> dev(M * N, -2.0f);
+      mxfp_cuda_matrix *ma = nullptr, *mb = nullptr;
+      float *dc = nullptr;
+      bool devOk =
+          mxfp_cuda_matrix_create(&o.ta, &ma) == MXFP_OK &&
+          mxfp_cuda_matrix_create(&o.tb, &mb) == MXFP_OK &&
+          cudaMalloc(&dc, M * N * sizeof(float)) == cudaSuccess;
+      // Timed over several runs: one is too short to measure.
+      enum { Runs = 20 };
+      double t3 = seconds();
+      for (int run = 0; run < Runs; ++run)
+        devOk = devOk && mxfp_cuda_gemm_f32_device(ma, mb, dc) == MXFP_OK;
+      double t4 = t3 + (seconds() - t3) / Runs;
+      devOk = devOk &&
+              cudaMemcpy(dev.data(), dc, M * N * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess &&
+              !std::memcmp(dev.data(), got.data(), M * N * sizeof(float));
+      mxfp_cuda_matrix_destroy(ma);
+      mxfp_cuda_matrix_destroy(mb);
+      cudaFree(dc);
+      failures += !devOk;
+      printf("%-23s %4zu x %4zu x %4zu  error %.2e, %zu of %zu identical; "
+             "CPU %.4f s, GPU %.4f s with copies, %.1f us on the device  %s%s\n",
+             label, M, N, K, worst, same, count, t1 - t0, t2 - t1,
+             (t4 - t3) * 1e6,
+             ok ? "ok" : "MISMATCH", devOk ? "" : "  DEVICE INTERFACE WRONG");
     }
+
+  // Buffers that are on the device already, wrapped without a copy; the
+  // second operand has a number of rows that is not a multiple of four, so
+  // the library has to pad a copy of it.
+  {
+    size_t M = 37, N = 6, K = 256;
+    Operands o;
+    make(o, MXFP_FMT_NVFP4, MXFP_FMT_NVFP4, M, N, K);
+    std::vector<float> want(M * N), got(M * N, -3.0f);
+    mxfp_gemm_f32(&o.ta, &o.tb, want.data());
+    mxfp_cuda_gemm_f32(&o.ta, &o.tb, want.data()); // the GPU's own bits
+    size_t rowScales = mxfp_scale_count(MXFP_FMT_NVFP4, K);
+    std::vector<uint8_t> sa(mxfp_swizzled_scale_bytes(M, rowScales));
+    std::vector<uint8_t> sb(mxfp_swizzled_scale_bytes(N, rowScales));
+    mxfp_swizzle_scales(o.as.data(), M, rowScales, sa.data());
+    mxfp_swizzle_scales(o.bs.data(), N, rowScales, sb.data());
+    void *da, *db, *dsa, *dsb;
+    float *dc;
+    cudaMalloc(&da, o.ad.size());
+    cudaMalloc(&db, o.bd.size());
+    cudaMalloc(&dsa, sa.size());
+    cudaMalloc(&dsb, sb.size());
+    cudaMalloc(&dc, M * N * sizeof(float));
+    cudaMemcpy(da, o.ad.data(), o.ad.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(db, o.bd.data(), o.bd.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dsa, sa.data(), sa.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dsb, sb.data(), sb.size(), cudaMemcpyHostToDevice);
+    mxfp_cuda_matrix *ma = nullptr, *mb = nullptr;
+    bool ok = mxfp_cuda_matrix_wrap(MXFP_FMT_NVFP4, da, dsa, o.ta.global, M, K,
+                                    &ma) == MXFP_OK &&
+              mxfp_cuda_matrix_wrap(MXFP_FMT_NVFP4, db, dsb, o.tb.global, N, K,
+                                    &mb) == MXFP_OK &&
+              mxfp_cuda_gemm_f32_device(ma, mb, dc) == MXFP_OK &&
+              cudaMemcpy(got.data(), dc, M * N * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess &&
+              !std::memcmp(got.data(), want.data(), M * N * sizeof(float));
+    // Destroying a wrapped matrix leaves the buffers alone.
+    mxfp_cuda_matrix_destroy(ma);
+    mxfp_cuda_matrix_destroy(mb);
+    uint8_t first = 0;
+    ok = ok && cudaMemcpy(&first, da, 1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         first == o.ad[0];
+    cudaFree(da);
+    cudaFree(db);
+    cudaFree(dsa);
+    cudaFree(dsb);
+    cudaFree(dc);
+    mxfp_cuda_matrix_destroy(nullptr);
+    failures += !ok;
+    printf("wrapped device buffers, %zu x %zu x %zu  %s\n", M, N, K,
+           ok ? "ok" : "WRONG");
+  }
 
   // What the GPU library declines, leaving the result untouched.
   struct {
@@ -130,16 +219,17 @@ int main() {
     mxfp_format fa, fb;
     size_t K;
   } declined[] = {
-      {"mxfp8 with e5m2", MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2, 64},
-      {"mxfp4", MXFP_FMT_MXFP4, MXFP_FMT_MXFP4, 64},
+      {"nvfp4 with mxfp8", MXFP_FMT_NVFP4, MXFP_FMT_MXFP8_E4M3, 64},
+      {"fp8 in blocks of 128", MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E4M3,
+       128},
       {"per-tensor fp8", MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E4M3, 64},
       {"a short last block", MXFP_FMT_NVFP4, MXFP_FMT_NVFP4, 40},
       {"columns not in 32s", MXFP_FMT_NVFP4, MXFP_FMT_NVFP4, 48},
   };
   for (const auto &d : declined) {
     Operands oa, ob;
-    make(oa, d.fa, 4, 4, d.K);
-    make(ob, d.fb, 4, 4, d.K);
+    make(oa, d.fa, d.fa, 4, 4, d.K);
+    make(ob, d.fb, d.fb, 4, 4, d.K);
     float c[16];
     for (float &x : c)
       x = 42.0f;
