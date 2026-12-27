@@ -91,3 +91,53 @@ func.func @element_type(%x: memref<8x64xf64>, %t: memref<8x2xf32>) {
   tilescale.amax %x into %t tile [1, 32] : memref<8x64xf64>, memref<8x2xf32>
   return
 }
+
+// -----
+
+func.func @product_group(%a: memref<8x64xi8>, %fa: memref<8x4xf32>,
+                         %c: memref<8x8xf32>, %n: index) {
+  // expected-error @+1 {{a group of 32 elements crosses the tiles of the first operand, which have 16 columns}}
+  tilescale.matmul_transposed %a, %fa, %a, %fa into %c inner(%n)
+      as e4m3, e4m3 tile [1, 16], [1, 16] group(32)
+      : memref<8x64xi8>, memref<8x4xf32>, memref<8x64xi8>, memref<8x4xf32>,
+        memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @product_rows(%a: memref<8x64xi8>, %fa: memref<8x2xf32>,
+                        %b: memref<4x64xi8>, %fb: memref<4x2xf32>,
+                        %c: memref<8x8xf32>, %n: index) {
+  // expected-error @+1 {{the second operand has 4 rows but the destination is 8x8}}
+  tilescale.matmul_transposed %a, %fa, %b, %fb into %c inner(%n)
+      as e4m3, e4m3 tile [1, 32], [1, 32] group(32)
+      : memref<8x64xi8>, memref<8x2xf32>, memref<4x64xi8>, memref<4x2xf32>,
+        memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @product_factors(%a: memref<8x64xi8>, %fa: memref<8x2xf32>,
+                           %fb: memref<4x2xf32>, %c: memref<8x8xf32>,
+                           %n: index) {
+  // expected-error @+1 {{the factors of the second operand must have 8 rows, one per tile, but have 4}}
+  tilescale.matmul_transposed %a, %fa, %a, %fb into %c inner(%n)
+      as e4m3, e4m3 tile [1, 32], [1, 32] group(32)
+      : memref<8x64xi8>, memref<8x2xf32>, memref<8x64xi8>, memref<4x2xf32>,
+        memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @product_no_group(%a: memref<8x64xi8>, %fa: memref<8x2xf32>,
+                            %c: memref<8x8xf32>, %n: index) {
+  // expected-error @+1 {{group must be at least 1 but is 0}}
+  tilescale.matmul_transposed %a, %fa, %a, %fa into %c inner(%n)
+      as e4m3, e4m3 tile [1, 32], [1, 32] group(0)
+      : memref<8x64xi8>, memref<8x2xf32>, memref<8x64xi8>, memref<8x2xf32>,
+        memref<8x8xf32>
+  return
+}

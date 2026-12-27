@@ -68,3 +68,15 @@ func.func @tiles(%x: memref<10x70xbf16>, %t: memref<3x3xf32>,
       : memref<10x35xi8>, memref<3x3xf32>, memref<10x70xbf16>
   return
 }
+
+// CHECK-LABEL: func @product(
+func.func @product(%a: memref<128x2048xi8>, %fa: memref<128x256xf32>,
+                   %b: memref<64x4096xi8>, %fb: memref<1x1xf32>,
+                   %c: memref<128x64xf32>, %n: index) {
+  // CHECK: tilescale.matmul_transposed %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} into %{{.*}} inner(%{{.*}}) as e2m1, e5m2 tile [1, 16], [0, 0] group(16) : memref<128x2048xi8>, memref<128x256xf32>, memref<64x4096xi8>, memref<1x1xf32>, memref<128x64xf32>
+  tilescale.matmul_transposed %a, %fa, %b, %fb into %c inner(%n)
+      as e2m1, e5m2 tile [1, 16], [0, 0] group(16)
+      : memref<128x2048xi8>, memref<128x256xf32>,
+        memref<64x4096xi8>, memref<1x1xf32>, memref<128x64xf32>
+  return
+}

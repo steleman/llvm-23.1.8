@@ -429,6 +429,105 @@ void lower(DequantizeOp op) {
   op.erase();
 }
 
+void lower(MatmulTransposedOp op) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Emitter e{b, loc};
+  Value dst = op.getDst(), inner = op.getInner();
+  struct Operand {
+    Value data, factors;
+    ElementFormat format;
+    ArrayRef<int64_t> tile;
+    bool nibbles;
+  };
+  Operand lhs{op.getLhs(), op.getLhsFactors(), op.getLhsFormat(),
+              op.getLhsTile(), false};
+  Operand rhs{op.getRhs(), op.getRhsFactors(), op.getRhsFormat(),
+              op.getRhsTile(), false};
+  lhs.nibbles = getElementLayout(lhs.format).bits() == 4;
+  rhs.nibbles = getElementLayout(rhs.format).bits() == 4;
+  int64_t group = op.getGroup();
+  Type f64 = b.getF64Type();
+
+  // Element `col` of row `row` of an operand, as f64: exact.
+  auto element = [&](Emitter &t, const Operand &o, Value row, Value col) {
+    Value k = o.nibbles ? t.divu(col, t.index(2)) : col;
+    Value code = t.zext(t.i32(), memref::LoadOp::create(t.b, t.loc, o.data,
+                                                        ValueRange{row, k}));
+    if (o.nibbles) {
+      Value odd = t.band(t.trunc(t.i32(), t.toI64(col)), t.c32(1));
+      code = t.band(t.shr(code, t.shl(odd, t.c32(2))), t.c32(0xf));
+    }
+    Value value = t.decodeElement(o.format, code);
+    return arith::ExtFOp::create(t.b, t.loc, f64, value).getResult();
+  };
+  // The factor of the group that starts at `col`, as f64.
+  auto factor = [&](Emitter &t, const Operand &o, Value row, Value col) {
+    Value f = memref::LoadOp::create(
+        t.b, t.loc, o.factors,
+        ValueRange{t.tileOf(row, o.tile[0]), t.tileOf(col, o.tile[1])});
+    return arith::ExtFOp::create(t.b, t.loc, f64, f).getResult();
+  };
+  auto addf = [](Emitter &t, Value x, Value y) -> Value {
+    return arith::AddFOp::create(t.b, t.loc, x, y);
+  };
+  auto mulf = [](Emitter &t, Value x, Value y) -> Value {
+    return arith::MulFOp::create(t.b, t.loc, x, y);
+  };
+
+  Value groups = e.divu(e.add(inner, e.index(group - 1)), e.index(group));
+  forEach(
+      b, loc, e.dim(dst, 0), e.dim(dst, 1), [&](Emitter &t, Value i, Value j) {
+        Value zeroIdx = t.index(0), oneIdx = t.index(1);
+        Value zero =
+            arith::ConstantOp::create(t.b, t.loc, t.b.getF64FloatAttr(0.0));
+        // The groups in order, with a running sum.
+        scf::ForOp outer = scf::ForOp::create(
+            t.b, t.loc, zeroIdx, groups, oneIdx, ValueRange{zero},
+            [&](OpBuilder &gb, Location gl, Value p, ValueRange total) {
+              Emitter g{gb, gl};
+              Value lo = g.mul(p, g.index(group));
+              Value hi = g.umin(g.add(lo, g.index(group)), inner);
+              Value last = g.sub(hi, g.index(1));
+              // Eight elements a step, each to its own partial sum; past the
+              // end of the group the last element is read again and left out.
+              Value steps =
+                  g.divu(g.add(g.sub(hi, lo), g.index(7)), g.index(8));
+              SmallVector<Value, 8> zeros(
+                  8,
+                  arith::ConstantOp::create(gb, gl, gb.getF64FloatAttr(0.0)));
+              scf::ForOp lanes = scf::ForOp::create(
+                  gb, gl, g.index(0), steps, g.index(1), zeros,
+                  [&](OpBuilder &lb, Location ll, Value q, ValueRange sums) {
+                    Emitter l{lb, ll};
+                    Value first = l.add(lo, l.mul(q, l.index(8)));
+                    SmallVector<Value, 8> next;
+                    for (unsigned lane = 0; lane < 8; ++lane) {
+                      Value col = l.add(first, l.index(lane));
+                      Value inGroup = l.ult(col, hi);
+                      col = l.select(inGroup, col, last);
+                      Value product = mulf(l, element(l, lhs, i, col),
+                                           element(l, rhs, j, col));
+                      next.push_back(l.select(
+                          inGroup, addf(l, sums[lane], product), sums[lane]));
+                    }
+                    scf::YieldOp::create(lb, ll, next);
+                  });
+              auto s = [&](unsigned lane) { return lanes.getResult(lane); };
+              Value sum =
+                  addf(g, addf(g, addf(g, s(0), s(4)), addf(g, s(2), s(6))),
+                       addf(g, addf(g, s(1), s(5)), addf(g, s(3), s(7))));
+              Value scaled = mulf(g, mulf(g, sum, factor(g, lhs, i, lo)),
+                                  factor(g, rhs, j, lo));
+              scf::YieldOp::create(gb, gl, addf(g, total[0], scaled));
+            });
+        Value rounded =
+            arith::TruncFOp::create(t.b, t.loc, t.f32(), outer.getResult(0));
+        memref::StoreOp::create(t.b, t.loc, rounded, dst, ValueRange{i, j});
+      });
+  op.erase();
+}
+
 struct ConvertTileScaleToLoops
     : public tilescale::impl::ConvertTileScaleToLoopsPassBase<
           ConvertTileScaleToLoops> {
@@ -451,6 +550,8 @@ struct ConvertTileScaleToLoops
         lower(quantize);
       else if (auto dequantize = dyn_cast<DequantizeOp>(op))
         lower(dequantize);
+      else if (auto matmul = dyn_cast<MatmulTransposedOp>(op))
+        lower(matmul);
       else
         llvm_unreachable("unhandled operation");
     }

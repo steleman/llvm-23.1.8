@@ -178,5 +178,40 @@ LogicalResult DequantizeOp::verify() {
   return verifyData(*this, getFormat(), shapeOf(getDst()), getData());
 }
 
+LogicalResult MatmulTransposedOp::verify() {
+  int64_t group = getGroup();
+  if (group < 1)
+    return emitOpError() << "group must be at least 1 but is " << group;
+  ArrayRef<int64_t> dst = shapeOf(getDst());
+  // One operand: its tile, and the rows of its data and of its factors.
+  auto verifyOperand = [&](StringRef name, ArrayRef<int64_t> tile, Value data,
+                           Value factors, int64_t rows) -> LogicalResult {
+    if (failed(verifyTile(*this, tile)))
+      return failure();
+    if (tile[1] % group != 0)
+      return emitOpError() << "a group of " << group
+                           << " elements crosses the tiles of the " << name
+                           << " operand, which have " << tile[1] << " columns";
+    if (!compatible(shapeOf(data)[0], rows))
+      return emitOpError() << "the " << name << " operand has "
+                           << shapeOf(data)[0]
+                           << " rows but the destination is " << dst[0] << "x"
+                           << dst[1];
+    int64_t tiles = getNumTiles(shapeOf(data)[0], tile[0]);
+    if (!compatible(shapeOf(factors)[0], tiles))
+      return emitOpError() << "the factors of the " << name
+                           << " operand must have " << tiles
+                           << " rows, one per tile, but have "
+                           << shapeOf(factors)[0];
+    return success();
+  };
+  if (failed(verifyOperand("first", getLhsTile(), getLhs(), getLhsFactors(),
+                           dst[0])) ||
+      failed(verifyOperand("second", getRhsTile(), getRhs(), getRhsFactors(),
+                           dst[1])))
+    return failure();
+  return success();
+}
+
 #define GET_OP_CLASSES
 #include "mlir/Dialect/TileScale/IR/TileScaleOps.cpp.inc"

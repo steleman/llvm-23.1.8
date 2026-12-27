@@ -34,7 +34,9 @@ def TileScale_Dialect : Dialect {
       (`tilescale.encode_scales`, `tilescale.decode_scales`);
     * **encoding**: the elements of a tile, multiplied by its factor, are
       rounded to a small element format and stored, and the reverse
-      (`tilescale.quantize`, `tilescale.dequantize`).
+      (`tilescale.quantize`, `tilescale.dequantize`);
+    * **multiplying**: matrices held this way are multiplied without being
+      decoded to full precision first (`tilescale.matmul_transposed`).
 
     A format such as MXFP8, MXFP4 or NVFP4 is a choice of tile shape,
     element format, scale format and of the arithmetic that relates the
@@ -266,6 +268,57 @@ def TileScale_DequantizeOp : TileScale_Op<"dequantize"> {
   let assemblyFormat = [{
     $data `,` $factors `into` $dst `as` $format `tile` $tile attr-dict
     `:` type($data) `,` type($factors) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed"> {
+  let summary = "Product of two matrices of scaled elements";
+  let description = [{
+    `c = a * transpose(b)` for two matrices of stored elements with the
+    factors of their tiles: `c[i][j]` is the dot product of row `i` of `a`
+    and row `j` of `b`, both of `inner` elements, as `f32`.
+
+    The elements of a row are taken in groups of `group`, the last one
+    short if `inner` is not a multiple. For each group the products of the
+    elements are summed; that sum is multiplied by the factor of the group
+    in `a`, then by the one in `b`; and the results are added in the order
+    of the groups. All of this is in `f64`, and the total is rounded to
+    `f32` once.
+
+    Within a group, element `k` (from 0) adds its product to partial sum
+    `k mod 8`, and the eight are combined as
+    `((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))`. Products of E2M1 or
+    E4M3 elements make sums of a group of up to 32 exact, whatever the
+    order; with E5M2 the order matters and is this one. The result is thus
+    defined to the last bit, and is what a vector unit with eight lanes of
+    `f64` computes naturally.
+
+    A group must not cross a tile of either operand: the number of columns
+    of each tile is a multiple of `group`, or 0. The two element formats and
+    the two tiles may differ.
+
+    ```mlir
+    // Two NVFP4-like matrices of 4096 columns: blocks of 16.
+    tilescale.matmul_transposed %a, %fa, %b, %fb into %c inner(%n)
+        as e2m1, e2m1 tile [1, 16], [1, 16] group(16)
+        : memref<128x2048xi8>, memref<128x256xf32>,
+          memref<64x2048xi8>, memref<64x256xf32>, memref<128x64xf32>
+    ```
+  }];
+  let arguments = (ins TileScale_Bytes:$lhs, TileScale_Floats:$lhsFactors,
+                       TileScale_Bytes:$rhs, TileScale_Floats:$rhsFactors,
+                       TileScale_Floats:$dst, Index:$inner,
+                       TileScale_ElementFormatAttr:$lhsFormat,
+                       TileScale_ElementFormatAttr:$rhsFormat,
+                       DenseI64ArrayAttr:$lhsTile,
+                       DenseI64ArrayAttr:$rhsTile, I64Attr:$group);
+  let assemblyFormat = [{
+    $lhs `,` $lhsFactors `,` $rhs `,` $rhsFactors `into` $dst
+    `inner` `(` $inner `)` `as` $lhsFormat `,` $rhsFormat
+    `tile` $lhsTile `,` $rhsTile `group` `(` $group `)` attr-dict
+    `:` type($lhs) `,` type($lhsFactors) `,` type($rhs) `,`
+    type($rhsFactors) `,` type($dst)
   }];
   let hasVerifier = 1;
 }

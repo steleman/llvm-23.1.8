@@ -93,3 +93,41 @@ func.func @stochastic(%x: memref<8x64xf32>, %f: memref<1x1xf32>,
       : memref<8x64xf32>, memref<1x1xf32>, memref<8x64xi8>
   return
 }
+
+// A product: the groups in order with a running sum in f64, and within a
+// group eight partial sums, combined in the order the dialect defines and
+// multiplied by the factor of each operand.
+
+// CHECK-LABEL: func @product(
+// CHECK:       scf.for %[[I:.*]] = %{{.*}} to %{{.*}}
+// CHECK:         scf.for %[[J:.*]] = %{{.*}} to %{{.*}}
+// CHECK:           %[[TOTAL:.*]] = scf.for %[[P:.*]] = %{{.*}} to %{{.*}} iter_args(%[[ACC:.*]] = %{{.*}}) -> (f64)
+// CHECK:             %[[S:.*]]:8 = scf.for %{{.*}} = %{{.*}} to %{{.*}} iter_args({{.*}}) -> (f64, f64, f64, f64, f64, f64, f64, f64)
+// CHECK:               arith.extf %{{.*}} : f32 to f64
+// CHECK:               arith.mulf %{{.*}}, %{{.*}} : f64
+// CHECK:               scf.yield
+// CHECK:             %[[S04:.*]] = arith.addf %[[S]]#0, %[[S]]#4 : f64
+// CHECK:             %[[S26:.*]] = arith.addf %[[S]]#2, %[[S]]#6 : f64
+// CHECK:             %[[EVEN:.*]] = arith.addf %[[S04]], %[[S26]] : f64
+// CHECK:             %[[S15:.*]] = arith.addf %[[S]]#1, %[[S]]#5 : f64
+// CHECK:             %[[S37:.*]] = arith.addf %[[S]]#3, %[[S]]#7 : f64
+// CHECK:             %[[ODD:.*]] = arith.addf %[[S15]], %[[S37]] : f64
+// CHECK:             %[[SUM:.*]] = arith.addf %[[EVEN]], %[[ODD]] : f64
+// CHECK:             %[[FA:.*]] = arith.extf %{{.*}} : f32 to f64
+// CHECK:             %[[X:.*]] = arith.mulf %[[SUM]], %[[FA]] : f64
+// CHECK:             %[[FB:.*]] = arith.extf %{{.*}} : f32 to f64
+// CHECK:             %[[Y:.*]] = arith.mulf %[[X]], %[[FB]] : f64
+// CHECK:             %[[NEXT:.*]] = arith.addf %[[ACC]], %[[Y]] : f64
+// CHECK:             scf.yield %[[NEXT]]
+// CHECK:           %[[R:.*]] = arith.truncf %[[TOTAL]] : f64 to f32
+// CHECK:           memref.store %[[R]], %{{.*}}[%[[I]], %[[J]]]
+// CHECK-NOT:   tilescale.
+func.func @product(%a: memref<8x32xi8>, %fa: memref<8x4xf32>,
+                   %b: memref<4x64xi8>, %fb: memref<1x1xf32>,
+                   %c: memref<8x4xf32>, %n: index) {
+  tilescale.matmul_transposed %a, %fa, %b, %fb into %c inner(%n)
+      as e2m1, e5m2 tile [1, 16], [0, 0] group(16)
+      : memref<8x32xi8>, memref<8x4xf32>, memref<4x64xi8>, memref<1x1xf32>,
+        memref<8x4xf32>
+  return
+}
