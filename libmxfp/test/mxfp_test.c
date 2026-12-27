@@ -541,6 +541,9 @@ static void test_kernels(void) {
       {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3},
       {MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E4M3},
       {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_FP8_E5M2, MXFP_FMT_FP8_E4M3},
+      {MXFP_FMT_MXFP4, MXFP_FMT_MXFP8_E5M2},
   };
   // Whole blocks, a short last block, an odd number of blocks, an odd
   // number of elements, and more blocks than are handed over at once.
@@ -599,7 +602,10 @@ static void test_kernels(void) {
     TBF[I] = rnd_normal() * 9.0f;
   TAF[2 * TK + 5] = NAN;
   TBF[17 * TK + 999] = NAN;
-  mxfp_tensor TA = {MXFP_FMT_MXFP8_E4M3, TAD, TAS, 0, TM, TK};
+  for (int Pass = 0; Pass < 2; ++Pass) {
+  mxfp_select_kernel(NULL);
+  mxfp_tensor TA = {Pass ? MXFP_FMT_MXFP8_E5M2 : MXFP_FMT_MXFP8_E4M3,
+                    TAD, TAS, 0, TM, TK};
   mxfp_tensor TB = {MXFP_FMT_MXFP8_E4M3, TBD, TBS, 0, TN, TK};
   mxfp_quantize_f32(TA.format, TAF, TM, TK, TAD, TAS, NULL, NULL);
   mxfp_quantize_f32(TB.format, TBF, TN, TK, TBD, TBS, NULL, NULL);
@@ -615,6 +621,7 @@ static void test_kernels(void) {
             "c[%d][%d]: reference dot %a, %s gemm %a", I, J, Dot, Native,
             TC[I * TN + J]);
     }
+  }
   mxfp_select_kernel(NULL);
 }
 

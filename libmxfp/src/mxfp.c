@@ -192,15 +192,15 @@ float mxfp_decode_element(mxfp_element E, uint8_t Code) {
 // loaded: the inner loops look values up here.
 static float DecodeTable[3][256];
 
-// E4M3 values as doubles, for rows decoded ahead of a matrix product.
-static double E4M3F64[256];
+// The same as doubles, for rows decoded ahead of a matrix product.
+static double DecodeTableF64[3][256];
 
 __attribute__((constructor)) static void init_decode_table(void) {
   for (int E = 0; E < 3; ++E)
-    for (int C = 0; C < 256; ++C)
+    for (int C = 0; C < 256; ++C) {
       DecodeTable[E][C] = mxfp_decode_element((mxfp_element)E, (uint8_t)C);
-  for (int C = 0; C < 256; ++C)
-    E4M3F64[C] = (double)DecodeTable[MXFP_ELEM_E4M3][C];
+      DecodeTableF64[E][C] = (double)DecodeTable[E][C];
+    }
 }
 
 uint8_t mxfp_e8m0_from_f32(float X) {
@@ -517,14 +517,18 @@ static void ref_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
   }
 }
 
+// The sum of N <= 32 products in the order that mxfp_internal.h defines.
+static double block_sum8(const double *A, const double *B, size_t N) {
+  double L[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (size_t I = 0; I < N; ++I)
+    L[I & 7] += A[I] * B[I];
+  return mxfp_combine8(L);
+}
+
 static void ref_f64_block_sums(const double *A, const double *B,
                                size_t NBlocks, double *Out) {
-  for (size_t Blk = 0; Blk < NBlocks; ++Blk) {
-    double Acc = 0.0;
-    for (size_t I = Blk * 32; I < (Blk + 1) * 32; ++I)
-      Acc += A[I] * B[I];
-    Out[Blk] = Acc;
-  }
+  for (size_t Blk = 0; Blk < NBlocks; ++Blk)
+    Out[Blk] = block_sum8(A + Blk * 32, B + Blk * 32, 32);
 }
 
 const mxfp_kernels mxfp_kernels_reference = {"reference", ref_fp4_block_sums,
@@ -598,13 +602,14 @@ static double partial_sum(const Operand *A, const Operand *B, size_t Col,
              mxfp_e2m1_x2[get_code(B->Info, B->Data, Col + K)];
     return Acc * 0.25;
   }
-  const float *TA = DecodeTable[A->Info->element];
-  const float *TB = DecodeTable[B->Info->element];
-  double Partial = 0.0;
+  // Any other pair of formats: in the order that the kernels follow.
+  const double *TA = DecodeTableF64[A->Info->element];
+  const double *TB = DecodeTableF64[B->Info->element];
+  double L[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   for (size_t K = 0; K < N; ++K)
-    Partial += (double)TA[get_code(A->Info, A->Data, Col + K)] *
-               (double)TB[get_code(B->Info, B->Data, Col + K)];
-  return Partial;
+    L[K & 7] += TA[get_code(A->Info, A->Data, Col + K)] *
+                TB[get_code(B->Info, B->Data, Col + K)];
+  return mxfp_combine8(L);
 }
 
 // The factors that decoding the first N blocks of a row multiplies by.
@@ -652,11 +657,12 @@ static float dot_rows(const Operand *A, const Operand *B, size_t Cols,
   return (float)Sum;
 }
 
-//--- Products of E4M3 rows decoded beforehand -------------------------------//
+//--- Products of rows of 8-bit elements decoded beforehand ------------------//
 
-static void e4m3_decode_row(const uint8_t *Row, size_t Cols, double *Out) {
+static void decode_row(const double *Table, const uint8_t *Row, size_t Cols,
+                       double *Out) {
   for (size_t I = 0; I < Cols; ++I)
-    Out[I] = E4M3F64[Row[I]];
+    Out[I] = Table[Row[I]];
 }
 
 // Adds to *Acc the products of Cols decoded values, the same way dot_rows
@@ -674,16 +680,13 @@ static void dot_decoded(const double *A, const double *B, size_t Cols,
     for (size_t I = 0; I < N; ++I, ++Blk)
       Sum += Sums[I] * FA[Blk] * FB[Blk];
   }
-  if (Blk * 32 < Cols) { // a short last block
-    double Partial = 0.0;
-    for (size_t I = Blk * 32; I < Cols; ++I)
-      Partial += A[I] * B[I];
-    Sum += Partial * FA[Blk] * FB[Blk];
-  }
+  if (Blk * 32 < Cols) // a short last block
+    Sum += block_sum8(A + Blk * 32, B + Blk * 32, Cols - Blk * 32) * FA[Blk] *
+           FB[Blk];
   *Acc = Sum;
 }
 
-// c = a * transpose(b) for E4M3 operands.  Decoding an element costs more
+// c = a * transpose(b) for 8-bit elements.  Decoding an element costs more
 // than multiplying it, and every row takes part in many products, so rows
 // are decoded to doubles first.  To keep the decoded values in the cache
 // this is done for a group of rows and a range of columns at a time:
@@ -696,8 +699,8 @@ static void dot_decoded(const double *A, const double *B, size_t Cols,
 //
 // The ranges are taken in order and each product keeps a running sum, so
 // the additions happen in the same order as in dot_rows.
-static int gemm_e4m3(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
-                     const double *FB, size_t NBlk) {
+static int gemm_fp8(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
+                    const double *FB, size_t NBlk) {
   enum { W = 256, GAMax = 64, GBMax = 8 };
   size_t Cols = A->cols;
   size_t GA = A->rows < GAMax ? A->rows : GAMax;
@@ -705,6 +708,9 @@ static int gemm_e4m3(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
   size_t ARowBytes = mxfp_data_bytes(A->format, Cols);
   size_t BRowBytes = mxfp_data_bytes(B->format, Cols);
   const mxfp_format_info *IA = mxfp_get_format_info(A->format);
+  const double *TA = DecodeTableF64[IA->element];
+  const double *TB =
+      DecodeTableF64[mxfp_get_format_info(B->format)->element];
 
   double *D = malloc((GA + GB) * W * sizeof(double));
   double *FA = malloc(GA * (NBlk + 1) * sizeof(double));
@@ -731,11 +737,11 @@ static int gemm_e4m3(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
       size_t CN = Cols - C0 < W ? Cols - C0 : W;
       size_t Blk0 = C0 / 32;
       for (size_t I = 0; I < IN; ++I)
-        e4m3_decode_row(A->data + (I0 + I) * ARowBytes + C0, CN, DA + I * W);
+        decode_row(TA, A->data + (I0 + I) * ARowBytes + C0, CN, DA + I * W);
       for (size_t J0 = 0; J0 < B->rows; J0 += GB) {
         size_t JN = B->rows - J0 < GB ? B->rows - J0 : GB;
         for (size_t J = 0; J < JN; ++J)
-          e4m3_decode_row(B->data + (J0 + J) * BRowBytes + C0, CN, DB + J * W);
+          decode_row(TB, B->data + (J0 + J) * BRowBytes + C0, CN, DB + J * W);
         for (size_t I = 0; I < IN; ++I)
           for (size_t J = 0; J < JN; ++J)
             dot_decoded(DA + I * W, DB + J * W, CN, FA + I * NBlk + Blk0,
@@ -805,9 +811,9 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
   }
 
   size_t Cols = A->cols;
-  if (IA->element == MXFP_ELEM_E4M3 && IB->element == MXFP_ELEM_E4M3 && Cols &&
-      A->rows && B->rows) {
-    int Result = gemm_e4m3(A, B, C, F, NBlk);
+  if (IA->element_bits == 8 && IB->element_bits == 8 && Cols && A->rows &&
+      B->rows) {
+    int Result = gemm_fp8(A, B, C, F, NBlk);
     free(F);
     return Result;
   }

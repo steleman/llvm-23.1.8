@@ -116,6 +116,7 @@ AVX2 static void avx2_f64_block_sums(const double *A, const double *B,
       Acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(A + I + 4),
                              _mm256_loadu_pd(B + I + 4), Acc1);
     }
+    // Acc0 and Acc1 hold partial sums 0-3 and 4-7; this is mxfp_combine8.
     __m256d Acc = _mm256_add_pd(Acc0, Acc1);
     __m128d S = _mm_add_pd(_mm256_castpd256_pd128(Acc),
                            _mm256_extractf128_pd(Acc, 1));

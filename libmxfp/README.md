@@ -53,8 +53,12 @@ cmake -S libmxfp -B build -G Ninja && ninja -C build check-mxfp
 cmake -S runtimes -B build -G Ninja -DLLVM_ENABLE_RUNTIMES=libmxfp
 ```
 
-When cross-compiling, `check-mxfp` runs the test under
-`CMAKE_CROSSCOMPILING_EMULATOR`.
+When cross-compiling, `check-mxfp` runs the tests under
+`CMAKE_CROSSCOMPILING_EMULATOR`. There are two: `mxfp-test` uses the public
+interface, and `mxfp-kernel-test` compares the raw block sums of this
+processor's kernels with the reference ones, which is where a difference in
+the order of additions shows (the public results are rounded to float, which
+hides nearly all of them).
 
 ## Kernels
 
@@ -71,20 +75,27 @@ That step has vector implementations, chosen when the library is first used:
 | `rvv` | `src/kernels_riscv.c` | Linux reports the V extension; any vector length |
 | `reference` | `src/mxfp.c` | otherwise |
 
-They cover E2M1 x E2M1 (NVFP4, MXFP4) and E4M3 x E4M3 (MXFP8, per-tensor
-FP8). Both block sums are exact - a small integer for E2M1, and at most 41
-significant bits for 32 E4M3 products - so the vector kernels return the
-same bits as the reference code and results do not depend on the processor.
-Products involving E5M2, whose block sums are not exact, and mixed element
-formats use the reference code. Quantization and dequantization are not
-vectorized yet.
+They cover E2M1 x E2M1 (NVFP4, MXFP4) and every pair of 8-bit element
+formats (MXFP8 and per-tensor FP8, E4M3 or E5M2, also mixed). A 4-bit
+operand with an 8-bit one uses the reference code. Quantization and
+dequantization are not vectorized yet.
 
-A matrix product of E4M3 operands does not multiply the encoded bytes:
+Every kernel returns the same bits as the reference code, so results do not
+depend on the processor:
+
+- E2M1 and E4M3 block sums are exact: a small integer for E2M1, at most 41
+  significant bits for 32 E4M3 products.
+- A block sum that involves E5M2 is not exact, so its order is fixed: eight
+  partial sums, element `k` going to partial sum `k mod 8`, combined as
+  `((s0+s4)+(s2+s6)) + ((s1+s5)+(s3+s7))`. Each product is exact, so fused
+  multiply-add changes nothing.
+
+A matrix product of 8-bit operands does not multiply the encoded bytes:
 decoding an element costs more than multiplying it, and every row takes part
 in many products. `mxfp_gemm_f32` decodes rows to doubles, a group of rows
 and a range of columns at a time so that the decoded values stay in the
 cache, and the kernels then only run fused multiply-adds. A single
-`mxfp_dot` still works on the encoded rows. Both give the same bits.
+`mxfp_dot` works on the encoded rows. Both give the same bits.
 
 `mxfp_kernel_name()` reports the set in use and `mxfp_select_kernel()`
 switches sets, which the tests use to compare them.

@@ -7,9 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // A kernel set computes the sum of the element products of whole blocks.
-// Both sums are exact (see below), so every kernel set returns the same
-// values as the portable one, and the results of the library do not depend
-// on which set runs.
+// The sums are either exact or have a defined order (see below), so every
+// kernel set returns the same values as the portable one, and the results
+// of the library do not depend on which set runs.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,12 +36,16 @@ typedef struct mxfp_kernels {
   void (*e4m3_block_sums)(const uint8_t *A, const uint8_t *B, size_t NBlocks,
                           double *Out);
 
-  // Rows that were decoded to doubles beforehand, which is what a matrix
-  // product uses: each row takes part in many products, and decoding costs
-  // more than multiplying.  A and B hold NBlocks blocks of 32 values, and
-  // Out[i] is the sum of products of block i.  Only used where that sum is
-  // exact (E4M3 x E4M3, see above), so the order of the additions and the
-  // use of fused multiply-add do not matter.
+  // Rows of 8-bit elements that were decoded to doubles beforehand, which
+  // is what a matrix product uses: each row takes part in many products,
+  // and decoding costs more than multiplying.  A and B hold NBlocks blocks
+  // of 32 values, and Out[i] is the sum of products of block i.
+  //
+  // With E5M2 elements that sum is not exact, so its order is part of the
+  // definition and every kernel follows it: eight partial sums, element k
+  // going to partial sum k mod 8 in increasing k, combined by
+  // mxfp_combine8().  Each product is exact, so a fused multiply-add gives
+  // the same result as a multiplication followed by an addition.
   void (*f64_block_sums)(const double *A, const double *B, size_t NBlocks,
                          double *Out);
 } mxfp_kernels;
@@ -51,6 +55,11 @@ extern const mxfp_kernels mxfp_kernels_reference;
 // The kernel set for this processor, or NULL if it has none that this
 // build supports.  Defined once, by the file for the target architecture.
 const mxfp_kernels *mxfp_kernels_native(void);
+
+// The combination of the eight partial sums of a block.
+static inline double mxfp_combine8(const double L[8]) {
+  return ((L[0] + L[4]) + (L[2] + L[6])) + ((L[1] + L[5]) + (L[3] + L[7]));
+}
 
 // E2M1 values times two, indexed by code.
 extern const int8_t mxfp_e2m1_x2[16];

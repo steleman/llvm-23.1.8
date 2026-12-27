@@ -89,8 +89,9 @@ static void neon_f64_block_sums(const double *A, const double *B,
       Acc2 = vfmaq_f64(Acc2, vld1q_f64(A + I + 4), vld1q_f64(B + I + 4));
       Acc3 = vfmaq_f64(Acc3, vld1q_f64(A + I + 6), vld1q_f64(B + I + 6));
     }
+    // Acc0..Acc3 hold partial sums 0-1, 2-3, 4-5 and 6-7.
     Out[Blk] =
-        vaddvq_f64(vaddq_f64(vaddq_f64(Acc0, Acc1), vaddq_f64(Acc2, Acc3)));
+        vaddvq_f64(vaddq_f64(vaddq_f64(Acc0, Acc2), vaddq_f64(Acc1, Acc3)));
   }
 }
 
