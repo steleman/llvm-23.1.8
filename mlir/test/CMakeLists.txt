@@ -15,6 +15,12 @@ set(MLIR_CMAKE_DIR
 # Passed to lit.site.cfg.py.in to set up the path where to find libraries.
 set(MLIR_LIB_DIR ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 
+# The integration tests of the mxfp dialect call the libmxfp runtime, which
+# is built separately (LLVM_ENABLE_RUNTIMES=libmxfp, or on its own from
+# libmxfp/). They run if this is set to its shared library.
+set(MLIR_MXFP_RUNTIME_LIBRARY "" CACHE FILEPATH
+  "Path to the libmxfp shared library, for the mxfp integration tests.")
+
 if (MLIR_INCLUDE_INTEGRATION_TESTS)
   set(INTEL_SDE_EXECUTABLE "" CACHE STRING
       "If set, arch-specific integration tests are run with Intel SDE.")

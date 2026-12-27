@@ -238,6 +238,13 @@ if config.enable_levelzero_runner:
 if config.enable_spirv_cpu_runner:
     tools.extend([add_runtime("mlir_spirv_cpu_runtime")])
 
+# The libmxfp runtime, for the integration tests of the mxfp dialect.
+if config.mlir_mxfp_runtime_library:
+    config.available_features.add("mxfp-runtime")
+    config.substitutions.append(
+        ("%mlir_mxfp_runtime", config.mlir_mxfp_runtime_library)
+    )
+
 if config.mlir_run_arm_sve_tests or config.mlir_run_arm_sme_tests:
     tools.extend([add_runtime("mlir_arm_runner_utils")])
 
