@@ -549,6 +549,51 @@ int mxfp_dequantize_bf16(mxfp_format Fmt, const uint8_t *Data,
 }
 
 //===----------------------------------------------------------------------===//
+// Scale layout for GPU matrix products
+//===----------------------------------------------------------------------===//
+
+enum { SwizzleRows = 128, SwizzleScales = 4 };
+
+static size_t round_up(size_t N, size_t To) { return (N + To - 1) / To * To; }
+
+size_t mxfp_swizzled_scale_bytes(size_t Rows, size_t ScalesPerRow) {
+  return round_up(Rows, SwizzleRows) * round_up(ScalesPerRow, SwizzleScales);
+}
+
+// Offset of the scale of (Row, Scale) when a row of tiles holds TilesPerRow.
+static size_t swizzled_offset(size_t Row, size_t Scale, size_t TilesPerRow) {
+  size_t Tile = Row / SwizzleRows * TilesPerRow + Scale / SwizzleScales;
+  size_t R = Row % SwizzleRows;
+  return Tile * (SwizzleRows * SwizzleScales) + (R % 32) * 16 + (R / 32) * 4 +
+         Scale % SwizzleScales;
+}
+
+int mxfp_swizzle_scales(const uint8_t *Scales, size_t Rows, size_t ScalesPerRow,
+                        uint8_t *Out) {
+  if (!Out || (!Scales && Rows && ScalesPerRow))
+    return MXFP_ERR_ARGUMENT;
+  size_t TilesPerRow = round_up(ScalesPerRow, SwizzleScales) / SwizzleScales;
+  memset(Out, 0, mxfp_swizzled_scale_bytes(Rows, ScalesPerRow));
+  for (size_t Row = 0; Row < Rows; ++Row)
+    for (size_t S = 0; S < ScalesPerRow; ++S)
+      Out[swizzled_offset(Row, S, TilesPerRow)] =
+          Scales[Row * ScalesPerRow + S];
+  return MXFP_OK;
+}
+
+int mxfp_unswizzle_scales(const uint8_t *Swizzled, size_t Rows,
+                          size_t ScalesPerRow, uint8_t *Out) {
+  if ((!Out || !Swizzled) && Rows && ScalesPerRow)
+    return MXFP_ERR_ARGUMENT;
+  size_t TilesPerRow = round_up(ScalesPerRow, SwizzleScales) / SwizzleScales;
+  for (size_t Row = 0; Row < Rows; ++Row)
+    for (size_t S = 0; S < ScalesPerRow; ++S)
+      Out[Row * ScalesPerRow + S] =
+          Swizzled[swizzled_offset(Row, S, TilesPerRow)];
+  return MXFP_OK;
+}
+
+//===----------------------------------------------------------------------===//
 // Products
 //===----------------------------------------------------------------------===//
 

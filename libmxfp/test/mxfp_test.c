@@ -624,7 +624,58 @@ static void test_kernels(void) {
   mxfp_select_kernel(NULL);
 }
 
+// The tiled scale layout, against the description in the cuBLAS
+// documentation ("1D Block Scaling Factors Layout"), which gives the
+// mapping from an offset in a tile back to the indices.
+static void test_swizzle(void) {
+  CHECK(mxfp_swizzled_scale_bytes(1, 1) == 512, "one tile");
+  CHECK(mxfp_swizzled_scale_bytes(128, 4) == 512, "exactly one tile");
+  CHECK(mxfp_swizzled_scale_bytes(129, 5) == 4 * 512, "four tiles");
+  CHECK(mxfp_swizzled_scale_bytes(0, 7) == 0, "empty");
+
+  static const size_t Shapes[][2] = {{1, 1},    {128, 4}, {129, 5}, {300, 11},
+                                     {64, 128}, {257, 3}, {31, 9}};
+  enum { MaxIn = 300 * 128, MaxOut = 3 * 128 * 128 };
+  static uint8_t In[MaxIn], Out[MaxOut], Back[MaxIn];
+  for (size_t SI = 0; SI < sizeof(Shapes) / sizeof(Shapes[0]); ++SI) {
+    size_t Rows = Shapes[SI][0], SPR = Shapes[SI][1];
+    size_t PRows = (Rows + 127) / 128 * 128, PSPR = (SPR + 3) / 4 * 4;
+    size_t Bytes = mxfp_swizzled_scale_bytes(Rows, SPR);
+    CHECK(Bytes == PRows * PSPR && Bytes <= MaxOut, "size");
+    for (size_t I = 0; I < Rows * SPR; ++I)
+      In[I] = (uint8_t)(1 + rnd() % 255); // never zero
+    memset(Out, 0xee, Bytes);
+    CHECK(mxfp_swizzle_scales(In, Rows, SPR, Out) == MXFP_OK, "swizzle");
+
+    // Walk the output: tiles row-major over (128 rows, 4 scales), and in a
+    // tile  outer = ((offset % 16) / 4) * 32 + offset / 16,
+    //       inner = offset % 4.
+    for (size_t Off = 0; Off < Bytes; ++Off) {
+      size_t Tile = Off / 512, InTile = Off % 512;
+      size_t Row =
+          Tile / (PSPR / 4) * 128 + (InTile % 16) / 4 * 32 + InTile / 16;
+      size_t Scale = Tile % (PSPR / 4) * 4 + InTile % 4;
+      uint8_t Want = Row < Rows && Scale < SPR ? In[Row * SPR + Scale] : 0;
+      CHECK(Out[Off] == Want, "%zux%zu: offset %zu = 0x%x, want 0x%x", Rows,
+            SPR, Off, Out[Off], Want);
+    }
+    memset(Back, 0, Rows * SPR);
+    CHECK(mxfp_unswizzle_scales(Out, Rows, SPR, Back) == MXFP_OK, "unswizzle");
+    CHECK(memcmp(In, Back, Rows * SPR) == 0, "%zux%zu: round trip", Rows, SPR);
+  }
+
+  // The start of a tile spelled out: rows 0, 32, 64 and 96, then row 1.
+  for (size_t I = 0; I < 128 * 4; ++I)
+    In[I] = (uint8_t)(I / 4); // the row number
+  mxfp_swizzle_scales(In, 128, 4, Out);
+  static const uint8_t Start[20] = {0,  0,  0,  0,  32, 32, 32, 32, 64, 64,
+                                    64, 64, 96, 96, 96, 96, 1,  1,  1,  1};
+  CHECK(memcmp(Out, Start, 20) == 0, "start of a tile");
+  CHECK(mxfp_swizzle_scales(In, 1, 1, NULL) == MXFP_ERR_ARGUMENT, "null");
+}
+
 int main(void) {
+  test_swizzle();
   test_kernels();
   test_elements();
   test_stochastic();

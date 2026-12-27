@@ -37,7 +37,7 @@ some formats) one float for the tensor. See `include/mxfp/mxfp.h`.
 | MXFP8 quantization | Follows Transformer Engine's `quantize_mxfp8.cuh`; its `float_to_e8m0` was not available to check |
 | Per-tensor FP8 | Scale = largest element value / tensor maximum; not checked against Transformer Engine |
 | Stochastic rounding | Unbiased, but uses its own random generator: not bit-compatible |
-| Scale layout that GPU GEMM kernels require ("swizzled") | Not implemented yet |
+| Scale layout that GPU matrix products require ("swizzled") | `mxfp_swizzle_scales` / `mxfp_unswizzle_scales`; follows the cuBLAS documentation ("1D Block Scaling Factors Layout") and the index functions in Transformer Engine's `cast/mxfp8/swizzle.cuh` and `cast/nvfp4/swizzle.cuh` |
 
 Nothing here has been compared against the output of a GPU.
 

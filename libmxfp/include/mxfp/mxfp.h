@@ -1,4 +1,5 @@
-/*===-- mxfp/mxfp.h - Block-scaled low-precision floating point ----*- C -*-===*\
+/*===-- mxfp/mxfp.h - Block-scaled low-precision floating point ----*- C
+-*-===*\
 |*
 |* Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 |* See https://llvm.org/LICENSE.txt for license information.
@@ -95,7 +96,7 @@ typedef struct mxfp_quantize_options {
 
 enum {
   MXFP_OK = 0,
-  MXFP_ERR_FORMAT = -1,  /* unknown format */
+  MXFP_ERR_FORMAT = -1,   /* unknown format */
   MXFP_ERR_ARGUMENT = -2, /* null pointer or unsupported option */
   MXFP_ERR_MEMORY = -3    /* out of memory */
 };
@@ -178,6 +179,26 @@ MXFP_API int mxfp_dot(const mxfp_tensor *a, size_t arow, const mxfp_tensor *b,
    MXFP_ERR_MEMORY if it cannot. */
 MXFP_API int mxfp_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                            float *c);
+
+/*--- Scale layout for GPU matrix products -----------------------------------*/
+
+/* This library keeps the block scales of a matrix as rows x scales_per_row
+   bytes in row-major order, scales_per_row being mxfp_scale_count(fmt,
+   cols).  NVIDIA's block-scaled matrix products (cuBLASLt, and Transformer
+   Engine on top of it) take them in a tiled order instead: tiles of 128 rows
+   by 4 scales, 512 bytes each, stored row-major, and inside a tile the scale
+   of (row r, scale k) at offset (r % 32) * 16 + (r / 32) * 4 + k.  Both
+   dimensions are padded to whole tiles and the padding is zero.
+
+   mxfp_swizzled_scale_bytes() is the size of that form.  mxfp_swizzle_scales()
+   writes it to `out`, which must not overlap `scales`; cuBLASLt wants it
+   aligned to 16 bytes.  mxfp_unswizzle_scales() is the reverse and ignores
+   the padding.  The functions move bytes and do not depend on the format. */
+MXFP_API size_t mxfp_swizzled_scale_bytes(size_t rows, size_t scales_per_row);
+MXFP_API int mxfp_swizzle_scales(const uint8_t *scales, size_t rows,
+                                 size_t scales_per_row, uint8_t *out);
+MXFP_API int mxfp_unswizzle_scales(const uint8_t *swizzled, size_t rows,
+                                   size_t scales_per_row, uint8_t *out);
 
 /*--- Kernels ----------------------------------------------------------------*/
 
