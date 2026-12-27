@@ -26,6 +26,176 @@
 
 #define AVX2 __attribute__((target("avx2,fma")))
 
+//--- Conversions ------------------------------------------------------------//
+//
+// Encoding works on the bits of |x|.  Where the result is normal, both
+// formats hold a biased exponent above a fraction, so dropping the low
+// 23 - MantBits bits with rounding and subtracting the difference of the
+// biases, shifted, gives the code; a carry out of the fraction lands in the
+// exponent as it should.  Where the result is subnormal, the code is |x| in
+// units of the format's smallest step, rounded to an integer.  Decoding is
+// the reverse.
+
+AVX2 static void avx2_amax_f32(const float *X, size_t NBlocks, size_t Block,
+                               float *Out) {
+  const __m256 Abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  for (size_t B = 0; B < NBlocks; ++B, X += Block) {
+    __m256 Max = _mm256_setzero_ps();
+    size_t I = 0;
+    // maxps returns its second operand if either is a NaN: NaNs are ignored.
+    for (; I + 8 <= Block; I += 8)
+      Max = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(X + I), Abs), Max);
+    __m128 M =
+        _mm_max_ps(_mm256_castps256_ps128(Max), _mm256_extractf128_ps(Max, 1));
+    M = _mm_max_ps(M, _mm_movehl_ps(M, M));
+    M = _mm_max_ss(M, _mm_shuffle_ps(M, M, 1));
+    float Result = _mm_cvtss_f32(M);
+    if (I < Block) {
+      float Tail;
+      mxfp_kernels_reference.amax_f32(X + I, 1, Block - I, &Tail);
+      if (Tail > Result)
+        Result = Tail;
+    }
+    Out[B] = Result;
+  }
+}
+
+AVX2 static void avx2_encode_f32(mxfp_element E, const float *X, size_t NBlocks,
+                                 size_t Block, const float *Scales,
+                                 const uint8_t *RBits, uint8_t *Codes) {
+  const mxfp_elem_desc *D = &mxfp_elem_descs[E];
+  int Drop = 23 - D->MantBits; // fraction bits that the code does not keep
+  int EMin = 1 - D->Bias;
+  const __m128i DropCount = _mm_cvtsi32_si128(Drop);
+  const __m128i Drop8Count = _mm_cvtsi32_si128(Drop - 8);
+  const __m128i SignCount = _mm_cvtsi32_si128(D->ExpBits + D->MantBits);
+  const __m256i AbsMask = _mm256_set1_epi32(0x7fffffff);
+  const __m256i One = _mm256_set1_epi32(1);
+  const __m256i Byte = _mm256_set1_epi32(0xff);
+  const __m256i HalfLess1 = _mm256_set1_epi32((1 << (Drop - 1)) - 1);
+  const __m256i BiasDiff = _mm256_set1_epi32((127 - D->Bias) << D->MantBits);
+  const __m256i MinNormal = _mm256_set1_epi32((EMin + 127) << 23);
+  const __m256i Inf = _mm256_set1_epi32(0x7f800000);
+  const __m256i MaxCode = _mm256_set1_epi32(D->MaxCode);
+  const __m256i NaNCode =
+      _mm256_set1_epi32(D->NaNCode ? D->NaNCode : D->MaxCode);
+  // |x| in units of the smallest step; at most 2^MantBits where it is used.
+  const __m256 ToSteps =
+      _mm256_castsi256_ps(_mm256_set1_epi32((D->MantBits - EMin + 127) << 23));
+  const __m256 StepsLimit = _mm256_set1_ps((float)(1 << D->MantBits));
+  const __m256i Gather = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+  for (size_t B = 0, I = 0; B < NBlocks; ++B) {
+    const __m256 VScale = _mm256_set1_ps(Scales[B]);
+    size_t End = I + Block;
+    for (; I + 8 <= End; I += 8) {
+      __m256i Bits =
+          _mm256_castps_si256(_mm256_mul_ps(_mm256_loadu_ps(X + I), VScale));
+      __m256i Abs = _mm256_and_si256(Bits, AbsMask);
+      __m256i Sign = _mm256_sll_epi32(_mm256_srli_epi32(Bits, 31), SignCount);
+      __m256 Steps = _mm256_min_ps(
+          _mm256_mul_ps(_mm256_castsi256_ps(Abs), ToSteps), StepsLimit);
+
+      __m256i Normal, Sub;
+      if (!RBits) {
+        // To nearest, ties to even.
+        __m256i Odd = _mm256_and_si256(_mm256_srl_epi32(Abs, DropCount), One);
+        Normal = _mm256_srl_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(Abs, HalfLess1), Odd), DropCount);
+        Sub = _mm256_cvtps_epi32(Steps);
+      } else {
+        // Add eight random bits below the last place and truncate.
+        __m256i R =
+            _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(RBits + I)));
+        __m256i Frac =
+            _mm256_and_si256(_mm256_srl_epi32(Abs, Drop8Count), Byte);
+        Normal =
+            _mm256_add_epi32(_mm256_srl_epi32(Abs, DropCount),
+                             _mm256_srli_epi32(_mm256_add_epi32(Frac, R), 8));
+        __m256i Whole = _mm256_cvttps_epi32(Steps);
+        __m256i SubFrac = _mm256_cvttps_epi32(
+            _mm256_mul_ps(_mm256_sub_ps(Steps, _mm256_cvtepi32_ps(Whole)),
+                          _mm256_set1_ps(256.0f)));
+        Sub = _mm256_add_epi32(
+            Whole, _mm256_srli_epi32(_mm256_add_epi32(SubFrac, R), 8));
+      }
+      Normal = _mm256_sub_epi32(Normal, BiasDiff);
+      __m256i Code =
+          _mm256_blendv_epi8(Normal, Sub, _mm256_cmpgt_epi32(MinNormal, Abs));
+      Code = _mm256_min_epu32(Code, MaxCode); // also Inf
+
+      __m256i IsNaN = _mm256_cmpgt_epi32(Abs, Inf);
+      Code = _mm256_blendv_epi8(Code, NaNCode, IsNaN);
+      if (!D->NaNCode) // no NaN in this format: the largest positive value
+        Sign = _mm256_andnot_si256(IsNaN, Sign);
+      Code = _mm256_or_si256(Code, Sign);
+
+      // Eight 32-bit lanes to eight bytes.
+      __m256i Packed =
+          _mm256_packus_epi16(_mm256_packus_epi32(Code, Code), Code);
+      Packed = _mm256_permutevar8x32_epi32(Packed, Gather);
+      _mm_storel_epi64((__m128i *)(Codes + I), _mm256_castsi256_si128(Packed));
+    }
+    if (I < End) {
+      mxfp_kernels_reference.encode_f32(E, X + I, 1, End - I, Scales + B,
+                                        RBits ? RBits + I : NULL, Codes + I);
+      I = End;
+    }
+  }
+}
+
+AVX2 static void avx2_decode_f32(mxfp_element E, const uint8_t *Codes,
+                                 size_t NBlocks, size_t Block,
+                                 const float *Scales, float *Out) {
+  const mxfp_elem_desc *D = &mxfp_elem_descs[E];
+  int SignBit = 1 << (D->ExpBits + D->MantBits);
+  const __m128i RaiseCount = _mm_cvtsi32_si128(23 - D->MantBits);
+  const __m128i SignCount = _mm_cvtsi32_si128(31 - D->ExpBits - D->MantBits);
+  const __m256i MagMask = _mm256_set1_epi32(SignBit - 1);
+  const __m256i SignMask = _mm256_set1_epi32((int)0x80000000u);
+  const __m256i BiasDiff = _mm256_set1_epi32((127 - D->Bias) << D->MantBits);
+  const __m256i MinNormal = _mm256_set1_epi32(1 << D->MantBits);
+  const __m256i SpecialMin = _mm256_set1_epi32(D->SpecialMin);
+  const __m256i InfCode = _mm256_set1_epi32(D->InfCode);
+  const __m256i Inf = _mm256_set1_epi32(0x7f800000);
+  const __m256i Quiet = _mm256_set1_epi32(0x00400000);
+  // The smallest step: 2^(1 - Bias - MantBits).
+  const __m256 Step = _mm256_castsi256_ps(
+      _mm256_set1_epi32((1 - D->Bias - D->MantBits + 127) << 23));
+
+  for (size_t B = 0, I = 0; B < NBlocks; ++B) {
+    const __m256 VScale = _mm256_set1_ps(Scales[B]);
+    size_t End = I + Block;
+    for (; I + 8 <= End; I += 8) {
+      __m256i C =
+          _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(Codes + I)));
+      __m256i Mag = _mm256_and_si256(C, MagMask);
+      __m256i Normal =
+          _mm256_sll_epi32(_mm256_add_epi32(Mag, BiasDiff), RaiseCount);
+      __m256i Sub =
+          _mm256_castps_si256(_mm256_mul_ps(_mm256_cvtepi32_ps(Mag), Step));
+      __m256i Bits =
+          _mm256_blendv_epi8(Normal, Sub, _mm256_cmpgt_epi32(MinNormal, Mag));
+      // Inf, or a NaN above it.
+      __m256i Special = _mm256_or_si256(
+          Inf, _mm256_and_si256(_mm256_cmpgt_epi32(Mag, InfCode), Quiet));
+      Bits = _mm256_blendv_epi8(Special, Bits,
+                                _mm256_cmpgt_epi32(SpecialMin, Mag));
+      Bits = _mm256_or_si256(
+          Bits, _mm256_and_si256(_mm256_sll_epi32(C, SignCount), SignMask));
+      _mm256_storeu_ps(Out + I,
+                       _mm256_mul_ps(_mm256_castsi256_ps(Bits), VScale));
+    }
+    if (I < End) {
+      mxfp_kernels_reference.decode_f32(E, Codes + I, 1, End - I, Scales + B,
+                                        Out + I);
+      I = End;
+    }
+  }
+}
+
+//--- Products ---------------------------------------------------------------//
+
 AVX2 static __m256i e2m1_values(__m256i Nibbles) {
   const __m256i Table =
       _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
@@ -79,12 +249,10 @@ AVX2 static __m256 e4m3_decode(const uint8_t *P) {
       _mm256_slli_epi32(_mm256_add_epi32(Mag, _mm256_set1_epi32(960)), 20);
   __m256i Sub = _mm256_castps_si256(
       _mm256_mul_ps(_mm256_cvtepi32_ps(Mag), _mm256_set1_ps(0x1p-9f)));
-  __m256i Bits =
-      _mm256_blendv_epi8(Normal, Sub,
-                         _mm256_cmpgt_epi32(_mm256_set1_epi32(8), Mag));
-  Bits = _mm256_blendv_epi8(
-      Bits, _mm256_set1_epi32(0x7fc00000),
-      _mm256_cmpeq_epi32(Mag, _mm256_set1_epi32(0x7f)));
+  __m256i Bits = _mm256_blendv_epi8(
+      Normal, Sub, _mm256_cmpgt_epi32(_mm256_set1_epi32(8), Mag));
+  Bits = _mm256_blendv_epi8(Bits, _mm256_set1_epi32(0x7fc00000),
+                            _mm256_cmpeq_epi32(Mag, _mm256_set1_epi32(0x7f)));
   __m256i Sign = _mm256_and_si256(_mm256_slli_epi32(C, 24),
                                   _mm256_set1_epi32((int)0x80000000u));
   return _mm256_castsi256_ps(_mm256_or_si256(Bits, Sign));
@@ -100,8 +268,8 @@ AVX2 static void avx2_e4m3_block_sums(const uint8_t *A, const uint8_t *B,
       Acc = _mm256_add_pd(Acc, _mm256_cvtps_pd(_mm256_castps256_ps128(P)));
       Acc = _mm256_add_pd(Acc, _mm256_cvtps_pd(_mm256_extractf128_ps(P, 1)));
     }
-    __m128d S = _mm_add_pd(_mm256_castpd256_pd128(Acc),
-                           _mm256_extractf128_pd(Acc, 1));
+    __m128d S =
+        _mm_add_pd(_mm256_castpd256_pd128(Acc), _mm256_extractf128_pd(Acc, 1));
     Out[Blk] = _mm_cvtsd_f64(_mm_add_sd(S, _mm_unpackhi_pd(S, S)));
   }
 }
@@ -111,20 +279,24 @@ AVX2 static void avx2_f64_block_sums(const double *A, const double *B,
   for (size_t Blk = 0; Blk < NBlocks; ++Blk, A += 32, B += 32) {
     __m256d Acc0 = _mm256_setzero_pd(), Acc1 = Acc0;
     for (int I = 0; I < 32; I += 8) {
-      Acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(A + I), _mm256_loadu_pd(B + I),
-                             Acc0);
+      Acc0 =
+          _mm256_fmadd_pd(_mm256_loadu_pd(A + I), _mm256_loadu_pd(B + I), Acc0);
       Acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(A + I + 4),
                              _mm256_loadu_pd(B + I + 4), Acc1);
     }
     // Acc0 and Acc1 hold partial sums 0-3 and 4-7; this is mxfp_combine8.
     __m256d Acc = _mm256_add_pd(Acc0, Acc1);
-    __m128d S = _mm_add_pd(_mm256_castpd256_pd128(Acc),
-                           _mm256_extractf128_pd(Acc, 1));
+    __m128d S =
+        _mm_add_pd(_mm256_castpd256_pd128(Acc), _mm256_extractf128_pd(Acc, 1));
     Out[Blk] = _mm_cvtsd_f64(_mm_add_sd(S, _mm_unpackhi_pd(S, S)));
   }
 }
 
-static const mxfp_kernels Avx2Kernels = {"avx2", avx2_fp4_block_sums,
+static const mxfp_kernels Avx2Kernels = {"avx2",
+                                         avx2_amax_f32,
+                                         avx2_encode_f32,
+                                         avx2_decode_f32,
+                                         avx2_fp4_block_sums,
                                          avx2_e4m3_block_sums,
                                          avx2_f64_block_sums};
 

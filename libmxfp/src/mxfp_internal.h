@@ -7,20 +7,58 @@
 //===----------------------------------------------------------------------===//
 //
 // A kernel set computes the sum of the element products of whole blocks.
-// The sums are either exact or have a defined order (see below), so every
-// kernel set returns the same values as the portable one, and the results
-// of the library do not depend on which set runs.
+// The sums are either exact or have a defined order (see below), and the
+// conversions are defined bit for bit, so every kernel set returns the same
+// values as the portable one, and the results of the library do not depend
+// on which set runs.  All of this assumes the default floating-point
+// environment: rounding to nearest.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef MXFP_INTERNAL_H
 #define MXFP_INTERNAL_H
 
+#include "mxfp/mxfp.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
+// An element encoding: one sign bit above ExpBits exponent bits above
+// MantBits mantissa bits.
+typedef struct mxfp_elem_desc {
+  int ExpBits;
+  int MantBits;
+  int Bias;
+  uint8_t MaxCode;     // largest finite magnitude
+  uint8_t NaNCode;     // the NaN that encoding produces; 0 if there is none
+  uint16_t SpecialMin; // magnitudes from here up are Inf or NaN
+  uint8_t InfCode;     // among those, magnitudes above this one are NaN
+} mxfp_elem_desc;
+
+extern const mxfp_elem_desc mxfp_elem_descs[3]; // indexed by mxfp_element
+
 typedef struct mxfp_kernels {
   const char *name;
+
+  // The conversions work on NBlocks runs of Block elements each, so that a
+  // row is handled by one call.  Block can be any size.
+
+  // Out[b] = the largest magnitude in run b, ignoring NaNs; 0 if there is
+  // none.
+  void (*amax_f32)(const float *X, size_t NBlocks, size_t Block, float *Out);
+
+  // Encodes X[i] * Scales[b] for the elements of each run b, one code per
+  // byte, as mxfp_encode_element does: to nearest even if RBits is NULL,
+  // and otherwise stochastically with RBits[i] as the random bits of
+  // element i.
+  void (*encode_f32)(mxfp_element E, const float *X, size_t NBlocks,
+                     size_t Block, const float *Scales, const uint8_t *RBits,
+                     uint8_t *Codes);
+
+  // Out[i] = value of Codes[i] times Scales[b].  The bits of a code above
+  // its sign bit are ignored.
+  void (*decode_f32)(mxfp_element E, const uint8_t *Codes, size_t NBlocks,
+                     size_t Block, const float *Scales, float *Out);
 
   // E2M1 x E2M1.  A and B hold NBlocks blocks of BlockBytes bytes (8 or
   // 16), two elements per byte.  Out[i] is four times the sum of products

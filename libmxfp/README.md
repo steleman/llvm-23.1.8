@@ -55,18 +55,19 @@ cmake -S runtimes -B build -G Ninja -DLLVM_ENABLE_RUNTIMES=libmxfp
 
 When cross-compiling, `check-mxfp` runs the tests under
 `CMAKE_CROSSCOMPILING_EMULATOR`. There are two: `mxfp-test` uses the public
-interface, and `mxfp-kernel-test` compares the raw block sums of this
-processor's kernels with the reference ones, which is where a difference in
-the order of additions shows (the public results are rounded to float, which
-hides nearly all of them).
+interface, and `mxfp-kernel-test` compares the kernels of this
+processor with the reference ones on their own outputs: the conversions over
+random bit patterns and special values, and the raw block sums, which is
+where a difference in the order of additions shows (the public results are
+rounded to float, which hides nearly all of them).
 
 ## Kernels
 
 `src/mxfp.c` is the portable reference implementation: integer and
 float/double operations only, so that every target produces the same bytes.
 
-The products spend their time summing the element products of one block.
-That step has vector implementations, chosen when the library is first used:
+The inner loops have vector implementations, chosen when the library is
+first used:
 
 | Name | Where | Used when |
 |---|---|---|
@@ -75,14 +76,25 @@ That step has vector implementations, chosen when the library is first used:
 | `rvv` | `src/kernels_riscv.c` | Linux reports the V extension; any vector length |
 | `reference` | `src/mxfp.c` | otherwise |
 
-They cover E2M1 x E2M1 (NVFP4, MXFP4) and every pair of 8-bit element
-formats (MXFP8 and per-tensor FP8, E4M3 or E5M2, also mixed). A 4-bit
-operand with an 8-bit one uses the reference code. Quantization and
-dequantization are not vectorized yet.
+They cover:
+
+- quantization: the largest magnitude of each block, and encoding the
+  elements, to nearest even or stochastically;
+- dequantization;
+- products of E2M1 x E2M1 (NVFP4, MXFP4) and of every pair of 8-bit element
+  formats (MXFP8 and per-tensor FP8, E4M3 or E5M2, also mixed). A 4-bit
+  operand with an 8-bit one uses the reference code.
+
+The scale of each block is still computed one block at a time, and so are
+bfloat16 conversions and the packing of 4-bit elements.
+
+Everything assumes the default floating-point environment (rounding to
+nearest).
 
 Every kernel returns the same bits as the reference code, so results do not
 depend on the processor:
 
+- Encoding and decoding are defined bit for bit.
 - E2M1 and E4M3 block sums are exact: a small integer for E2M1, at most 41
   significant bits for 32 E4M3 products.
 - A block sum that involves E5M2 is not exact, so its order is fixed: eight

@@ -8,7 +8,7 @@
 
 #include "mxfp_internal.h"
 
-#if !defined(__x86_64__) && !defined(__aarch64__) &&                          \
+#if !defined(__x86_64__) && !defined(__aarch64__) &&                           \
     !(defined(__riscv) && __riscv_xlen == 64)
 
 const mxfp_kernels *mxfp_kernels_native(void) { return NULL; }

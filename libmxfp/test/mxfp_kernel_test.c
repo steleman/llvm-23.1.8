@@ -30,6 +30,85 @@ static int same(double X, double Y) {
   return memcmp(&X, &Y, sizeof(X)) == 0 || (X != X && Y != Y);
 }
 
+static int samef(float X, float Y) {
+  return memcmp(&X, &Y, sizeof(X)) == 0 || (X != X && Y != Y);
+}
+
+// The conversion kernels against the portable ones.  Returns the number of
+// differences.
+static int test_conversions(const mxfp_kernels *Ref, const mxfp_kernels *Nat) {
+  enum { N = 67 }; // several vectors and a remainder
+  static const uint32_t Special[] = {
+      0x00000000, 0x80000000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000,
+      0x7f800001, 0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f800000,
+      0x3f400000, 0x3fa00000, 0x3fe00000, 0x40c00000, 0x40c00001, 0x43e00000,
+      0x43e80000, 0x47600000, 0x3b800000, 0x3b000000, 0x37800000, 0x37000000};
+  static const float Scales[] = {1.0f,       0.5f,   3.0f,          0x1p-20f,
+                                 0x1p20f,    1e-38f, 3.4028235e38f, 0.0f,
+                                 0.3333333f, 448.0f, 0x1p-9f,       0x1p-16f};
+  float X[N], WantF[N], GotF[N];
+  uint8_t RB[N], Want[N], Got[N], Codes[N];
+  int Failures = 0;
+
+  for (int Round = 0; Round < 30000; ++Round) {
+    // Any bit pattern; then values near the range of the formats, where the
+    // rounding and the subnormal boundaries are; and special values.
+    for (int I = 0; I < N; ++I) {
+      uint32_t U = rnd();
+      if (Round % 3 == 1)
+        U = (U & 0x807fffffu) | ((100 + (rnd() >> 8) % 50) << 23);
+      if (Round % 3 == 2 && I % 5 == 0)
+        U = Special[rnd() % (sizeof(Special) / sizeof(Special[0]))];
+      memcpy(&X[I], &U, 4);
+      RB[I] = (uint8_t)rnd();
+      Codes[I] = (uint8_t)rnd();
+    }
+    // One run of any length, or several blocks with a scale each.
+    size_t Block = Round % 7 ? (size_t)(N - Round % 11) : (size_t)(Round % 9);
+    size_t NB = 1;
+    if (Round % 4 == 3) {
+      Block = Round % 8 == 3 ? 16 : 5 + Round % 13;
+      NB = (N - 3) / Block;
+    }
+    size_t Len = NB * Block;
+    float BS[N];
+    for (size_t B = 0; B < NB; ++B)
+      BS[B] = Round % 2 ? Scales[(Round / 2 + B) % 12] : 1.0f;
+
+    float WantM[N], GotM[N];
+    Ref->amax_f32(X, NB, Block, WantM);
+    Nat->amax_f32(X, NB, Block, GotM);
+    for (size_t B = 0; B < NB; ++B)
+      Failures += !samef(WantM[B], GotM[B]);
+    for (int E = 0; E < 3; ++E) {
+      for (int Stochastic = 0; Stochastic < 2; ++Stochastic) {
+        memset(Want, 0xa5, N);
+        memset(Got, 0xa5, N); // also catches writes past Len
+        Ref->encode_f32((mxfp_element)E, X, NB, Block, BS,
+                        Stochastic ? RB : NULL, Want);
+        Nat->encode_f32((mxfp_element)E, X, NB, Block, BS,
+                        Stochastic ? RB : NULL, Got);
+        if (memcmp(Want, Got, N) != 0 && ++Failures <= 5)
+          for (size_t I = 0; I < N; ++I)
+            if (Want[I] != Got[I]) {
+              printf("encode: element %d, x %a, scale %a, %s: 0x%x, want "
+                     "0x%x\n",
+                     E, X[I], BS[I / (Block ? Block : 1)],
+                     Stochastic ? "stochastic" : "nearest", Got[I], Want[I]);
+              break;
+            }
+      }
+      Ref->decode_f32((mxfp_element)E, Codes, NB, Block, BS, WantF);
+      Nat->decode_f32((mxfp_element)E, Codes, NB, Block, BS, GotF);
+      for (size_t I = 0; I < Len; ++I)
+        if (!samef(WantF[I], GotF[I]) && ++Failures <= 5)
+          printf("decode: element %d, code 0x%x, scale %a: %a, want %a\n", E,
+                 Codes[I], BS[I / Block], GotF[I], WantF[I]);
+    }
+  }
+  return Failures;
+}
+
 int main(void) {
   const mxfp_kernels *Ref = &mxfp_kernels_reference;
   const mxfp_kernels *Nat = mxfp_kernels_native();
@@ -41,7 +120,7 @@ int main(void) {
   static uint8_t CA[N], CB[N];
   static double DA[N], DB[N], WantD[Blocks], GotD[Blocks];
   static int32_t WantI[Blocks * 4], GotI[Blocks * 4];
-  int Failures = 0, Sensitive = 0;
+  int Failures = test_conversions(Ref, Nat), Sensitive = 0;
 
   for (int Round = 0; Round < Rounds; ++Round) {
     for (int I = 0; I < N; ++I) {

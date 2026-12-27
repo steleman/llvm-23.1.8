@@ -35,6 +35,9 @@ static const mxfp_format_info Formats[] = {
     {"fp8-e5m2", MXFP_ELEM_E5M2, MXFP_SCALE_NONE, 8, 0, 1, 57344.0f},
 };
 
+// The kernel set in use; see "Kernel selection" below.
+static const mxfp_kernels *kernels(void);
+
 const mxfp_format_info *mxfp_get_format_info(mxfp_format fmt) {
   if ((unsigned)fmt >= sizeof(Formats) / sizeof(Formats[0]))
     return NULL;
@@ -80,9 +83,13 @@ static double f64_from_bits(uint64_t U) {
 // 2^E for -1022 <= E <= 1023.
 static double pow2(int E) { return f64_from_bits((uint64_t)(E + 1023) << 52); }
 
-static int f32_is_nan(float F) { return (f32_bits(F) & 0x7fffffffu) > 0x7f800000u; }
+static int f32_is_nan(float F) {
+  return (f32_bits(F) & 0x7fffffffu) > 0x7f800000u;
+}
 
-static float f32_abs(float F) { return f32_from_bits(f32_bits(F) & 0x7fffffffu); }
+static float f32_abs(float F) {
+  return f32_from_bits(f32_bits(F) & 0x7fffffffu);
+}
 
 // fminf as CUDA and C define it: a NaN operand loses.
 static float f32_min(float A, float B) {
@@ -97,25 +104,17 @@ static float f32_min(float A, float B) {
 // Element encodings
 //===----------------------------------------------------------------------===//
 
-typedef struct ElemDesc {
-  int ExpBits;
-  int MantBits;
-  int Bias;
-  uint8_t MaxCode; // largest finite magnitude
-  uint8_t NaNCode; // 0 if the format has no NaN
-} ElemDesc;
-
-static const ElemDesc Elems[] = {
-    {2, 1, 1, 0x7, 0},      // E2M1: 6 = 1.5 * 2^2
-    {4, 3, 7, 0x7e, 0x7f},  // E4M3: 448 = 1.75 * 2^8
-    {5, 2, 15, 0x7b, 0x7e}, // E5M2: 57344 = 1.75 * 2^15
+const mxfp_elem_desc mxfp_elem_descs[3] = {
+    {2, 1, 1, 0x7, 0, 0x100, 0},        // E2M1: 6 = 1.5 * 2^2
+    {4, 3, 7, 0x7e, 0x7f, 0x7f, 0x7e},  // E4M3: 448 = 1.75 * 2^8
+    {5, 2, 15, 0x7b, 0x7e, 0x7c, 0x7c}, // E5M2: 57344 = 1.75 * 2^15
 };
 
 uint8_t mxfp_encode_element(mxfp_element E, float X, mxfp_rounding Rounding,
                             uint8_t RBits) {
-  if ((unsigned)E >= sizeof(Elems) / sizeof(Elems[0]))
+  if ((unsigned)E >= 3)
     return 0;
-  const ElemDesc *D = &Elems[E];
+  const mxfp_elem_desc *D = &mxfp_elem_descs[E];
   uint8_t SignBit = (uint8_t)(1u << (D->ExpBits + D->MantBits));
   uint32_t Bits = f32_bits(X);
   uint8_t Sign = (Bits >> 31) ? SignBit : 0;
@@ -165,9 +164,9 @@ uint8_t mxfp_encode_element(mxfp_element E, float X, mxfp_rounding Rounding,
 }
 
 float mxfp_decode_element(mxfp_element E, uint8_t Code) {
-  if ((unsigned)E >= sizeof(Elems) / sizeof(Elems[0]))
+  if ((unsigned)E >= 3)
     return 0.0f;
-  const ElemDesc *D = &Elems[E];
+  const mxfp_elem_desc *D = &mxfp_elem_descs[E];
   uint32_t SignBit = 1u << (D->ExpBits + D->MantBits);
   uint32_t Sign = (Code & SignBit) ? 0x80000000u : 0;
   uint32_t Mag = Code & (SignBit - 1);
@@ -270,21 +269,6 @@ static uint8_t get_code(const mxfp_format_info *I, const uint8_t *Data,
   return (Data[Idx >> 1] >> ((Idx & 1) * 4)) & 0xf;
 }
 
-static void put_code(const mxfp_format_info *I, uint8_t *Data, size_t Idx,
-                     uint8_t Code) {
-  if (I->element_bits == 8) {
-    Data[Idx] = Code;
-    return;
-  }
-  unsigned Shift = (Idx & 1) * 4;
-  // Writing the low nibble clears the byte: elements are written in order,
-  // and the unused high nibble of an odd-length row must be zero.
-  if (Shift == 0)
-    Data[Idx >> 1] = Code & 0xf;
-  else
-    Data[Idx >> 1] |= (uint8_t)(Code << 4);
-}
-
 //===----------------------------------------------------------------------===//
 // Random bits for stochastic rounding (splitmix64)
 //===----------------------------------------------------------------------===//
@@ -295,23 +279,54 @@ typedef struct Rng {
   unsigned Left; // bytes left in Pool
 } Rng;
 
-static uint8_t rng_byte(Rng *R) {
-  if (!R->Left) {
-    uint64_t Z = (R->State += 0x9e3779b97f4a7c15ull);
-    Z = (Z ^ (Z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    Z = (Z ^ (Z >> 27)) * 0x94d049bb133111ebull;
-    R->Pool = Z ^ (Z >> 31);
-    R->Left = 8;
+static uint64_t rng_next(Rng *R) {
+  uint64_t Z = (R->State += 0x9e3779b97f4a7c15ull);
+  Z = (Z ^ (Z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  Z = (Z ^ (Z >> 27)) * 0x94d049bb133111ebull;
+  return Z ^ (Z >> 31);
+}
+
+// The next N random bytes: each 64-bit output, low byte first.
+static void rng_fill(Rng *R, uint8_t *Out, size_t N) {
+  size_t I = 0;
+  for (; I < N && R->Left; ++I, --R->Left, R->Pool >>= 8)
+    Out[I] = (uint8_t)R->Pool;
+  for (; I + 8 <= N; I += 8) {
+    uint64_t Z = rng_next(R);
+    for (int B = 0; B < 8; ++B)
+      Out[I + B] = (uint8_t)(Z >> (8 * B));
   }
-  uint8_t B = (uint8_t)R->Pool;
-  R->Pool >>= 8;
-  --R->Left;
-  return B;
+  if (I < N) {
+    R->Pool = rng_next(R);
+    R->Left = 8;
+    for (; I < N; ++I, --R->Left, R->Pool >>= 8)
+      Out[I] = (uint8_t)R->Pool;
+  }
 }
 
 //===----------------------------------------------------------------------===//
 // Quantization
 //===----------------------------------------------------------------------===//
+
+// Rows are converted in pieces: up to MaxBlocks whole blocks at a time, or
+// MaxRun elements of a format without blocks, or the short last block of a
+// row.  No piece is longer than MaxRun.
+enum { MaxBlocks = 64, MaxRun = 2048 };
+
+// Splits what is left of a row, Left > 0 elements, for a format with blocks
+// of Block elements (0 if it has none): *NB runs of *Run elements.
+static void next_piece(size_t Left, size_t Block, size_t *NB, size_t *Run) {
+  if (!Block) {
+    *NB = 1;
+    *Run = Left < MaxRun ? Left : MaxRun;
+  } else if (Left >= Block) {
+    *NB = Left / Block < MaxBlocks ? Left / Block : MaxBlocks;
+    *Run = Block;
+  } else {
+    *NB = 1;
+    *Run = Left;
+  }
+}
 
 // The source is read through this so that float and bfloat16 inputs share
 // one implementation.  bfloat16 to float is exact.
@@ -320,15 +335,28 @@ typedef struct Source {
   const uint16_t *BF16;
 } Source;
 
-static float src_at(const Source *S, size_t Idx) {
-  return S->F32 ? S->F32[Idx] : mxfp_bf16_to_f32(S->BF16[Idx]);
+// N <= MaxRun elements starting at First, as floats; Tmp is used if they
+// have to be converted.
+static const float *src_run(const Source *S, size_t First, size_t N,
+                            float *Tmp) {
+  if (S->F32)
+    return S->F32 + First;
+  for (size_t I = 0; I < N; ++I)
+    Tmp[I] = mxfp_bf16_to_f32(S->BF16[First + I]);
+  return Tmp;
 }
 
-// Largest magnitude of N elements; NaNs are ignored, as fmaxf does.
-static float src_amax(const Source *S, size_t First, size_t N) {
-  float Max = 0.0f;
-  for (size_t I = 0; I < N; ++I) {
-    float A = f32_abs(src_at(S, First + I));
+// Largest magnitude of the whole source; NaNs are ignored.
+static float src_amax(const mxfp_kernels *K, const Source *S, size_t N) {
+  float Tmp[MaxRun], Max = 0.0f, A;
+  if (S->F32) {
+    if (N)
+      K->amax_f32(S->F32, 1, N, &Max);
+    return Max;
+  }
+  for (size_t First = 0; First < N; First += MaxRun) {
+    size_t Run = N - First < MaxRun ? N - First : MaxRun;
+    K->amax_f32(src_run(S, First, Run, Tmp), 1, Run, &A);
     if (A > Max)
       Max = A;
   }
@@ -346,18 +374,20 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
   if ((Rows && Cols) && !Src->F32 && !Src->BF16)
     return MXFP_ERR_ARGUMENT;
 
-  mxfp_rounding Rounding = Options ? Options->rounding : MXFP_ROUND_NEAREST_EVEN;
+  mxfp_rounding Rounding =
+      Options ? Options->rounding : MXFP_ROUND_NEAREST_EVEN;
   if (Rounding != MXFP_ROUND_NEAREST_EVEN && Rounding != MXFP_ROUND_STOCHASTIC)
     return MXFP_ERR_ARGUMENT;
   Rng R = {Options ? Options->seed : 0, 0, 0};
+  const mxfp_kernels *K = kernels();
 
   // The global scale: maps the tensor's largest magnitude to the largest
   // value a block can hold.  Decoding multiplies by its reciprocal.
   float GlobalEnc = 1.0f, GlobalDec = 1.0f;
   if (I->has_global_scale) {
-    float AMax = src_amax(Src, 0, Rows * Cols);
-    float Range = I->scale == MXFP_SCALE_E4M3 ? 448.0f * I->element_max
-                                              : I->element_max;
+    float AMax = src_amax(K, Src, Rows * Cols);
+    float Range =
+        I->scale == MXFP_SCALE_E4M3 ? 448.0f * I->element_max : I->element_max;
     GlobalEnc = f32_min(Range / AMax, FLT_MAX_);
     if (AMax == 0.0f || GlobalEnc == 0.0f)
       GlobalEnc = 1.0f;
@@ -365,46 +395,65 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
     *Global = GlobalDec;
   }
 
-  size_t Block = I->block_size ? I->block_size : Cols;
   size_t RowBytes = mxfp_data_bytes(Fmt, Cols);
   size_t RowScales = mxfp_scale_count(Fmt, Cols);
   float MaxRcp = 1.0f / I->element_max;
+  float Tmp[MaxRun], AMax[MaxBlocks], Enc[MaxBlocks];
+  uint8_t Codes[MaxRun], RBits[MaxRun];
 
   for (size_t Row = 0; Row < Rows; ++Row) {
     uint8_t *RowData = Data + Row * RowBytes;
-    for (size_t Col = 0, B = 0; Col < Cols; Col += Block, ++B) {
-      size_t N = Cols - Col < Block ? Cols - Col : Block;
-      size_t First = Row * Cols + Col;
+    uint8_t *RowScale = Scales ? Scales + Row * RowScales : NULL;
+    for (size_t Col = 0, B = 0, NB, Run; Col < Cols; Col += NB * Run, B += NB) {
+      next_piece(Cols - Col, I->block_size, &NB, &Run);
+      size_t N = NB * Run;
+      const float *X = src_run(Src, Row * Cols + Col, N, Tmp);
 
-      // Factor that moves the block into the element range.
-      float Enc;
+      // The factor that moves each block into the element range.
       switch (I->scale) {
-      case MXFP_SCALE_E8M0: {
-        uint8_t S = mxfp_e8m0_from_f32(src_amax(Src, First, N) * MaxRcp);
-        Scales[Row * RowScales + B] = S;
-        Enc = e8m0_reciprocal(S);
+      case MXFP_SCALE_E8M0:
+        K->amax_f32(X, NB, Run, AMax);
+        for (size_t J = 0; J < NB; ++J) {
+          uint8_t S = mxfp_e8m0_from_f32(AMax[J] * MaxRcp);
+          RowScale[B + J] = S;
+          Enc[J] = e8m0_reciprocal(S);
+        }
         break;
-      }
-      case MXFP_SCALE_E4M3: {
-        float Dec = src_amax(Src, First, N) * (GlobalEnc * MaxRcp);
-        uint8_t S = mxfp_encode_element(MXFP_ELEM_E4M3, f32_min(Dec, FLT_MAX_),
-                                        MXFP_ROUND_NEAREST_EVEN, 0);
-        Scales[Row * RowScales + B] = S;
-        Enc = f32_min(
-            1.0f / (mxfp_decode_element(MXFP_ELEM_E4M3, S) * GlobalDec),
-            FLT_MAX_);
+      case MXFP_SCALE_E4M3:
+        K->amax_f32(X, NB, Run, AMax);
+        for (size_t J = 0; J < NB; ++J) {
+          float Dec = AMax[J] * (GlobalEnc * MaxRcp);
+          uint8_t S =
+              mxfp_encode_element(MXFP_ELEM_E4M3, f32_min(Dec, FLT_MAX_),
+                                  MXFP_ROUND_NEAREST_EVEN, 0);
+          RowScale[B + J] = S;
+          Enc[J] = f32_min(1.0f / (DecodeTable[MXFP_ELEM_E4M3][S] * GlobalDec),
+                           FLT_MAX_);
+        }
         break;
-      }
       default:
-        Enc = GlobalEnc;
+        Enc[0] = GlobalEnc;
         break;
       }
 
-      for (size_t K = 0; K < N; ++K) {
-        uint8_t RB = Rounding == MXFP_ROUND_STOCHASTIC ? rng_byte(&R) : 0;
-        put_code(I, RowData, Col + K,
-                 mxfp_encode_element(I->element, src_at(Src, First + K) * Enc,
-                                     Rounding, RB));
+      // One random byte per element, in element order.
+      const uint8_t *RB = NULL;
+      if (Rounding == MXFP_ROUND_STOCHASTIC) {
+        rng_fill(&R, RBits, N);
+        RB = RBits;
+      }
+
+      if (I->element_bits == 8) {
+        K->encode_f32(I->element, X, NB, Run, Enc, RB, RowData + Col);
+      } else {
+        // Two elements per byte, the first in the low nibble; the unused
+        // nibble of an odd-length row is zero.  Blocks start on a byte.
+        K->encode_f32(I->element, X, NB, Run, Enc, RB, Codes);
+        uint8_t *Out = RowData + Col / 2;
+        for (size_t J = 0; J < N / 2; ++J)
+          Out[J] = (uint8_t)(Codes[2 * J] | (Codes[2 * J + 1] << 4));
+        if (N & 1)
+          Out[N / 2] = Codes[N - 1];
       }
     }
   }
@@ -450,22 +499,37 @@ static int dequantize(mxfp_format Fmt, const uint8_t *Data,
     return MXFP_ERR_FORMAT;
   if (!Data || (I->block_size && !Scales) || (!F32 && !BF16))
     return MXFP_ERR_ARGUMENT;
+  const mxfp_kernels *K = kernels();
 
-  size_t Block = I->block_size ? I->block_size : Cols;
   size_t RowBytes = mxfp_data_bytes(Fmt, Cols);
   size_t RowScales = mxfp_scale_count(Fmt, Cols);
+  float Tmp[MaxRun], Dec[MaxBlocks];
+  uint8_t Codes[MaxRun];
   for (size_t Row = 0; Row < Rows; ++Row) {
     const uint8_t *RowData = Data + Row * RowBytes;
-    for (size_t Col = 0, B = 0; Col < Cols; Col += Block, ++B) {
-      size_t N = Cols - Col < Block ? Cols - Col : Block;
-      float S = block_scale(I, Scales ? Scales + Row * RowScales : NULL, B,
-                            Global);
-      for (size_t K = 0; K < N; ++K) {
-        float V = DecodeTable[I->element][get_code(I, RowData, Col + K)] * S;
-        if (F32)
-          F32[Row * Cols + Col + K] = V;
-        else
-          BF16[Row * Cols + Col + K] = mxfp_bf16_from_f32(V);
+    const uint8_t *RowScale = Scales ? Scales + Row * RowScales : NULL;
+    for (size_t Col = 0, B = 0, NB, Run; Col < Cols; Col += NB * Run, B += NB) {
+      next_piece(Cols - Col, I->block_size, &NB, &Run);
+      size_t N = NB * Run;
+      for (size_t J = 0; J < NB; ++J)
+        Dec[J] = block_scale(I, RowScale, B + J, Global);
+      const uint8_t *C = RowData + Col;
+      if (I->element_bits == 4) {
+        const uint8_t *In = RowData + Col / 2;
+        for (size_t J = 0; J < N / 2; ++J) {
+          Codes[2 * J] = In[J] & 0xf;
+          Codes[2 * J + 1] = In[J] >> 4;
+        }
+        if (N & 1)
+          Codes[N - 1] = In[N / 2] & 0xf;
+        C = Codes;
+      }
+      if (F32) {
+        K->decode_f32(I->element, C, NB, Run, Dec, F32 + Row * Cols + Col);
+      } else {
+        K->decode_f32(I->element, C, NB, Run, Dec, Tmp);
+        for (size_t J = 0; J < N; ++J)
+          BF16[Row * Cols + Col + J] = mxfp_bf16_from_f32(Tmp[J]);
       }
     }
   }
@@ -489,10 +553,42 @@ int mxfp_dequantize_bf16(mxfp_format Fmt, const uint8_t *Data,
 //===----------------------------------------------------------------------===//
 
 // E2M1 values times two: small integers, so a block of products sums exactly.
-const int8_t mxfp_e2m1_x2[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+const int8_t mxfp_e2m1_x2[16] = {0, 1,  2,  3,  4,  6,  8,  12,
                                  0, -1, -2, -3, -4, -6, -8, -12};
 
 //--- The portable kernels ---------------------------------------------------//
+
+static void ref_amax_f32(const float *X, size_t NBlocks, size_t Block,
+                         float *Out) {
+  for (size_t B = 0; B < NBlocks; ++B, X += Block) {
+    float Max = 0.0f;
+    for (size_t I = 0; I < Block; ++I) {
+      float A = f32_abs(X[I]);
+      if (A > Max)
+        Max = A;
+    }
+    Out[B] = Max;
+  }
+}
+
+static void ref_encode_f32(mxfp_element E, const float *X, size_t NBlocks,
+                           size_t Block, const float *Scales,
+                           const uint8_t *RBits, uint8_t *Codes) {
+  for (size_t B = 0, I = 0; B < NBlocks; ++B)
+    for (size_t End = I + Block; I < End; ++I)
+      Codes[I] = mxfp_encode_element(E, X[I] * Scales[B],
+                                     RBits ? MXFP_ROUND_STOCHASTIC
+                                           : MXFP_ROUND_NEAREST_EVEN,
+                                     RBits ? RBits[I] : 0);
+}
+
+static void ref_decode_f32(mxfp_element E, const uint8_t *Codes, size_t NBlocks,
+                           size_t Block, const float *Scales, float *Out) {
+  const float *Table = DecodeTable[E];
+  for (size_t B = 0, I = 0; B < NBlocks; ++B)
+    for (size_t End = I + Block; I < End; ++I)
+      Out[I] = Table[Codes[I]] * Scales[B];
+}
 
 static void ref_fp4_block_sums(const uint8_t *A, const uint8_t *B,
                                size_t NBlocks, size_t BlockBytes,
@@ -525,15 +621,15 @@ static double block_sum8(const double *A, const double *B, size_t N) {
   return mxfp_combine8(L);
 }
 
-static void ref_f64_block_sums(const double *A, const double *B,
-                               size_t NBlocks, double *Out) {
+static void ref_f64_block_sums(const double *A, const double *B, size_t NBlocks,
+                               double *Out) {
   for (size_t Blk = 0; Blk < NBlocks; ++Blk)
     Out[Blk] = block_sum8(A + Blk * 32, B + Blk * 32, 32);
 }
 
-const mxfp_kernels mxfp_kernels_reference = {"reference", ref_fp4_block_sums,
-                                             ref_e4m3_block_sums,
-                                             ref_f64_block_sums};
+const mxfp_kernels mxfp_kernels_reference = {
+    "reference",        ref_amax_f32,        ref_encode_f32,    ref_decode_f32,
+    ref_fp4_block_sums, ref_e4m3_block_sums, ref_f64_block_sums};
 
 //--- Kernel selection -------------------------------------------------------//
 
@@ -629,7 +725,8 @@ static float dot_rows(const Operand *A, const Operand *B, size_t Cols,
   size_t Blk = 0;
   double Sum = 0.0;
 
-  if (A->Info->element == MXFP_ELEM_E2M1 && B->Info->element == MXFP_ELEM_E2M1) {
+  if (A->Info->element == MXFP_ELEM_E2M1 &&
+      B->Info->element == MXFP_ELEM_E2M1) {
     int32_t Sums[Chunk];
     size_t BlockBytes = Block / 2;
     while (Blk < Full) {
@@ -709,8 +806,7 @@ static int gemm_fp8(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
   size_t BRowBytes = mxfp_data_bytes(B->format, Cols);
   const mxfp_format_info *IA = mxfp_get_format_info(A->format);
   const double *TA = DecodeTableF64[IA->element];
-  const double *TB =
-      DecodeTableF64[mxfp_get_format_info(B->format)->element];
+  const double *TB = DecodeTableF64[mxfp_get_format_info(B->format)->element];
 
   double *D = malloc((GA + GB) * W * sizeof(double));
   double *FA = malloc(GA * (NBlk + 1) * sizeof(double));
@@ -760,10 +856,10 @@ static int gemm_fp8(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
 
 static Operand row_of(const mxfp_tensor *T, const mxfp_format_info *I,
                       size_t Row) {
-  Operand O = {I, T->data + Row * mxfp_data_bytes(T->format, T->cols),
-               T->scales ? T->scales + Row * mxfp_scale_count(T->format, T->cols)
-                         : NULL,
-               T->global};
+  Operand O = {
+      I, T->data + Row * mxfp_data_bytes(T->format, T->cols),
+      T->scales ? T->scales + Row * mxfp_scale_count(T->format, T->cols) : NULL,
+      T->global};
   return O;
 }
 

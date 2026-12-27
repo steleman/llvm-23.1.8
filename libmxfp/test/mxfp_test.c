@@ -101,8 +101,7 @@ static void check_encode(const Desc *D, float X) {
   int SignBit = 1 << (D->ExpBits + D->MantBits);
   int Want = nearest_code(D, fabs((double)X)) | (signbit(X) ? SignBit : 0);
   int Got = mxfp_encode_element(D->Elem, X, MXFP_ROUND_NEAREST_EVEN, 0);
-  CHECK(Got == Want, "%s: encode(%a) = 0x%x, want 0x%x", D->Name, X, Got,
-        Want);
+  CHECK(Got == Want, "%s: encode(%a) = 0x%x, want 0x%x", D->Name, X, Got, Want);
 }
 
 static void test_elements(void) {
@@ -303,8 +302,8 @@ static void test_layout(void) {
   CHECK(mxfp_quantize_f32((mxfp_format)99, Src, 1, 32, Data, Scale, NULL,
                           NULL) == MXFP_ERR_FORMAT,
         "bad format");
-  CHECK(mxfp_quantize_f32(MXFP_FMT_MXFP4, Src, 1, 32, Data, NULL, NULL,
-                          NULL) == MXFP_ERR_ARGUMENT,
+  CHECK(mxfp_quantize_f32(MXFP_FMT_MXFP4, Src, 1, 32, Data, NULL, NULL, NULL) ==
+            MXFP_ERR_ARGUMENT,
         "missing scales");
   CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, Src, 1, 32, Data, Scale, NULL,
                           NULL) == MXFP_ERR_ARGUMENT,
@@ -348,7 +347,8 @@ static void test_nvfp4_recipe(void) {
     float BEnc = 1.0f / (mxfp_decode_element(MXFP_ELEM_E4M3, S) * SDec);
     for (int K = 0; K < 16; ++K) {
       int I = B * 16 + K;
-      int Want = mxfp_encode_element(MXFP_ELEM_E2M1, Src[I] * BEnc, 0, 0); // (4)
+      int Want =
+          mxfp_encode_element(MXFP_ELEM_E2M1, Src[I] * BEnc, 0, 0); // (4)
       int Got = (Data[I / 2] >> (I % 2 * 4)) & 0xf;
       CHECK(Got == Want, "element %d: 0x%x, want 0x%x", I, Got, Want);
     }
@@ -428,7 +428,7 @@ static void test_round_trip(void) {
     // power-of-two scales, which may leave the top binade unused, and 7%
     // for the rounding of an E4M3 scale.  A value just below the maximum
     // may round up past it by the same amount.
-    double Tol = I->element_bits == 4            ? 1.07 / 6
+    double Tol = I->element_bits == 4           ? 1.07 / 6
                  : I->element == MXFP_ELEM_E5M2 ? 0.125
                                                 : 0.0625;
     double Over = I->element_bits == 4 ? 1.21 : 1.0 + Tol; // 5.01 -> 6
@@ -497,8 +497,7 @@ static void test_products(void) {
           Mag += fabs((double)DA[I * K + X] * DB[J * K + X]);
         }
         CHECK(fabs(C[I * N + J] - Want) <= 1e-5 * Mag + 1e-30,
-              "pair %zu: c[%d][%d] = %g, want %g", P, I, J, C[I * N + J],
-              Want);
+              "pair %zu: c[%d][%d] = %g, want %g", P, I, J, C[I * N + J], Want);
         float Dot;
         CHECK(mxfp_dot(&TA, I, &TB, J, &Dot) == MXFP_OK, "dot");
         CHECK(Dot == C[I * N + J], "dot differs from gemm");
@@ -547,8 +546,8 @@ static void test_kernels(void) {
   };
   // Whole blocks, a short last block, an odd number of blocks, an odd
   // number of elements, and more blocks than are handed over at once.
-  static const size_t Cols[] = {16, 32, 48, 80, 100, 101, 144, 7, 1,
-                                32 * 70 + 16};
+  static const size_t Cols[] = {16,  32,  48, 80, 100,
+                                101, 144, 7,  1,  32 * 70 + 16};
   CHECK(mxfp_select_kernel("no such kernel") == MXFP_ERR_ARGUMENT, "name");
   CHECK(mxfp_select_kernel(NULL) == MXFP_OK, "best");
   const char *Native = mxfp_kernel_name();
@@ -603,24 +602,24 @@ static void test_kernels(void) {
   TAF[2 * TK + 5] = NAN;
   TBF[17 * TK + 999] = NAN;
   for (int Pass = 0; Pass < 2; ++Pass) {
-  mxfp_select_kernel(NULL);
-  mxfp_tensor TA = {Pass ? MXFP_FMT_MXFP8_E5M2 : MXFP_FMT_MXFP8_E4M3,
-                    TAD, TAS, 0, TM, TK};
-  mxfp_tensor TB = {MXFP_FMT_MXFP8_E4M3, TBD, TBS, 0, TN, TK};
-  mxfp_quantize_f32(TA.format, TAF, TM, TK, TAD, TAS, NULL, NULL);
-  mxfp_quantize_f32(TB.format, TBF, TN, TK, TBD, TBS, NULL, NULL);
-  CHECK(mxfp_gemm_f32(&TA, &TB, TC) == MXFP_OK, "gemm");
-  CHECK(mxfp_select_kernel("reference") == MXFP_OK, "reference");
-  for (int I = 0; I < TM; ++I)
-    for (int J = 0; J < TN; ++J) {
-      float Dot = 0;
-      mxfp_dot(&TA, I, &TB, J, &Dot);
-      CHECK(isnan(Dot) == (I == 2 || J == 17), "NaN at %d, %d", I, J);
-      CHECK(bits_of(Dot) == bits_of(TC[I * TN + J]) ||
-                (isnan(Dot) && isnan(TC[I * TN + J])),
-            "c[%d][%d]: reference dot %a, %s gemm %a", I, J, Dot, Native,
-            TC[I * TN + J]);
-    }
+    mxfp_select_kernel(NULL);
+    mxfp_tensor TA = {
+        Pass ? MXFP_FMT_MXFP8_E5M2 : MXFP_FMT_MXFP8_E4M3, TAD, TAS, 0, TM, TK};
+    mxfp_tensor TB = {MXFP_FMT_MXFP8_E4M3, TBD, TBS, 0, TN, TK};
+    mxfp_quantize_f32(TA.format, TAF, TM, TK, TAD, TAS, NULL, NULL);
+    mxfp_quantize_f32(TB.format, TBF, TN, TK, TBD, TBS, NULL, NULL);
+    CHECK(mxfp_gemm_f32(&TA, &TB, TC) == MXFP_OK, "gemm");
+    CHECK(mxfp_select_kernel("reference") == MXFP_OK, "reference");
+    for (int I = 0; I < TM; ++I)
+      for (int J = 0; J < TN; ++J) {
+        float Dot = 0;
+        mxfp_dot(&TA, I, &TB, J, &Dot);
+        CHECK(isnan(Dot) == (I == 2 || J == 17), "NaN at %d, %d", I, J);
+        CHECK(bits_of(Dot) == bits_of(TC[I * TN + J]) ||
+                  (isnan(Dot) && isnan(TC[I * TN + J])),
+              "c[%d][%d]: reference dot %a, %s gemm %a", I, J, Dot, Native,
+              TC[I * TN + J]);
+      }
   }
   mxfp_select_kernel(NULL);
 }
