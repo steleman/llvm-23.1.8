@@ -1,0 +1,52 @@
+//===- Passes.td - MXFP pass definitions -------------------*- tablegen -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MLIR_DIALECT_MXFP_TRANSFORMS_PASSES_TD
+#define MLIR_DIALECT_MXFP_TRANSFORMS_PASSES_TD
+
+include "mlir/Pass/PassBase.td"
+
+def LowerToRuntimeCallsPass
+    : Pass<"mxfp-lower-to-runtime-calls", "ModuleOp"> {
+  let summary = "Lower the mxfp dialect to calls to the libmxfp runtime";
+  let description = [{
+    Replaces the operations of the `mxfp` dialect by calls to the
+    `mxfp_rt_*` functions of the `libmxfp` runtime library, which it declares
+    in the module, and removes the `!mxfp.matrix` type. The result is ready
+    for the conversions to the LLVM dialect.
+
+    A matrix is replaced by the five values that describe it to the runtime,
+    which also take its place as a function argument, a function result or
+    an argument of a block of a function, in this order:
+
+    | Part | Type |
+    |---|---|
+    | address of the element data | `!llvm.ptr` |
+    | address of the block scales | `!llvm.ptr` |
+    | global scale | `f32` |
+    | number of rows | `i64` |
+    | number of columns | `i64` |
+
+    A function `@f(%m: !mxfp.matrix<nvfp4, ?x?>)` therefore becomes one that
+    C code can call as `f(const uint8_t *data, const uint8_t *scales,
+    float global, size_t rows, size_t cols)`, and the same holds for
+    declarations of functions defined elsewhere. The format is part of the
+    type and is not passed.
+
+    Matrices can be defined and used by the operations of this dialect,
+    `func.call`, `func.return`, `cf.br` and `cf.cond_br`. Anything else, such
+    as a matrix yielded by a region or called through `func.call_indirect`,
+    is reported as an error.
+  }];
+  let dependentDialects = [
+    "arith::ArithDialect", "cf::ControlFlowDialect", "func::FuncDialect",
+    "LLVM::LLVMDialect", "memref::MemRefDialect"
+  ];
+}
+
+#endif // MLIR_DIALECT_MXFP_TRANSFORMS_PASSES_TD

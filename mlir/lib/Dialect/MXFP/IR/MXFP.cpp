@@ -1,0 +1,254 @@
+//===- MXFP.cpp - MXFP dialect, type and operations -----------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "mlir/Dialect/MXFP/IR/MXFP.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/DialectImplementation.h"
+
+using namespace mlir;
+using namespace mlir::mxfp;
+
+#include "mlir/Dialect/MXFP/IR/MXFPOpsDialect.cpp.inc"
+
+#include "mlir/Dialect/MXFP/IR/MXFPEnums.cpp.inc"
+
+void MXFPDialect::initialize() {
+  addOperations<
+#define GET_OP_LIST
+#include "mlir/Dialect/MXFP/IR/MXFPOps.cpp.inc"
+      >();
+  addTypes<
+#define GET_TYPEDEF_LIST
+#include "mlir/Dialect/MXFP/IR/MXFPOpsTypes.cpp.inc"
+      >();
+}
+
+//===----------------------------------------------------------------------===//
+// MatrixType
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct FormatInfo {
+  unsigned blockSize; // 0: no block scales
+  unsigned elementBits;
+  bool hasGlobalScale;
+};
+} // namespace
+
+static FormatInfo getFormatInfo(Format format) {
+  switch (format) {
+  case Format::MXFP8_E4M3:
+  case Format::MXFP8_E5M2:
+    return {32, 8, false};
+  case Format::MXFP4:
+    return {32, 4, false};
+  case Format::NVFP4:
+    return {16, 4, true};
+  case Format::FP8_E4M3:
+  case Format::FP8_E5M2:
+    return {0, 8, true};
+  }
+  llvm_unreachable("unknown format");
+}
+
+unsigned MatrixType::getBlockSize() const {
+  return getFormatInfo(getFormat()).blockSize;
+}
+
+unsigned MatrixType::getElementBits() const {
+  return getFormatInfo(getFormat()).elementBits;
+}
+
+bool MatrixType::hasGlobalScale() const {
+  return getFormatInfo(getFormat()).hasGlobalScale;
+}
+
+int64_t MatrixType::getRowDataBytes() const {
+  int64_t cols = getCols();
+  if (ShapedType::isDynamic(cols))
+    return ShapedType::kDynamic;
+  return getElementBits() == 4 ? (cols + 1) / 2 : cols;
+}
+
+int64_t MatrixType::getRowScales() const {
+  int64_t cols = getCols();
+  unsigned block = getBlockSize();
+  if (!block)
+    return 0;
+  if (ShapedType::isDynamic(cols))
+    return ShapedType::kDynamic;
+  return (cols + block - 1) / block;
+}
+
+LogicalResult MatrixType::verify(function_ref<InFlightDiagnostic()> emitError,
+                                 Format format, ArrayRef<int64_t> shape) {
+  if (shape.size() != 2)
+    return emitError() << "expected two dimensions, rows x columns, but got "
+                       << shape.size();
+  for (int64_t dim : shape)
+    if (!ShapedType::isDynamic(dim) && dim < 0)
+      return emitError() << "invalid dimension " << dim;
+  return success();
+}
+
+Type MatrixType::parse(AsmParser &parser) {
+  SMLoc formatLoc;
+  StringRef keyword;
+  SmallVector<int64_t, 2> shape;
+  if (parser.parseLess() || parser.getCurrentLocation(&formatLoc) ||
+      parser.parseKeyword(&keyword))
+    return {};
+  std::optional<Format> format = symbolizeFormat(keyword);
+  if (!format) {
+    parser.emitError(formatLoc)
+        << "unknown format '" << keyword
+        << "'; expected one of mxfp8_e4m3, mxfp8_e5m2, mxfp4, nvfp4, "
+           "fp8_e4m3, fp8_e5m2";
+    return {};
+  }
+  SMLoc shapeLoc;
+  if (parser.parseComma() || parser.getCurrentLocation(&shapeLoc) ||
+      parser.parseDimensionList(shape, /*allowDynamic=*/true,
+                                /*withTrailingX=*/false) ||
+      parser.parseGreater())
+    return {};
+  return parser.getChecked<MatrixType>(shapeLoc, parser.getContext(), *format,
+                                       ArrayRef<int64_t>(shape));
+}
+
+void MatrixType::print(AsmPrinter &printer) const {
+  printer << "<" << stringifyFormat(getFormat()) << ", ";
+  printer.printDimensionList(getShape());
+  printer << ">";
+}
+
+//===----------------------------------------------------------------------===//
+// Verification helpers
+//===----------------------------------------------------------------------===//
+
+/// The runtime takes plain pointers: the buffers must be contiguous.
+static LogicalResult verifyContiguous(Operation *op, Value buffer,
+                                      StringRef name) {
+  if (!cast<MemRefType>(buffer.getType()).getLayout().isIdentity())
+    return op->emitOpError()
+           << "expects " << name
+           << " to be a memref with the identity layout (contiguous)";
+  return success();
+}
+
+/// Two extents match unless both are static and differ.
+static bool compatible(int64_t lhs, int64_t rhs) {
+  return ShapedType::isDynamic(lhs) || ShapedType::isDynamic(rhs) || lhs == rhs;
+}
+
+/// A matrix and a memref of its values must have the same shape.
+static LogicalResult verifySameShape(Operation *op, MatrixType matrix,
+                                     Value values, StringRef name) {
+  ArrayRef<int64_t> shape = cast<MemRefType>(values.getType()).getShape();
+  if (!compatible(matrix.getRows(), shape[0]) ||
+      !compatible(matrix.getCols(), shape[1]))
+    return op->emitOpError()
+           << "shape of " << name << " (" << shape[0] << "x" << shape[1]
+           << ") does not match the matrix type " << matrix;
+  return success();
+}
+
+/// The buffers must be large enough when all the sizes are static.
+static LogicalResult verifyBufferSizes(Operation *op, MatrixType matrix,
+                                       Value data, Value scales) {
+  if (failed(verifyContiguous(op, data, "the data buffer")) ||
+      failed(verifyContiguous(op, scales, "the scales buffer")))
+    return failure();
+  int64_t rows = matrix.getRows();
+  if (ShapedType::isDynamic(rows) || ShapedType::isDynamic(matrix.getCols()))
+    return success();
+  int64_t dataSize = cast<MemRefType>(data.getType()).getDimSize(0);
+  int64_t dataNeeded = rows * matrix.getRowDataBytes();
+  if (!ShapedType::isDynamic(dataSize) && dataSize < dataNeeded)
+    return op->emitOpError()
+           << "data buffer of " << dataSize << " bytes is too small: " << matrix
+           << " needs " << dataNeeded;
+  int64_t scalesSize = cast<MemRefType>(scales.getType()).getDimSize(0);
+  int64_t scalesNeeded = rows * matrix.getRowScales();
+  if (!ShapedType::isDynamic(scalesSize) && scalesSize < scalesNeeded)
+    return op->emitOpError()
+           << "scales buffer of " << scalesSize
+           << " bytes is too small: " << matrix << " needs " << scalesNeeded;
+  return success();
+}
+
+/// Two matrices can be multiplied along their rows.
+static LogicalResult verifyOperands(Operation *op, MatrixType lhs,
+                                    MatrixType rhs) {
+  if (!compatible(lhs.getCols(), rhs.getCols()))
+    return op->emitOpError()
+           << "operands have different numbers of columns: " << lhs.getCols()
+           << " and " << rhs.getCols();
+  if (lhs.getBlockSize() != rhs.getBlockSize())
+    return op->emitOpError()
+           << "operands have different block sizes: "
+           << stringifyFormat(lhs.getFormat()) << " has " << lhs.getBlockSize()
+           << " and " << stringifyFormat(rhs.getFormat()) << " has "
+           << rhs.getBlockSize();
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// Operations
+//===----------------------------------------------------------------------===//
+
+LogicalResult PackOp::verify() {
+  MatrixType matrix = getResult().getType();
+  if (getDynamicSizes().size() != matrix.getNumDynamicDims())
+    return emitOpError() << "expected " << matrix.getNumDynamicDims()
+                         << " dynamic sizes, one for each dynamic dimension "
+                            "of the result type, but got "
+                         << getDynamicSizes().size();
+  return verifyBufferSizes(*this, matrix, getData(), getScales());
+}
+
+LogicalResult QuantizeOp::verify() {
+  MatrixType matrix = getResult().getType();
+  if (failed(verifyContiguous(*this, getSrc(), "the source")) ||
+      failed(verifySameShape(*this, matrix, getSrc(), "the source")))
+    return failure();
+  return verifyBufferSizes(*this, matrix, getData(), getScales());
+}
+
+LogicalResult DequantizeOp::verify() {
+  if (failed(verifyContiguous(*this, getDst(), "the destination")))
+    return failure();
+  return verifySameShape(*this, getMatrix().getType(), getDst(),
+                         "the destination");
+}
+
+LogicalResult MatmulTransposedOp::verify() {
+  MatrixType lhs = getLhs().getType(), rhs = getRhs().getType();
+  if (failed(verifyOperands(*this, lhs, rhs)) ||
+      failed(verifyContiguous(*this, getDst(), "the destination")))
+    return failure();
+  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  if (!compatible(lhs.getRows(), shape[0]) ||
+      !compatible(rhs.getRows(), shape[1]))
+    return emitOpError() << "destination must have the rows of the first "
+                            "operand by the rows of the second ("
+                         << lhs.getRows() << "x" << rhs.getRows()
+                         << ") but has " << shape[0] << "x" << shape[1];
+  return success();
+}
+
+LogicalResult DotOp::verify() {
+  return verifyOperands(*this, getLhs().getType(), getRhs().getType());
+}
+
+#define GET_TYPEDEF_CLASSES
+#include "mlir/Dialect/MXFP/IR/MXFPOpsTypes.cpp.inc"
+
+#define GET_OP_CLASSES
+#include "mlir/Dialect/MXFP/IR/MXFPOps.cpp.inc"

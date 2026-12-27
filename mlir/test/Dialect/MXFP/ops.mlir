@@ -1,0 +1,70 @@
+// RUN: mlir-opt %s | mlir-opt | FileCheck %s
+// RUN: mlir-opt %s --mlir-print-op-generic | mlir-opt | FileCheck %s
+
+// CHECK-LABEL: func private @types(
+// CHECK-SAME: !mxfp.matrix<mxfp8_e4m3, 128x4096>
+// CHECK-SAME: !mxfp.matrix<mxfp8_e5m2, ?x64>
+// CHECK-SAME: !mxfp.matrix<mxfp4, 2x?>
+// CHECK-SAME: !mxfp.matrix<nvfp4, ?x?>
+// CHECK-SAME: !mxfp.matrix<fp8_e4m3, 1x1>
+// CHECK-SAME: !mxfp.matrix<fp8_e5m2, 0x7>
+func.func private @types(!mxfp.matrix<mxfp8_e4m3, 128x4096>,
+                         !mxfp.matrix<mxfp8_e5m2, ?x64>,
+                         !mxfp.matrix<mxfp4, 2x?>,
+                         !mxfp.matrix<nvfp4, ?x?>,
+                         !mxfp.matrix<fp8_e4m3, 1x1>,
+                         !mxfp.matrix<fp8_e5m2, 0x7>)
+
+// CHECK-LABEL: func @quantize(
+func.func @quantize(%src: memref<4x48xf32>, %half: memref<?x?xbf16>,
+                    %data: memref<?xi8>, %scales: memref<12xi8>,
+                    %seed: i64) {
+  // CHECK: mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} : memref<4x48xf32>, memref<?xi8>, memref<12xi8> to !mxfp.matrix<nvfp4, 4x48>
+  %0 = mxfp.quantize %src into %data, %scales
+      : memref<4x48xf32>, memref<?xi8>, memref<12xi8>
+        to !mxfp.matrix<nvfp4, 4x48>
+  // CHECK: mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} stochastic(%{{.*}}) : memref<?x?xbf16>, memref<?xi8>, memref<12xi8> to !mxfp.matrix<mxfp8_e5m2, ?x?>
+  %1 = mxfp.quantize %half into %data, %scales stochastic(%seed)
+      : memref<?x?xbf16>, memref<?xi8>, memref<12xi8>
+        to !mxfp.matrix<mxfp8_e5m2, ?x?>
+  return
+}
+
+// CHECK-LABEL: func @pack(
+func.func @pack(%data: memref<?xi8>, %scales: memref<?xi8>, %global: f32,
+                %rows: index, %cols: index) {
+  // CHECK: mxfp.pack %{{.*}}, %{{.*}}, %{{.*}} : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp4, 8x64>
+  %0 = mxfp.pack %data, %scales, %global
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp4, 8x64>
+  // CHECK: mxfp.pack %{{.*}}, %{{.*}}, %{{.*}}[%{{.*}}] : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, ?x4096>
+  %1 = mxfp.pack %data, %scales, %global [%rows]
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, ?x4096>
+  // CHECK: mxfp.pack %{{.*}}, %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}] : memref<?xi8>, memref<?xi8> to !mxfp.matrix<fp8_e4m3, ?x?>
+  %2 = mxfp.pack %data, %scales, %global [%rows, %cols]
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<fp8_e4m3, ?x?>
+  return
+}
+
+// CHECK-LABEL: func @use(
+func.func @use(%data: memref<?xi8>, %scales: memref<?xi8>, %global: f32,
+               %dst: memref<8x64xf32>, %half: memref<?x?xbf16>,
+               %c: memref<8x8xf32>, %i: index) -> (f32, f32) {
+  %a = mxfp.pack %data, %scales, %global
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp4, 8x64>
+  %b = mxfp.pack %data, %scales, %global
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp8_e4m3, 8x64>
+  // CHECK: mxfp.dequantize %{{.*}} into %{{.*}} : !mxfp.matrix<mxfp4, 8x64>, memref<8x64xf32>
+  mxfp.dequantize %a into %dst : !mxfp.matrix<mxfp4, 8x64>, memref<8x64xf32>
+  // CHECK: mxfp.dequantize %{{.*}} into %{{.*}} : !mxfp.matrix<mxfp4, 8x64>, memref<?x?xbf16>
+  mxfp.dequantize %a into %half : !mxfp.matrix<mxfp4, 8x64>, memref<?x?xbf16>
+  // CHECK: mxfp.matmul_transposed %{{.*}}, %{{.*}} into %{{.*}} : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp8_e4m3, 8x64>, memref<8x8xf32>
+  mxfp.matmul_transposed %a, %b into %c
+      : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp8_e4m3, 8x64>,
+        memref<8x8xf32>
+  // CHECK: mxfp.dot %{{.*}}[%{{.*}}], %{{.*}}[%{{.*}}] : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp8_e4m3, 8x64>
+  %d = mxfp.dot %a[%i], %b[%i]
+      : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp8_e4m3, 8x64>
+  // CHECK: mxfp.global_scale %{{.*}} : !mxfp.matrix<mxfp4, 8x64>
+  %g = mxfp.global_scale %a : !mxfp.matrix<mxfp4, 8x64>
+  return %d, %g : f32, f32
+}

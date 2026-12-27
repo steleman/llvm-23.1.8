@@ -1,0 +1,137 @@
+// RUN: mlir-opt %s --split-input-file --verify-diagnostics
+
+// expected-error @+1 {{unknown format 'mxfp16'}}
+func.func private @format(!mxfp.matrix<mxfp16, 4x4>)
+
+// -----
+
+// expected-error @+1 {{expected two dimensions, rows x columns, but got 3}}
+func.func private @rank(!mxfp.matrix<nvfp4, 4x4x4>)
+
+// -----
+
+func.func @scalar(%data: memref<?xi8>, %scales: memref<?xi8>) {
+  // The dialect has no element type: there is no such thing as one value.
+  // expected-error @+1 {{expected '<'}}
+  %0 = mxfp.pack %data, %scales, %data : memref<?xi8>, memref<?xi8> to !mxfp.matrix
+  return
+}
+
+// -----
+
+func.func @pack_sizes(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32) {
+  // expected-error @+1 {{expected 1 dynamic sizes, one for each dynamic dimension of the result type, but got 0}}
+  %0 = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, ?x64>
+  return
+}
+
+// -----
+
+func.func @data_too_small(%data: memref<95xi8>, %scales: memref<?xi8>,
+                          %g: f32) {
+  // 4 rows of 48 four-bit elements take 4 * 24 bytes.
+  // expected-error @+1 {{data buffer of 95 bytes is too small: '!mxfp.matrix<nvfp4, 4x48>' needs 96}}
+  %0 = mxfp.pack %data, %scales, %g
+      : memref<95xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 4x48>
+  return
+}
+
+// -----
+
+func.func @scales_too_small(%src: memref<4x40xf32>, %data: memref<?xi8>,
+                            %scales: memref<7xi8>) {
+  // 4 rows of 40 elements in blocks of 32 take 4 * 2 scales.
+  // expected-error @+1 {{scales buffer of 7 bytes is too small: '!mxfp.matrix<mxfp8_e4m3, 4x40>' needs 8}}
+  %0 = mxfp.quantize %src into %data, %scales
+      : memref<4x40xf32>, memref<?xi8>, memref<7xi8>
+        to !mxfp.matrix<mxfp8_e4m3, 4x40>
+  return
+}
+
+// -----
+
+func.func @quantize_shape(%src: memref<4x40xf32>, %data: memref<?xi8>,
+                          %scales: memref<?xi8>) {
+  // expected-error @+1 {{shape of the source (4x40) does not match the matrix type '!mxfp.matrix<mxfp8_e4m3, 4x48>'}}
+  %0 = mxfp.quantize %src into %data, %scales
+      : memref<4x40xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<mxfp8_e4m3, 4x48>
+  return
+}
+
+// -----
+
+func.func @quantize_strided(
+    %src: memref<4x40xf32, strided<[80, 2], offset: 0>>,
+    %data: memref<?xi8>, %scales: memref<?xi8>) {
+  // expected-error @+1 {{expects the source to be a memref with the identity layout (contiguous)}}
+  %0 = mxfp.quantize %src into %data, %scales
+      : memref<4x40xf32, strided<[80, 2], offset: 0>>, memref<?xi8>,
+        memref<?xi8> to !mxfp.matrix<mxfp8_e4m3, 4x40>
+  return
+}
+
+// -----
+
+func.func @quantize_element(%src: memref<4x40xf64>, %data: memref<?xi8>,
+                            %scales: memref<?xi8>) {
+  // expected-error @+1 {{operand #0 must be 2D memref of 32-bit float or bfloat16 type values}}
+  %0 = mxfp.quantize %src into %data, %scales
+      : memref<4x40xf64>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<mxfp8_e4m3, 4x40>
+  return
+}
+
+// -----
+
+func.func @block_sizes(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
+                       %c: memref<8x8xf32>) {
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %b = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp4, 8x64>
+  // expected-error @+1 {{operands have different block sizes: nvfp4 has 16 and mxfp4 has 32}}
+  mxfp.matmul_transposed %a, %b into %c
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<mxfp4, 8x64>, memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @columns(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
+                   %i: index) -> f32 {
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %b = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x32>
+  // expected-error @+1 {{operands have different numbers of columns: 64 and 32}}
+  %d = mxfp.dot %a[%i], %b[%i]
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 8x32>
+  return %d : f32
+}
+
+// -----
+
+func.func @product_shape(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
+                         %c: memref<8x8xf32>) {
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %b = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 4x64>
+  // expected-error @+1 {{destination must have the rows of the first operand by the rows of the second (8x4) but has 8x8}}
+  mxfp.matmul_transposed %a, %b into %c
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 4x64>, memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @dequantize_shape(%data: memref<?xi8>, %scales: memref<?xi8>,
+                            %g: f32, %dst: memref<8x32xf32>) {
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  // expected-error @+1 {{shape of the destination (8x32) does not match the matrix type '!mxfp.matrix<nvfp4, 8x64>'}}
+  mxfp.dequantize %a into %dst : !mxfp.matrix<nvfp4, 8x64>, memref<8x32xf32>
+  return
+}

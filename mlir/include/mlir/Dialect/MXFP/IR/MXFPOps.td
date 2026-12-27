@@ -1,0 +1,279 @@
+//===- MXFPOps.td - MXFP dialect definition ----------------*- tablegen -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MLIR_DIALECT_MXFP_IR_MXFPOPS_TD
+#define MLIR_DIALECT_MXFP_IR_MXFPOPS_TD
+
+include "mlir/IR/AttrTypeBase.td"
+include "mlir/IR/EnumAttr.td"
+include "mlir/IR/OpBase.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
+
+//===----------------------------------------------------------------------===//
+// Dialect
+//===----------------------------------------------------------------------===//
+
+def MXFP_Dialect : Dialect {
+  let name = "mxfp";
+  let cppNamespace = "::mlir::mxfp";
+  let summary = "Block-scaled low-precision floating-point matrices";
+  let description = [{
+    The `mxfp` dialect models matrices held in the block-scaled
+    floating-point formats used for neural-network weights, activations and
+    gradients: MXFP8, MXFP4, NVFP4, and FP8 with a single scale per matrix.
+
+    None of these formats has scalar values. An element only has a meaning
+    together with the scale factor that its block of 16 or 32 elements
+    shares, and NVFP4 adds one scale for the whole matrix. The dialect
+    therefore has no element type. Its one type, `!mxfp.matrix`, stands for
+    a whole quantized matrix: its element data, its block scales and its
+    global scale. The operations quantize into that form, dequantize from
+    it, and multiply matrices that are in it.
+
+    The storage stays explicit. Element data and block scales live in two
+    `memref`s of `i8` that the program allocates:
+
+    * data: for each row, the elements in order; one byte each for the 8-bit
+      formats and two per byte for the 4-bit ones, the first in the low
+      four bits. A row takes `cols` bytes, or `ceil(cols / 2)`.
+    * scales: for each row, one byte per block, `ceil(cols / block)` of
+      them; unused by the formats without block scales.
+
+    Blocks run along the rows. This is the layout of the `libmxfp` runtime
+    library, to which the `mxfp-lower-to-runtime-calls` pass lowers the
+    operations, and of NVIDIA's software for these formats.
+  }];
+
+  let useDefaultTypePrinterParser = 1;
+  let dependentDialects = ["::mlir::memref::MemRefDialect"];
+}
+
+//===----------------------------------------------------------------------===//
+// Formats
+//===----------------------------------------------------------------------===//
+
+// The values are those of `mxfp_format` in <mxfp/mxfp.h>.
+def MXFP_Format : I32EnumAttr<"Format", "block-scaled format", [
+  I32EnumAttrCase<"MXFP8_E4M3", 0, "mxfp8_e4m3">,
+  I32EnumAttrCase<"MXFP8_E5M2", 1, "mxfp8_e5m2">,
+  I32EnumAttrCase<"MXFP4", 2, "mxfp4">,
+  I32EnumAttrCase<"NVFP4", 3, "nvfp4">,
+  I32EnumAttrCase<"FP8_E4M3", 4, "fp8_e4m3">,
+  I32EnumAttrCase<"FP8_E5M2", 5, "fp8_e5m2">
+]> {
+  let cppNamespace = "::mlir::mxfp";
+  let genSpecializedAttr = 0;
+}
+
+//===----------------------------------------------------------------------===//
+// Types
+//===----------------------------------------------------------------------===//
+
+def MXFP_Matrix : TypeDef<MXFP_Dialect, "Matrix"> {
+  let mnemonic = "matrix";
+  let summary = "A matrix in a block-scaled format";
+  let description = [{
+    Syntax:
+
+    ```
+    matrix-type ::= `!mxfp.matrix` `<` format `,` dim `x` dim `>`
+    format ::= `mxfp8_e4m3` | `mxfp8_e5m2` | `mxfp4` | `nvfp4`
+             | `fp8_e4m3` | `fp8_e5m2`
+    dim ::= integer-literal | `?`
+    ```
+
+    A quantized matrix of `rows x cols` elements: its element data, block
+    scales and global scale. Blocks run along the rows.
+
+    | Format | Elements | Block | Block scale | Global scale |
+    |---|---|---|---|---|
+    | `mxfp8_e4m3` | E4M3, 8 bits | 32 | E8M0 | no |
+    | `mxfp8_e5m2` | E5M2, 8 bits | 32 | E8M0 | no |
+    | `mxfp4` | E2M1, 4 bits | 32 | E8M0 | no |
+    | `nvfp4` | E2M1, 4 bits | 16 | E4M3 | yes |
+    | `fp8_e4m3` | E4M3, 8 bits | none | none | yes |
+    | `fp8_e5m2` | E5M2, 8 bits | none | none | yes |
+
+    Example: `!mxfp.matrix<nvfp4, 128x?>`
+  }];
+  let parameters = (ins
+    "::mlir::mxfp::Format":$format,
+    ArrayRefParameter<"int64_t">:$shape
+  );
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    int64_t getRows() const { return getShape()[0]; }
+    int64_t getCols() const { return getShape()[1]; }
+    unsigned getNumDynamicDims() const {
+      return ShapedType::isDynamic(getRows()) + ShapedType::isDynamic(getCols());
+    }
+    /// Elements that share a block scale; 0 if the format has none.
+    unsigned getBlockSize() const;
+    /// Bits of an element: 4 or 8.
+    unsigned getElementBits() const;
+    /// Whether the format uses the global scale.
+    bool hasGlobalScale() const;
+    /// Bytes of element data and number of block scales of one row, or
+    /// ShapedType::kDynamic if the number of columns is dynamic.
+    int64_t getRowDataBytes() const;
+    int64_t getRowScales() const;
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// Operations
+//===----------------------------------------------------------------------===//
+
+class MXFP_Op<string mnemonic, list<Trait> traits = []> :
+    Op<MXFP_Dialect, mnemonic, traits>;
+
+def MXFP_Bytes : MemRefRankOf<[I8], [1]>;
+def MXFP_Values : MemRefRankOf<[F32, BF16], [2]>;
+
+def MXFP_PackOp : MXFP_Op<"pack", [Pure]> {
+  let summary = "Form a matrix from its buffers";
+  let description = [{
+    Makes a matrix out of element data and block scales that are already in
+    the format, for example data that was read from a file or produced on a
+    GPU, and of the global scale. A size in brackets is given for each
+    dynamic dimension of the result type. The matrix refers to the buffers:
+    nothing is copied.
+
+    The global scale is the factor that decoding multiplies by; formats
+    without one ignore it. Formats without block scales ignore `scales`.
+
+    ```mlir
+    %m = mxfp.pack %data, %scales, %global [%rows]
+        : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, ?x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_Bytes:$data, MXFP_Bytes:$scales, F32:$global,
+                       Variadic<Index>:$dynamicSizes);
+  let results = (outs MXFP_Matrix:$result);
+  let assemblyFormat = [{
+    $data `,` $scales `,` $global (`[` $dynamicSizes^ `]`)? attr-dict
+    `:` type($data) `,` type($scales) `to` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_QuantizeOp : MXFP_Op<"quantize"> {
+  let summary = "Quantize a matrix of floats";
+  let description = [{
+    Quantizes the `f32` or `bf16` values of `src` into the format of the
+    result type, writing the element data and the block scales to the two
+    `i8` buffers. The result is the matrix that those buffers and the global
+    scale that the operation computes make up.
+
+    Elements are rounded to nearest, ties to even, and saturate. With
+    `stochastic(%seed)` they are rounded up or down at random instead, with
+    the probability of rounding up equal to the fraction that is rounded
+    away, which makes the result unbiased; the `i64` seed selects the
+    sequence of random numbers.
+
+    ```mlir
+    %m = mxfp.quantize %src into %data, %scales
+        : memref<128x4096xf32>, memref<?xi8>, memref<?xi8>
+          to !mxfp.matrix<nvfp4, 128x4096>
+    %g = mxfp.quantize %grad into %data, %scales stochastic(%seed) : ...
+    ```
+  }];
+  let arguments = (ins MXFP_Values:$src, MXFP_Bytes:$data, MXFP_Bytes:$scales,
+                       Optional<I64>:$seed);
+  let results = (outs MXFP_Matrix:$result);
+  let assemblyFormat = [{
+    $src `into` $data `,` $scales (`stochastic` `(` $seed^ `)`)? attr-dict
+    `:` type($src) `,` type($data) `,` type($scales) `to` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DequantizeOp : MXFP_Op<"dequantize"> {
+  let summary = "Decode a matrix to floats";
+  let description = [{
+    Writes the values of the matrix to `dst` as `f32` or `bf16`.
+
+    ```mlir
+    mxfp.dequantize %m into %dst
+        : !mxfp.matrix<nvfp4, 128x4096>, memref<128x4096xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$matrix, MXFP_Values:$dst);
+  let assemblyFormat = [{
+    $matrix `into` $dst attr-dict `:` qualified(type($matrix)) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_GlobalScaleOp : MXFP_Op<"global_scale", [Pure]> {
+  let summary = "The global scale of a matrix";
+  let description = [{
+    The factor that decoding the matrix multiplies by, which is what
+    `mxfp.pack` takes; 1 for a format without a global scale that came from
+    `mxfp.quantize`.
+
+    ```mlir
+    %s = mxfp.global_scale %m : !mxfp.matrix<nvfp4, 128x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$matrix);
+  let results = (outs F32:$result);
+  let assemblyFormat = "$matrix attr-dict `:` qualified(type($matrix))";
+}
+
+def MXFP_MatmulTransposedOp : MXFP_Op<"matmul_transposed"> {
+  let summary = "Product of a matrix and the transpose of another";
+  let description = [{
+    `c = a * transpose(b)`: `c[i][j]` is the dot product of row `i` of `a`
+    and row `j` of `b`, written to a `memref` of `f32` with as many rows as
+    `a` and as many columns as `b` has rows. Both operands have their blocks
+    along the dimension that the product sums over, which is the form that
+    hardware for these formats takes. They must have the same number of
+    columns and the same block size; their element formats may differ.
+
+    The products of each block are summed, that sum is multiplied by the two
+    block scales, and the results are added in block order.
+
+    ```mlir
+    mxfp.matmul_transposed %a, %b into %c
+        : !mxfp.matrix<nvfp4, 128x4096>, !mxfp.matrix<nvfp4, 64x4096>,
+          memref<128x64xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$lhs, MXFP_Matrix:$rhs,
+                       MemRefRankOf<[F32], [2]>:$dst);
+  let assemblyFormat = [{
+    $lhs `,` $rhs `into` $dst attr-dict
+    `:` qualified(type($lhs)) `,` qualified(type($rhs)) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_DotOp : MXFP_Op<"dot"> {
+  let summary = "Dot product of two rows";
+  let description = [{
+    The dot product of a row of one matrix and a row of another, computed as
+    `mxfp.matmul_transposed` computes each of its elements.
+
+    ```mlir
+    %d = mxfp.dot %a[%i], %b[%j]
+        : !mxfp.matrix<nvfp4, 128x4096>, !mxfp.matrix<nvfp4, 64x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$lhs, Index:$lhsRow, MXFP_Matrix:$rhs,
+                       Index:$rhsRow);
+  let results = (outs F32:$result);
+  let assemblyFormat = [{
+    $lhs `[` $lhsRow `]` `,` $rhs `[` $rhsRow `]` attr-dict
+    `:` qualified(type($lhs)) `,` qualified(type($rhs))
+  }];
+  let hasVerifier = 1;
+}
+
+#endif // MLIR_DIALECT_MXFP_IR_MXFPOPS_TD
