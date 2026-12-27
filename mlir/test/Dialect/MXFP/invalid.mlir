@@ -99,6 +99,32 @@ func.func @block_sizes(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
 
 // -----
 
+func.func @block_128(%data: memref<?xi8>, %scales: memref<2xi8>, %g: f32,
+                     %c: memref<1x1xf32>) {
+  // One row of 300 elements in blocks of 128 takes 3 scales.
+  // expected-error @+1 {{scales buffer of 2 bytes is too small: '!mxfp.matrix<fp8_b128_e4m3, 1x300>' needs 3}}
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<2xi8> to !mxfp.matrix<fp8_b128_e4m3, 1x300>
+  return
+}
+
+// -----
+
+func.func @block_128_product(%data: memref<?xi8>, %scales: memref<?xi8>,
+                             %g: f32, %c: memref<1x1xf32>) {
+  %a = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<fp8_b128_e4m3, 1x256>
+  %b = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<mxfp8_e4m3, 1x256>
+  // expected-error @+1 {{operands have different block sizes: fp8_b128_e4m3 has 128 and mxfp8_e4m3 has 32}}
+  mxfp.matmul_transposed %a, %b into %c
+      : !mxfp.matrix<fp8_b128_e4m3, 1x256>, !mxfp.matrix<mxfp8_e4m3, 1x256>,
+        memref<1x1xf32>
+  return
+}
+
+// -----
+
 func.func @columns(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
                    %i: index) -> f32 {
   %a = mxfp.pack %data, %scales, %g

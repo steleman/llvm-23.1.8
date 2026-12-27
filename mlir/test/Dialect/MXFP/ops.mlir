@@ -8,12 +8,16 @@
 // CHECK-SAME: !mxfp.matrix<nvfp4, ?x?>
 // CHECK-SAME: !mxfp.matrix<fp8_e4m3, 1x1>
 // CHECK-SAME: !mxfp.matrix<fp8_e5m2, 0x7>
+// CHECK-SAME: !mxfp.matrix<fp8_b128_e4m3, 128x256>
+// CHECK-SAME: !mxfp.matrix<fp8_b128_e5m2, ?x?>
 func.func private @types(!mxfp.matrix<mxfp8_e4m3, 128x4096>,
                          !mxfp.matrix<mxfp8_e5m2, ?x64>,
                          !mxfp.matrix<mxfp4, 2x?>,
                          !mxfp.matrix<nvfp4, ?x?>,
                          !mxfp.matrix<fp8_e4m3, 1x1>,
-                         !mxfp.matrix<fp8_e5m2, 0x7>)
+                         !mxfp.matrix<fp8_e5m2, 0x7>,
+                         !mxfp.matrix<fp8_b128_e4m3, 128x256>,
+                         !mxfp.matrix<fp8_b128_e5m2, ?x?>)
 
 // CHECK-LABEL: func @quantize(
 func.func @quantize(%src: memref<4x48xf32>, %half: memref<?x?xbf16>,

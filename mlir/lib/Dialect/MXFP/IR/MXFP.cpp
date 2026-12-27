@@ -53,6 +53,9 @@ static FormatInfo getFormatInfo(Format format) {
   case Format::FP8_E4M3:
   case Format::FP8_E5M2:
     return {0, 8, true};
+  case Format::FP8_B128_E4M3:
+  case Format::FP8_B128_E5M2:
+    return {128, 8, false};
   }
   llvm_unreachable("unknown format");
 }
@@ -109,7 +112,7 @@ Type MatrixType::parse(AsmParser &parser) {
     parser.emitError(formatLoc)
         << "unknown format '" << keyword
         << "'; expected one of mxfp8_e4m3, mxfp8_e5m2, mxfp4, nvfp4, "
-           "fp8_e4m3, fp8_e5m2";
+           "fp8_e4m3, fp8_e5m2, fp8_b128_e4m3, fp8_b128_e5m2";
     return {};
   }
   SMLoc shapeLoc;

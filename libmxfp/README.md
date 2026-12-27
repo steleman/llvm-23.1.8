@@ -12,11 +12,26 @@ library only, builds with Clang or GCC.
 | `MXFP_FMT_NVFP4` | E2M1, 4 bits | 16 | E4M3 | float |
 | `MXFP_FMT_FP8_E4M3` | E4M3, 8 bits | none | none | float |
 | `MXFP_FMT_FP8_E5M2` | E5M2, 8 bits | none | none | float |
+| `MXFP_FMT_FP8_B128_E4M3` | E4M3, 8 bits | 128 | E8M0 | no |
+| `MXFP_FMT_FP8_B128_E5M2` | E5M2, 8 bits | 128 | E8M0 | no |
 
 None of these formats has scalar values: an element means nothing without
 the scale its block shares. The API therefore works on whole tensors, which
 are three separate buffers: element data, one scale byte per block, and (for
 some formats) one float for the tensor. See `include/mxfp/mxfp.h`.
+
+The last two are the "FP8 block scaling" of NVIDIA Transformer Engine with
+its default power-of-two scales, which is also what cuBLASLt takes for
+128-element blocks. Transformer Engine keeps those scales as floats, and as
+the factor that quantizing multiplies by; here they are E8M0 bytes of the
+factor that decoding multiplies by, which is the reciprocal: rounding one down
+to a power of two is rounding the other up, so the two agree.
+`mxfp_e8m0_to_f32` converts.
+
+Quantization can also share scales down the rows (`tile_rows` in
+`mxfp_quantize_options`): the "2D" scaling used for weights, 16 x 16 for
+NVFP4 and 128 x 128 for FP8 in blocks of 128. The stored form is the same,
+with the scale repeated in each row.
 
 ## Layout
 
@@ -36,6 +51,7 @@ some formats) one float for the tensor. See `include/mxfp/mxfp.h`.
 | NVFP4 scales and element quantization | Follows appendix B of "Pretraining Large Language Models with NVFP4" and the order of float operations in Transformer Engine's `core_nvfp4.cuh` |
 | MXFP8 quantization | Follows Transformer Engine's `quantize_mxfp8.cuh`; its `float_to_e8m0` was not available to check |
 | Per-tensor FP8 | Scale = largest element value / tensor maximum; not checked against Transformer Engine |
+| FP8 in blocks of 128, and scales shared down the rows | Follow the description in Transformer Engine's documentation, which was only available as a summary; not checked against its source |
 | Stochastic rounding | Unbiased, but uses its own random generator: not bit-compatible |
 | Scale layout that GPU matrix products require ("swizzled") | `mxfp_swizzle_scales` / `mxfp_unswizzle_scales`; follows the cuBLAS documentation ("1D Block Scaling Factors Layout") and the index functions in Transformer Engine's `cast/mxfp8/swizzle.cuh` and `cast/nvfp4/swizzle.cuh` |
 

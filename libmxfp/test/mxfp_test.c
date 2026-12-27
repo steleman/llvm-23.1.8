@@ -193,7 +193,7 @@ static void test_stochastic(void) {
   for (int I = 0; I < N; ++I)
     Src[I] = (I % 16 == 0) ? 6.0f : 1.2f;
   float Global;
-  mxfp_quantize_options Opt = {MXFP_ROUND_STOCHASTIC, 42};
+  mxfp_quantize_options Opt = {MXFP_ROUND_STOCHASTIC, 42, 0};
   CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, Src, 1, N, Data, Scales, &Global,
                           &Opt) == MXFP_OK,
         "quantize");
@@ -369,7 +369,7 @@ static void test_nvfp4_recipe(void) {
 
 static void test_zero_and_special(void) {
   // All formats: an all-zero tensor quantizes to zeros and decodes to zeros.
-  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F) {
+  for (int F = 0; F < MXFP_FORMAT_COUNT; ++F) {
     float Src[64] = {0}, Out[64];
     uint8_t Data[64], Scales[8];
     float Global = -1;
@@ -398,7 +398,7 @@ static void test_round_trip(void) {
   static float Src[N], Out[N];
   static uint16_t SrcBF[N], OutBF[N];
   static uint8_t Data[N], Data2[N], Scales[N], Scales2[N];
-  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F) {
+  for (int F = 0; F < MXFP_FORMAT_COUNT; ++F) {
     const mxfp_format_info *I = mxfp_get_format_info((mxfp_format)F);
     for (int K = 0; K < N; ++K) {
       SrcBF[K] = mxfp_bf16_from_f32(rnd_normal() * 3.0f);
@@ -543,6 +543,8 @@ static void test_kernels(void) {
       {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2},
       {MXFP_FMT_FP8_E5M2, MXFP_FMT_FP8_E4M3},
       {MXFP_FMT_MXFP4, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E4M3},
+      {MXFP_FMT_FP8_B128_E5M2, MXFP_FMT_FP8_B128_E4M3},
   };
   // Whole blocks, a short last block, an odd number of blocks, an odd
   // number of elements, and more blocks than are handed over at once.
@@ -681,7 +683,7 @@ static void test_rt(void) {
   static uint16_t ABF[M * K], OutBF[M * K], OutBF2[M * K];
   static uint8_t AD[M * K], AS[M * K], AD2[M * K], AS2[M * K], BD[N * K],
       BS[N * K];
-  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F)
+  for (int F = 0; F < MXFP_FORMAT_COUNT; ++F)
     for (int Stochastic = 0; Stochastic < 2; ++Stochastic) {
       for (int I = 0; I < M * K; ++I) {
         A[I] = rnd_normal();
@@ -690,7 +692,7 @@ static void test_rt(void) {
       for (int I = 0; I < N * K; ++I)
         B[I] = rnd_normal() * 4.0f;
       mxfp_quantize_options Opt = {
-          Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, 99};
+          Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, 99, 0};
       float G = 1.0f, GB = 1.0f;
       mxfp_quantize_f32((mxfp_format)F, A, M, K, AD, AS, &G, &Opt);
       float G2 = mxfp_rt_quantize_f32(F, A, M, K, AD2, AS2, Stochastic, 99);
@@ -724,7 +726,103 @@ static void test_rt(void) {
     }
 }
 
+// Blocks of 128, and scales shared down the rows.
+static void test_block128_and_tiles(void) {
+  const mxfp_format_info *I = mxfp_get_format_info(MXFP_FMT_FP8_B128_E4M3);
+  CHECK(I && I->block_size == 128 && I->scale == MXFP_SCALE_E8M0 &&
+            I->element == MXFP_ELEM_E4M3 && !I->has_global_scale,
+        "format info");
+  CHECK(mxfp_scale_count(MXFP_FMT_FP8_B128_E5M2, 300) == 3, "scale count");
+  CHECK(mxfp_data_bytes(MXFP_FMT_FP8_B128_E5M2, 300) == 300, "data bytes");
+  CHECK(mxfp_get_format_info((mxfp_format)MXFP_FORMAT_COUNT) == NULL, "count");
+
+  // One scale for 128 elements: the smallest power of two that keeps the
+  // largest of them in range.
+  enum { Rows = 40, Cols = 300, N = Rows * Cols };
+  static float Src[N], Out[N];
+  static uint8_t Data[N], Scales[Rows * 3], Scales2[Rows * 3], Data2[N];
+  for (int K = 0; K < N; ++K)
+    Src[K] = rnd_normal() * (K % Cols < 128 ? 1000.0f : 0.001f);
+  CHECK(mxfp_quantize_f32(MXFP_FMT_FP8_B128_E4M3, Src, Rows, Cols, Data, Scales,
+                          NULL, NULL) == MXFP_OK,
+        "quantize");
+  for (int R = 0; R < Rows; ++R)
+    for (int B = 0; B < 3; ++B) {
+      float AMax = 0;
+      for (int C = B * 128; C < (B + 1) * 128 && C < Cols; ++C)
+        AMax = fmaxf(AMax, fabsf(Src[R * Cols + C]));
+      CHECK(Scales[R * 3 + B] == mxfp_e8m0_from_f32(AMax * (1.0f / 448.0f)),
+            "row %d block %d scale", R, B);
+    }
+  mxfp_dequantize_f32(MXFP_FMT_FP8_B128_E4M3, Data, Scales, 0, Rows, Cols, Out);
+  for (int K = 0; K < N; ++K) {
+    float S = mxfp_e8m0_to_f32(Scales[K / Cols * 3 + K % Cols / 128]);
+    CHECK(Out[K] == mxfp_decode_element(MXFP_ELEM_E4M3, Data[K]) * S &&
+              fabsf(Out[K] - Src[K]) <= 448.0f * S / 8,
+          "element %d: %g vs %g", K, Out[K], Src[K]);
+  }
+
+  // tile_rows 1 and 0 are the default.
+  mxfp_quantize_options One = {MXFP_ROUND_NEAREST_EVEN, 0, 1};
+  mxfp_quantize_f32(MXFP_FMT_FP8_B128_E4M3, Src, Rows, Cols, Data2, Scales2,
+                    NULL, &One);
+  CHECK(!memcmp(Data, Data2, N) && !memcmp(Scales, Scales2, Rows * 3),
+        "tile_rows 1");
+
+  // Tiles of 16 rows: every block has one scale for the rows of its tile,
+  // the one that the largest magnitude in the tile gives; the last tile is
+  // short.  NVFP4, 16 x 16; and 128-element blocks with tiles of 16.
+  static const mxfp_format Formats[] = {MXFP_FMT_NVFP4, MXFP_FMT_FP8_B128_E4M3,
+                                        MXFP_FMT_FP8_E4M3};
+  for (int FI = 0; FI < 3; ++FI) {
+    mxfp_format F = Formats[FI];
+    const mxfp_format_info *FInfo = mxfp_get_format_info(F);
+    size_t Block = FInfo->block_size, NS = mxfp_scale_count(F, Cols);
+    mxfp_quantize_options Tiled = {MXFP_ROUND_NEAREST_EVEN, 0, 16};
+    float G = 1, G2 = 1;
+    static uint8_t TS[Rows * 19], US[Rows * 19];
+    CHECK(mxfp_quantize_f32(F, Src, Rows, Cols, Data, TS, &G, &Tiled) ==
+              MXFP_OK,
+          "tiled quantize");
+    mxfp_quantize_f32(F, Src, Rows, Cols, Data2, US, &G2, NULL);
+    CHECK(G == G2, "%s: the global scale does not depend on tiles",
+          FInfo->name);
+    if (!Block) { // no block scales: the option changes nothing
+      CHECK(!memcmp(Data, Data2, N), "%s: tiles ignored", FInfo->name);
+      continue;
+    }
+    int Differ = 0;
+    for (int R = 0; R < Rows; ++R)
+      for (size_t B = 0; B < NS; ++B) {
+        int R0 = R / 16 * 16;
+        float AMax = 0;
+        for (int RR = R0; RR < R0 + 16 && RR < Rows; ++RR)
+          for (size_t C = B * Block; C < (B + 1) * Block && C < Cols; ++C)
+            AMax = fmaxf(AMax, fabsf(Src[RR * Cols + C]));
+        CHECK(TS[R * NS + B] == TS[R0 * NS + B], "%s: row %d block %zu shares",
+              FInfo->name, R, B);
+        // The scale of the row of the tile that holds that maximum, when
+        // quantized on its own, is the tile's scale.
+        uint8_t Largest = 0;
+        for (int RR = R0; RR < R0 + 16 && RR < Rows; ++RR)
+          if (US[RR * NS + B] > Largest)
+            Largest = US[RR * NS + B];
+        CHECK(TS[R * NS + B] == Largest,
+              "%s: row %d block %zu: 0x%x, want 0x%x", FInfo->name, R, B,
+              TS[R * NS + B], Largest);
+        Differ += TS[R * NS + B] != US[R * NS + B];
+        (void)AMax;
+      }
+    CHECK(Differ > 0, "%s: tiles change some scales", FInfo->name);
+    // Decoding does not need to know about tiles.
+    mxfp_dequantize_f32(F, Data, TS, G, Rows, Cols, Out);
+    for (int K = 0; K < N; ++K)
+      CHECK(fabsf(Out[K]) <= 1e4f, "%s: element %d", FInfo->name, K);
+  }
+}
+
 int main(void) {
+  test_block128_and_tiles();
   test_rt();
   test_swizzle();
   test_kernels();

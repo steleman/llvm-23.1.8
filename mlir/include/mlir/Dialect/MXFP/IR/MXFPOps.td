@@ -25,11 +25,13 @@ def MXFP_Dialect : Dialect {
   let description = [{
     The `mxfp` dialect models matrices held in the block-scaled
     floating-point formats used for neural-network weights, activations and
-    gradients: MXFP8, MXFP4, NVFP4, and FP8 with a single scale per matrix.
+    gradients: MXFP8, MXFP4, NVFP4, and FP8 with a single scale per matrix
+    or with a scale per block of 128 elements.
 
     None of these formats has scalar values. An element only has a meaning
     together with the scale factor that its block of 16 or 32 elements
-    shares, and NVFP4 adds one scale for the whole matrix. The dialect
+    shares (128 for one of the FP8 forms), and NVFP4 adds one scale for the
+    whole matrix. The dialect
     therefore has no element type. Its one type, `!mxfp.matrix`, stands for
     a whole quantized matrix: its element data, its block scales and its
     global scale. The operations quantize into that form, dequantize from
@@ -64,7 +66,9 @@ def MXFP_Format : I32EnumAttr<"Format", "block-scaled format", [
   I32EnumAttrCase<"MXFP4", 2, "mxfp4">,
   I32EnumAttrCase<"NVFP4", 3, "nvfp4">,
   I32EnumAttrCase<"FP8_E4M3", 4, "fp8_e4m3">,
-  I32EnumAttrCase<"FP8_E5M2", 5, "fp8_e5m2">
+  I32EnumAttrCase<"FP8_E5M2", 5, "fp8_e5m2">,
+  I32EnumAttrCase<"FP8_B128_E4M3", 6, "fp8_b128_e4m3">,
+  I32EnumAttrCase<"FP8_B128_E5M2", 7, "fp8_b128_e5m2">
 ]> {
   let cppNamespace = "::mlir::mxfp";
   let genSpecializedAttr = 0;
@@ -83,7 +87,7 @@ def MXFP_Matrix : TypeDef<MXFP_Dialect, "Matrix"> {
     ```
     matrix-type ::= `!mxfp.matrix` `<` format `,` dim `x` dim `>`
     format ::= `mxfp8_e4m3` | `mxfp8_e5m2` | `mxfp4` | `nvfp4`
-             | `fp8_e4m3` | `fp8_e5m2`
+             | `fp8_e4m3` | `fp8_e5m2` | `fp8_b128_e4m3` | `fp8_b128_e5m2`
     dim ::= integer-literal | `?`
     ```
 
@@ -98,6 +102,8 @@ def MXFP_Matrix : TypeDef<MXFP_Dialect, "Matrix"> {
     | `nvfp4` | E2M1, 4 bits | 16 | E4M3 | yes |
     | `fp8_e4m3` | E4M3, 8 bits | none | none | yes |
     | `fp8_e5m2` | E5M2, 8 bits | none | none | yes |
+    | `fp8_b128_e4m3` | E4M3, 8 bits | 128 | E8M0 | no |
+    | `fp8_b128_e5m2` | E5M2, 8 bits | 128 | E8M0 | no |
 
     Example: `!mxfp.matrix<nvfp4, 128x?>`
   }];

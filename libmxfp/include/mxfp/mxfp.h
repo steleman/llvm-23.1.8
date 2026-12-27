@@ -69,8 +69,14 @@ typedef enum mxfp_format {
   MXFP_FMT_MXFP4 = 2,      /* blocks of 32 E2M1, E8M0 scale */
   MXFP_FMT_NVFP4 = 3,      /* blocks of 16 E2M1, E4M3 scale, global scale */
   MXFP_FMT_FP8_E4M3 = 4,   /* E4M3, global scale only */
-  MXFP_FMT_FP8_E5M2 = 5    /* E5M2, global scale only */
+  MXFP_FMT_FP8_E5M2 = 5,   /* E5M2, global scale only */
+  /* FP8 with blocks of 128 and a power-of-two scale: the "FP8 block
+     scaling" of NVIDIA Transformer Engine. */
+  MXFP_FMT_FP8_B128_E4M3 = 6, /* blocks of 128 E4M3, E8M0 scale */
+  MXFP_FMT_FP8_B128_E5M2 = 7  /* blocks of 128 E5M2, E8M0 scale */
 } mxfp_format;
+
+enum { MXFP_FORMAT_COUNT = 8 };
 
 typedef struct mxfp_format_info {
   const char *name;
@@ -88,10 +94,20 @@ typedef enum mxfp_rounding {
 } mxfp_rounding;
 
 /* Options for quantization; pass NULL for the defaults (round to nearest
-   even).  Stochastic rounding draws from a generator seeded with `seed`. */
+   even, one scale per block of a row).  Stochastic rounding draws from a
+   generator seeded with `seed`.
+
+   `tile_rows`, if above 1, makes blocks share their scale down the rows as
+   well: rows are taken in groups of that many, and a block's scale comes
+   from the largest magnitude in the same block of all the rows of the
+   group.  This is the "2D" scaling used for weights, with 16 for NVFP4 and
+   128 for FP8 in blocks of 128; it gives the same scales whether the matrix
+   or its transpose is quantized.  The result is stored as usual, with the
+   scale repeated in each row.  Formats without block scales ignore it. */
 typedef struct mxfp_quantize_options {
   mxfp_rounding rounding;
   uint64_t seed;
+  uint32_t tile_rows;
 } mxfp_quantize_options;
 
 enum {

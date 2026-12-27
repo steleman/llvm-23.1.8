@@ -34,6 +34,8 @@ static const mxfp_format_info Formats[] = {
     {"nvfp4", MXFP_ELEM_E2M1, MXFP_SCALE_E4M3, 4, 16, 1, 6.0f},
     {"fp8-e4m3", MXFP_ELEM_E4M3, MXFP_SCALE_NONE, 8, 0, 1, 448.0f},
     {"fp8-e5m2", MXFP_ELEM_E5M2, MXFP_SCALE_NONE, 8, 0, 1, 57344.0f},
+    {"fp8-b128-e4m3", MXFP_ELEM_E4M3, MXFP_SCALE_E8M0, 8, 128, 0, 448.0f},
+    {"fp8-b128-e5m2", MXFP_ELEM_E5M2, MXFP_SCALE_E8M0, 8, 128, 0, 57344.0f},
 };
 
 // The kernel set in use; see "Kernel selection" below.
@@ -321,7 +323,8 @@ static void next_piece(size_t Left, size_t Block, size_t *NB, size_t *Run) {
     *NB = 1;
     *Run = Left < MaxRun ? Left : MaxRun;
   } else if (Left >= Block) {
-    *NB = Left / Block < MaxBlocks ? Left / Block : MaxBlocks;
+    size_t Most = MaxRun / Block < MaxBlocks ? MaxRun / Block : MaxBlocks;
+    *NB = Left / Block < Most ? Left / Block : Most;
     *Run = Block;
   } else {
     *NB = 1;
@@ -402,7 +405,31 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
   float Tmp[MaxRun], AMax[MaxBlocks], Enc[MaxBlocks];
   uint8_t Codes[MaxRun], RBits[MaxRun];
 
+  // With scales shared down the rows: the largest magnitude of each block
+  // over the rows of the current group.
+  size_t Tile = Options && I->block_size ? Options->tile_rows : 0;
+  float *TileAMax = NULL;
+  if (Tile > 1 && RowScales) {
+    TileAMax = malloc(RowScales * sizeof(float));
+    if (!TileAMax)
+      return MXFP_ERR_MEMORY;
+  }
+
   for (size_t Row = 0; Row < Rows; ++Row) {
+    if (TileAMax && Row % Tile == 0) {
+      for (size_t B = 0; B < RowScales; ++B)
+        TileAMax[B] = 0.0f;
+      for (size_t R = Row; R < Rows && R < Row + Tile; ++R)
+        for (size_t Col = 0, B = 0, NB, Run; Col < Cols;
+             Col += NB * Run, B += NB) {
+          next_piece(Cols - Col, I->block_size, &NB, &Run);
+          K->amax_f32(src_run(Src, R * Cols + Col, NB * Run, Tmp), NB, Run,
+                      AMax);
+          for (size_t J = 0; J < NB; ++J)
+            if (AMax[J] > TileAMax[B + J])
+              TileAMax[B + J] = AMax[J];
+        }
+    }
     uint8_t *RowData = Data + Row * RowBytes;
     uint8_t *RowScale = Scales ? Scales + Row * RowScales : NULL;
     for (size_t Col = 0, B = 0, NB, Run; Col < Cols; Col += NB * Run, B += NB) {
@@ -413,7 +440,10 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
       // The factor that moves each block into the element range.
       switch (I->scale) {
       case MXFP_SCALE_E8M0:
-        K->amax_f32(X, NB, Run, AMax);
+        if (TileAMax)
+          memcpy(AMax, TileAMax + B, NB * sizeof(float));
+        else
+          K->amax_f32(X, NB, Run, AMax);
         for (size_t J = 0; J < NB; ++J) {
           uint8_t S = mxfp_e8m0_from_f32(AMax[J] * MaxRcp);
           RowScale[B + J] = S;
@@ -421,7 +451,10 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
         }
         break;
       case MXFP_SCALE_E4M3:
-        K->amax_f32(X, NB, Run, AMax);
+        if (TileAMax)
+          memcpy(AMax, TileAMax + B, NB * sizeof(float));
+        else
+          K->amax_f32(X, NB, Run, AMax);
         for (size_t J = 0; J < NB; ++J) {
           float Dec = AMax[J] * (GlobalEnc * MaxRcp);
           uint8_t S =
@@ -458,6 +491,7 @@ static int quantize(mxfp_format Fmt, const Source *Src, size_t Rows,
       }
     }
   }
+  free(TileAMax);
   return MXFP_OK;
 }
 
@@ -717,9 +751,12 @@ typedef struct Operand {
   float Global;
 } Operand;
 
-// Returns the block size the two operands share, or 0 if they cannot be
-// multiplied.  Operands without block scales are summed in blocks of 32, so
-// that their partial sums are exact as well.
+// Returns the number of elements whose products are summed before the block
+// scales are applied, or 0 if the operands cannot be multiplied: they must
+// have the same block size.  It is that block size, except that 8-bit
+// elements in blocks of 128, or without block scales, are summed 32 at a
+// time, so that those sums are exact or ordered the same way for all 8-bit
+// formats.
 static size_t common_block(const mxfp_tensor *A, const mxfp_tensor *B,
                            const mxfp_format_info **IA,
                            const mxfp_format_info **IB) {
@@ -731,7 +768,7 @@ static size_t common_block(const mxfp_tensor *A, const mxfp_tensor *B,
     return 0;
   if (!A->data || !B->data || ((*IA)->block_size && (!A->scales || !B->scales)))
     return 0;
-  return (*IA)->block_size ? (*IA)->block_size : 32;
+  return (*IA)->block_size == 16 ? 16 : 32;
 }
 
 // The sum of the element products of N elements starting at Col.
@@ -754,10 +791,14 @@ static double partial_sum(const Operand *A, const Operand *B, size_t Col,
   return mxfp_combine8(L);
 }
 
-// The factors that decoding the first N blocks of a row multiplies by.
-static void row_factors(const Operand *O, size_t N, double *Out) {
-  for (size_t Blk = 0; Blk < N; ++Blk)
-    Out[Blk] = (double)block_scale(O->Info, O->Scales, Blk, O->Global);
+// The factors that decoding a row multiplies by, for its first N pieces of
+// Piece elements (see common_block): a format with larger blocks repeats
+// each of its scales.
+static void row_factors(const Operand *O, size_t N, size_t Piece, double *Out) {
+  size_t Block = O->Info->block_size;
+  for (size_t P = 0; P < N; ++P)
+    Out[P] = (double)block_scale(O->Info, O->Scales,
+                                 Block ? P * Piece / Block : 0, O->Global);
 }
 
 // Each block's products are summed, that sum is multiplied by the two block
@@ -850,6 +891,7 @@ static int gemm_fp8(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
   size_t GB = B->rows < GBMax ? B->rows : GBMax;
   size_t ARowBytes = mxfp_data_bytes(A->format, Cols);
   size_t BRowBytes = mxfp_data_bytes(B->format, Cols);
+  size_t ARowScales = mxfp_scale_count(A->format, Cols);
   const mxfp_format_info *IA = mxfp_get_format_info(A->format);
   const double *TA = DecodeTableF64[IA->element];
   const double *TB = DecodeTableF64[mxfp_get_format_info(B->format)->element];
@@ -869,8 +911,9 @@ static int gemm_fp8(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
     size_t IN = A->rows - I0 < GA ? A->rows - I0 : GA;
     for (size_t I = 0; I < IN; ++I) {
       Operand OA = {IA, A->data + (I0 + I) * ARowBytes,
-                    A->scales ? A->scales + (I0 + I) * NBlk : NULL, A->global};
-      row_factors(&OA, NBlk, FA + I * NBlk);
+                    A->scales ? A->scales + (I0 + I) * ARowScales : NULL,
+                    A->global};
+      row_factors(&OA, NBlk, 32, FA + I * NBlk);
     }
     for (size_t K = 0; K < IN * B->rows; ++K)
       Acc[K] = 0.0;
@@ -924,8 +967,8 @@ int mxfp_dot(const mxfp_tensor *A, size_t ARow, const mxfp_tensor *B,
   if (!F)
     return MXFP_ERR_MEMORY;
   Operand OA = row_of(A, IA, ARow), OB = row_of(B, IB, BRow);
-  row_factors(&OA, NBlk, F);
-  row_factors(&OB, NBlk, F + NBlk);
+  row_factors(&OA, NBlk, Block, F);
+  row_factors(&OB, NBlk, Block, F + NBlk);
   *Result = dot_rows(&OA, &OB, A->cols, Block, F, F + NBlk);
   free(F);
   return MXFP_OK;
@@ -949,7 +992,7 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
   double *FA = F + B->rows * NBlk;
   for (size_t J = 0; J < B->rows; ++J) {
     Operand OB = row_of(B, IB, J);
-    row_factors(&OB, NBlk, F + J * NBlk);
+    row_factors(&OB, NBlk, Block, F + J * NBlk);
   }
 
   size_t Cols = A->cols;
@@ -962,7 +1005,7 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
 
   for (size_t I = 0; I < A->rows; ++I) {
     Operand OA = row_of(A, IA, I);
-    row_factors(&OA, NBlk, FA);
+    row_factors(&OA, NBlk, Block, FA);
     for (size_t J = 0; J < B->rows; ++J) {
       Operand OB = row_of(B, IB, J);
       C[I * B->rows + J] = dot_rows(&OA, &OB, Cols, Block, FA, F + J * NBlk);
@@ -991,7 +1034,7 @@ static float rt_quantize(int32_t Fmt, const Source *Src, size_t Rows,
                          size_t Cols, uint8_t *Data, uint8_t *Scales,
                          int32_t Stochastic, uint64_t Seed) {
   mxfp_quantize_options Options = {
-      Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, Seed};
+      Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, Seed, 0};
   float Global = 1.0f;
   rt_check(quantize((mxfp_format)Fmt, Src, Rows, Cols, Data, Scales, &Global,
                     &Options),
