@@ -76,6 +76,38 @@ registers, each giving the same bits as the library does for a row of that
 many columns. There is no quantization of a single register: a global scale
 belongs to the whole tensor.
 
+## On a GPU: `libmxfp_cuda`
+
+A separate, optional library runs the matrix product on an NVIDIA GPU with
+the block-scaled tensor-core kernels of CUTLASS. `libmxfp` itself still
+depends on nothing but the C library.
+
+```sh
+cmake -S libmxfp -B build -G Ninja -DLIBMXFP_ENABLE_CUDA=ON \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+ninja -C build check-mxfp-cuda        # needs the GPU
+```
+
+`<mxfp/mxfp_cuda.h>` has two functions: `mxfp_cuda_device_name()` and
+`mxfp_cuda_gemm_f32()`, which takes the same operands as `mxfp_gemm_f32` in
+host memory. It returns `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU
+or no kernel for the operands, without computing anything, so that the
+caller can use `mxfp_gemm_f32` instead.
+
+- Kernels: NVFP4 x NVFP4 and MXFP8 x MXFP8 with E4M3, for compute capability
+  12.x (`-arch=sm_120a`; `LIBMXFP_CUDA_ARCH` changes it). The number of
+  columns must be a multiple of 32.
+- CUTLASS 4.x must be among the CUDA toolkit's headers, or at
+  `LIBMXFP_CUTLASS_INCLUDE_DIR`.
+- The results agree with `mxfp_gemm_f32` to float rounding, not to the last
+  bit.
+- Every call copies the operands to the GPU and the result back. There is no
+  interface yet for operands that are already on the device.
+
+On an RTX PRO 4500 Blackwell a 2048 x 2048 product of rows of 4096 elements
+took about 6 ms including the copies, against about 3 s for the AVX2
+kernels on one loaded core of an i9-13900K.
+
 ## Compatibility with NVIDIA software
 
 | Aspect | Status |

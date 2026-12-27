@@ -12,6 +12,10 @@ test/gpu/run-gpu-tests.sh <path to libmxfp.a> [<cuda root> [<arch>]]
 | `gpu_conversions.cu` | Encoding to E2M1, E4M3 and E5M2 (round to nearest even, saturating), their decoding, the packing of two 4-bit elements in a byte, and the power-of-two (E8M0) scale, against the conversions of `<cuda_fp4.h>` and `<cuda_fp8.h>` run on the GPU, for about 4.5 million inputs: special values, the formats' ranges in fine steps, and random bit patterns |
 | `gpu_products.cu` | `mxfp_gemm_f32` against the block-scaled matrix product of cuBLASLt, given the same quantized bytes and the scales from `mxfp_swizzle_scales()` |
 
+A third program, `gpu_backend.cu`, tests `libmxfp_cuda` against
+`mxfp_gemm_f32`; it is built and run by `check-mxfp-cuda` when the library
+is configured with `-DLIBMXFP_ENABLE_CUDA=ON`.
+
 The product test makes the scales differ by orders of magnitude from block
 to block and from row to row, so that a scale in the wrong place is a gross
 error. The results agree to rounding, not to the last bit: tensor cores do
@@ -38,6 +42,11 @@ on 2026-12-27:
 - The test fails, as it should, when the scales are given row-major, when
   the two dimensions of the tiling are swapped, when the global scales are
   left out, or when the two elements of a byte are swapped.
+
+- `libmxfp_cuda` (CUTLASS 4.8.1): NVFP4 and MXFP8 with E4M3 from 1 x 1 x 64
+  to 2048 x 2048 x 4096 agree with `mxfp_gemm_f32` to 1.5e-06 of the sum of
+  the magnitudes of the terms; the operands that it does not support are
+  declined without touching the result.
 
 Not covered, because cuBLASLt refuses them on this GPU: MXFP8 with E5M2,
 MXFP4 (4-bit elements with power-of-two scales), and a 1 x 1 product. The

@@ -114,7 +114,9 @@ enum {
   MXFP_OK = 0,
   MXFP_ERR_FORMAT = -1,   /* unknown format */
   MXFP_ERR_ARGUMENT = -2, /* null pointer or unsupported option */
-  MXFP_ERR_MEMORY = -3    /* out of memory */
+  MXFP_ERR_MEMORY = -3,      /* out of memory */
+  MXFP_ERR_UNSUPPORTED = -4, /* not possible on this device; see mxfp_cuda.h */
+  MXFP_ERR_DEVICE = -5       /* the device reported an error */
 };
 
 /* Returns NULL for an unknown format. */

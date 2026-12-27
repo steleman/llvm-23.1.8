@@ -84,3 +84,11 @@ install(DIRECTORY include/mxfp
 if(LIBMXFP_INCLUDE_TESTS)
   add_subdirectory(test)
 endif()
+
+# The GPU library is separate, so that libmxfp itself depends on nothing but
+# the C library.
+option(LIBMXFP_ENABLE_CUDA
+  "Build libmxfp_cuda, the matrix product on an NVIDIA GPU with CUTLASS." OFF)
+if(LIBMXFP_ENABLE_CUDA)
+  add_subdirectory(cuda)
+endif()
