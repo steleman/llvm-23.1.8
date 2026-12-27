@@ -42,6 +42,13 @@ the results are the same on every processor. The bfloat16 dot-product
 instructions of AVX512-BF16, Armv8.6 and Zvfbfwma are not used: they
 accumulate in float and differ from one another in rounding.
 
+All the products here are `c = a * transpose(b)`: both operands given by
+rows, with their blocks along the dimension that is summed, which is what
+the hardware kernels take. For the ordinary `c = a * b`, quantize the second
+operand with `mxfp_quantize_transposed_f32`, which makes its blocks run down
+its columns; `mxfp_gemm_f32` with that operand then computes `a * b`.
+bfloat16 has no blocks, and `mxfp_bf16_matmul_f32` is `a * b` directly.
+
 ## Layout
 
 - 4-bit elements are packed two per byte: element `2i` in the low nibble of
@@ -145,6 +152,10 @@ use `mxfp_gemm_f32` instead.
   `LIBMXFP_CUDA_ARCH` changes it): NVFP4 with NVFP4, MXFP4 with MXFP4, and
   MXFP8 with MXFP8 where each operand has E4M3 or E5M2 elements. The number
   of columns must be a multiple of 32.
+- bfloat16 with bfloat16 (`mxfp_cuda_bf16_gemm_f32`) uses CUTLASS's general
+  tensor-core kernel, since its Blackwell builders only cover the 8-, 6- and
+  4-bit formats on this class of GPU; the number of columns must be a
+  multiple of 8.
 - FP8 with one scale per tensor and FP8 in blocks of 128 use the MXFP8
   kernels: the first is MXFP8 with every block scale one and the tensor's
   scale applied to the whole product, the second MXFP8 with each scale

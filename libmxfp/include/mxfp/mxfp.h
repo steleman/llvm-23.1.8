@@ -165,7 +165,14 @@ MXFP_API void mxfp_bf16_to_f32_n(const uint16_t *src, size_t n, float *dst);
    are taken 32 at a time, each such sum formed from eight partial sums as
    for the 8-bit formats, and the sums added in order.
 
-   mxfp_bf16_gemm_f32 returns MXFP_OK, MXFP_ERR_ARGUMENT or MXFP_ERR_MEMORY. */
+   mxfp_bf16_gemm_f32 returns MXFP_OK, MXFP_ERR_ARGUMENT or MXFP_ERR_MEMORY.
+
+   mxfp_bf16_matmul_f32 is the ordinary product c = a * b, for `a` of
+   rows x inner and `b` of inner x cols, both row-major: c is rows x cols.
+   It is the previous function applied to the transpose of `b`, which it
+   forms in working memory. */
+MXFP_API int mxfp_bf16_matmul_f32(const uint16_t *a, size_t rows, size_t inner,
+                                  const uint16_t *b, size_t cols, float *c);
 MXFP_API float mxfp_bf16_dot(const uint16_t *a, const uint16_t *b, size_t n);
 MXFP_API int mxfp_bf16_gemm_f32(const uint16_t *a, size_t arows,
                                 const uint16_t *b, size_t brows, size_t cols,
@@ -185,6 +192,33 @@ MXFP_API int mxfp_quantize_bf16(mxfp_format fmt, const uint16_t *src,
                                 size_t rows, size_t cols, uint8_t *data,
                                 uint8_t *scales, float *global,
                                 const mxfp_quantize_options *options);
+
+/* Quantizes the transpose of `src`: the result is a matrix of `cols` rows of
+   `rows` elements whose blocks run down the columns of `src`.
+
+   This is what the ordinary product c = a * b needs for its second operand.
+   A product sums over the columns of `a` and the rows of `b`, and the
+   elements that are summed must share their scales, so the blocks of `b`
+   have to run down its columns; quantized this way, b is the second operand
+   of mxfp_gemm_f32, which then computes a * b:
+
+     mxfp_quantize_f32(fmt, a, m, k, ...);              a: m rows of k
+     mxfp_quantize_transposed_f32(fmt, b, k, n, ...);   b: n rows of k
+     mxfp_gemm_f32(&ta, &tb, c);                        c = a * b, m x n
+
+   The data buffer holds cols * mxfp_data_bytes(fmt, rows) bytes and the
+   scales buffer cols * mxfp_scale_count(fmt, rows).  The options apply to
+   the transpose.  Returns as mxfp_quantize_f32, or MXFP_ERR_MEMORY. */
+MXFP_API int mxfp_quantize_transposed_f32(mxfp_format fmt, const float *src,
+                                          size_t rows, size_t cols,
+                                          uint8_t *data, uint8_t *scales,
+                                          float *global,
+                                          const mxfp_quantize_options *options);
+MXFP_API int mxfp_quantize_transposed_bf16(mxfp_format fmt,
+                                           const uint16_t *src, size_t rows,
+                                           size_t cols, uint8_t *data,
+                                           uint8_t *scales, float *global,
+                                           const mxfp_quantize_options *options);
 
 /* The reverse.  `global` is ignored by formats that do not use it. */
 MXFP_API int mxfp_dequantize_f32(mxfp_format fmt, const uint8_t *data,
@@ -274,6 +308,28 @@ MXFP_API float mxfp_rt_quantize_bf16(int32_t fmt, const uint16_t *src,
                                      size_t rows, size_t cols, uint8_t *data,
                                      uint8_t *scales, int32_t stochastic,
                                      uint64_t seed, uint64_t tile_rows);
+/* The same for the transpose of `src`, as mxfp_quantize_transposed_f32. */
+MXFP_API float mxfp_rt_quantize_transposed_f32(int32_t fmt, const float *src,
+                                               size_t rows, size_t cols,
+                                               uint8_t *data, uint8_t *scales,
+                                               int32_t stochastic,
+                                               uint64_t seed,
+                                               uint64_t tile_rows);
+MXFP_API float mxfp_rt_quantize_transposed_bf16(int32_t fmt,
+                                                const uint16_t *src,
+                                                size_t rows, size_t cols,
+                                                uint8_t *data, uint8_t *scales,
+                                                int32_t stochastic,
+                                                uint64_t seed,
+                                                uint64_t tile_rows);
+/* Products of bfloat16 matrices: mxfp_bf16_gemm_f32 and
+   mxfp_bf16_matmul_f32. */
+MXFP_API void mxfp_rt_bf16_gemm_f32(const uint16_t *a, size_t arows,
+                                    const uint16_t *b, size_t brows,
+                                    size_t cols, float *c);
+MXFP_API void mxfp_rt_bf16_matmul_f32(const uint16_t *a, size_t rows,
+                                      size_t inner, const uint16_t *b,
+                                      size_t cols, float *c);
 MXFP_API void mxfp_rt_dequantize_f32(int32_t fmt, const uint8_t *data,
                                      const uint8_t *scales, float global,
                                      size_t rows, size_t cols, float *dst);
@@ -319,6 +375,9 @@ typedef struct mxfp_rt_accelerator {
   void (*values_destroy)(void *values);
   void *(*values_quantize)(const void *values, mxfp_format fmt,
                            const mxfp_quantize_options *options, float *global);
+  /* The interface of mxfp_bf16_gemm_f32. */
+  int (*bf16_gemm)(const uint16_t *a, size_t arows, const uint16_t *b,
+                   size_t brows, size_t cols, float *c);
 } mxfp_rt_accelerator;
 
 /* The structure must stay valid while it is installed. */

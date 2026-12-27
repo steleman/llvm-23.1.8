@@ -52,6 +52,15 @@ MXFP_API const char *mxfp_cuda_device_name(void);
 MXFP_API int mxfp_cuda_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                                 float *c);
 
+/* c = a * transpose(b) for bfloat16 matrices, as mxfp_bf16_gemm_f32, on the
+   GPU, with host buffers.  The number of columns must be a multiple of 8.
+   Returns as mxfp_cuda_gemm_f32.  The tensor cores accumulate in float, so
+   the result agrees with mxfp_bf16_gemm_f32, which sums in double, to float
+   rounding. */
+MXFP_API int mxfp_cuda_bf16_gemm_f32(const uint16_t *a, size_t arows,
+                                     const uint16_t *b, size_t brows,
+                                     size_t cols, float *c);
+
 /*--- Operands that stay on the device ---------------------------------------*/
 
 /* A matrix whose element data and block scales are in device memory, so that

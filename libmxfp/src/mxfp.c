@@ -1106,6 +1106,62 @@ int mxfp_bf16_gemm_f32(const uint16_t *A, size_t ARows, const uint16_t *B,
   return MXFP_OK;
 }
 
+// The transpose of Rows x Cols elements of Size bytes, in new memory.
+static void *transposed(const void *Src, size_t Rows, size_t Cols,
+                        size_t Size) {
+  size_t Bytes = Rows * Cols * Size;
+  uint8_t *T = malloc(Bytes > 0 ? Bytes : 1);
+  if (!T)
+    return NULL;
+  const uint8_t *S = Src;
+  for (size_t R = 0; R < Rows; ++R)
+    for (size_t C = 0; C < Cols; ++C)
+      memcpy(T + (C * Rows + R) * Size, S + (R * Cols + C) * Size, Size);
+  return T;
+}
+
+int mxfp_bf16_matmul_f32(const uint16_t *A, size_t Rows, size_t Inner,
+                         const uint16_t *B, size_t Cols, float *C) {
+  if (!C || ((!A || !B) && Rows && Cols && Inner))
+    return MXFP_ERR_ARGUMENT;
+  uint16_t *BT = transposed(B, Inner, Cols, sizeof(uint16_t));
+  if (!BT)
+    return MXFP_ERR_MEMORY;
+  int Result = mxfp_bf16_gemm_f32(A, Rows, BT, Cols, Inner, C);
+  free(BT);
+  return Result;
+}
+
+int mxfp_quantize_transposed_f32(mxfp_format Fmt, const float *Src, size_t Rows,
+                                 size_t Cols, uint8_t *Data, uint8_t *Scales,
+                                 float *Global,
+                                 const mxfp_quantize_options *Options) {
+  if (!Src && Rows && Cols)
+    return MXFP_ERR_ARGUMENT;
+  float *T = transposed(Src, Rows, Cols, sizeof(float));
+  if (!T)
+    return MXFP_ERR_MEMORY;
+  int Result =
+      mxfp_quantize_f32(Fmt, T, Cols, Rows, Data, Scales, Global, Options);
+  free(T);
+  return Result;
+}
+
+int mxfp_quantize_transposed_bf16(mxfp_format Fmt, const uint16_t *Src,
+                                  size_t Rows, size_t Cols, uint8_t *Data,
+                                  uint8_t *Scales, float *Global,
+                                  const mxfp_quantize_options *Options) {
+  if (!Src && Rows && Cols)
+    return MXFP_ERR_ARGUMENT;
+  uint16_t *T = transposed(Src, Rows, Cols, sizeof(uint16_t));
+  if (!T)
+    return MXFP_ERR_MEMORY;
+  int Result =
+      mxfp_quantize_bf16(Fmt, T, Cols, Rows, Data, Scales, Global, Options);
+  free(T);
+  return Result;
+}
+
 // c = a * transpose(b) for 4-bit elements with a kernel set that multiplies
 // matrices: groups of rows of the two operands are decoded to bytes and
 // handed over a block at a time.  The block sums are integers, and they are
@@ -1299,6 +1355,34 @@ float mxfp_rt_quantize_bf16(int32_t Fmt, const uint16_t *Src, size_t Rows,
                      TileRows);
 }
 
+float mxfp_rt_quantize_transposed_f32(int32_t Fmt, const float *Src,
+                                      size_t Rows, size_t Cols, uint8_t *Data,
+                                      uint8_t *Scales, int32_t Stochastic,
+                                      uint64_t Seed, uint64_t TileRows) {
+  mxfp_quantize_options Options = {Stochastic ? MXFP_ROUND_STOCHASTIC
+                                              : MXFP_ROUND_NEAREST_EVEN,
+                                   Seed, (uint32_t)TileRows};
+  float Global = 1.0f;
+  rt_check(mxfp_quantize_transposed_f32((mxfp_format)Fmt, Src, Rows, Cols, Data,
+                                        Scales, &Global, &Options),
+           "quantize");
+  return Global;
+}
+
+float mxfp_rt_quantize_transposed_bf16(int32_t Fmt, const uint16_t *Src,
+                                       size_t Rows, size_t Cols, uint8_t *Data,
+                                       uint8_t *Scales, int32_t Stochastic,
+                                       uint64_t Seed, uint64_t TileRows) {
+  mxfp_quantize_options Options = {Stochastic ? MXFP_ROUND_STOCHASTIC
+                                              : MXFP_ROUND_NEAREST_EVEN,
+                                   Seed, (uint32_t)TileRows};
+  float Global = 1.0f;
+  rt_check(mxfp_quantize_transposed_bf16((mxfp_format)Fmt, Src, Rows, Cols,
+                                         Data, Scales, &Global, &Options),
+           "quantize");
+  return Global;
+}
+
 void mxfp_rt_dequantize_f32(int32_t Fmt, const uint8_t *Data,
                             const uint8_t *Scales, float Global, size_t Rows,
                             size_t Cols, float *Dst) {
@@ -1337,6 +1421,24 @@ void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
   if (Acc && Acc->gemm && Acc->gemm(&A, &B, C) == MXFP_OK)
     return;
   rt_check(mxfp_gemm_f32(&A, &B, C), "matrix product");
+}
+
+void mxfp_rt_bf16_gemm_f32(const uint16_t *A, size_t ARows, const uint16_t *B,
+                           size_t BRows, size_t Cols, float *C) {
+  const mxfp_rt_accelerator *Acc = accelerator();
+  if (Acc && Acc->bf16_gemm &&
+      Acc->bf16_gemm(A, ARows, B, BRows, Cols, C) == MXFP_OK)
+    return;
+  rt_check(mxfp_bf16_gemm_f32(A, ARows, B, BRows, Cols, C),
+           "bfloat16 matrix product");
+}
+
+void mxfp_rt_bf16_matmul_f32(const uint16_t *A, size_t Rows, size_t Inner,
+                             const uint16_t *B, size_t Cols, float *C) {
+  uint16_t *BT = transposed(B, Inner, Cols, sizeof(uint16_t));
+  rt_check(BT ? MXFP_OK : MXFP_ERR_MEMORY, "bfloat16 matrix product");
+  mxfp_rt_bf16_gemm_f32(A, Rows, BT, Cols, Inner, C);
+  free(BT);
 }
 
 // A matrix that may have a copy on a device.  The functions of the

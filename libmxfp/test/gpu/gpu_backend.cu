@@ -325,6 +325,61 @@ int main() {
            ok ? "ok" : "WRONG");
   }
 
+  // bfloat16 against the processor, through the library and through the
+  // runtime entry points with this library as their accelerator.
+  {
+    static const size_t bshapes[][3] = {{128, 64, 256}, {100, 37, 96},
+                                        {1, 1, 8},      {2048, 2048, 4096}};
+    for (const auto &s : bshapes) {
+      size_t M = s[0], N = s[1], K = s[2];
+      std::vector<uint16_t> a(M * K), b(N * K);
+      std::vector<float> fa(M * K), fb(N * K), want(M * N), got(M * N, -1.0f);
+      for (size_t i = 0; i < M * K; ++i) {
+        a[i] = mxfp_bf16_from_f32(rnd_normal());
+        fa[i] = mxfp_bf16_to_f32(a[i]);
+      }
+      for (size_t i = 0; i < N * K; ++i) {
+        b[i] = mxfp_bf16_from_f32(rnd_normal() * 5.0f);
+        fb[i] = mxfp_bf16_to_f32(b[i]);
+      }
+      double t0 = seconds();
+      mxfp_bf16_gemm_f32(a.data(), M, b.data(), N, K, want.data());
+      double t1 = seconds();
+      int r = mxfp_cuda_bf16_gemm_f32(a.data(), M, b.data(), N, K, got.data());
+      double t2 = seconds();
+      size_t step = M * N > 20000 ? M * N / 20000 : 1;
+      double worst = 0;
+      for (size_t x = 0; x < M * N; x += step) {
+        size_t m = x / N, n = x % N;
+        double mag = 0;
+        for (size_t k = 0; k < K; ++k)
+          mag += std::fabs((double)fa[m * K + k] * fb[n * K + k]);
+        double err = std::fabs((double)got[x] - want[x]) / (mag > 0 ? mag : 1);
+        worst = err > worst ? err : worst;
+      }
+      // The runtime entry point takes the GPU for the large one only, and
+      // then gives the GPU's bits; otherwise the processor's.
+      std::vector<float> rt(M * N);
+      mxfp_rt_bf16_gemm_f32(a.data(), M, b.data(), N, K, rt.data());
+      bool large = (double)M * N * K >= 4.0 * 1024 * 1024;
+      bool rtOk = !std::memcmp(rt.data(), large ? got.data() : want.data(),
+                               M * N * sizeof(float));
+      bool ok = r == MXFP_OK && worst < 1e-5 && rtOk;
+      failures += !ok;
+      printf("bf16 x bf16             %4zu x %4zu x %4zu  error %.2e; CPU "
+             "%.4f s, GPU %.4f s with copies  %s%s\n",
+             M, N, K, worst, t1 - t0, t2 - t1, ok ? "ok" : "WRONG",
+             rtOk ? "" : "  RUNTIME ENTRY WRONG");
+    }
+    uint16_t x[12] = {0};
+    float c = 42.0f;
+    bool declined =
+        mxfp_cuda_bf16_gemm_f32(x, 1, x, 1, 12, &c) == MXFP_ERR_UNSUPPORTED &&
+        c == 42.0f;
+    failures += !declined;
+    printf("bf16 with columns not in 8s  %s\n", declined ? "ok" : "WRONG");
+  }
+
   // What the GPU library declines, leaving the result untouched.
   struct {
     const char *what;

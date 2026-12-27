@@ -982,6 +982,7 @@ static void test_accelerator(void) {
                                           NULL,
                                           NULL,
                                           NULL,
+                                          NULL,
                                           NULL};
   mxfp_rt_set_accelerator(&Acc);
   AcceleratorResult = MXFP_ERR_UNSUPPORTED; // declines: computed here
@@ -1096,7 +1097,101 @@ static void test_bf16_products(void) {
   CHECK(mxfp_bf16_gemm_f32(X, 1, X, 1, 3, NULL) == MXFP_ERR_ARGUMENT, "null");
 }
 
+// The ordinary product a * b: for bfloat16 directly, and for the block
+// formats with the second operand quantized down its columns.
+static void test_ab_products(void) {
+  enum { M = 5, K = 96, N = 7 };
+  static float A[M * K], B[K * N], BT[N * K], C[M * N], Want[M * N];
+  static uint16_t AH[M * K], BH[K * N], BTH[N * K];
+  for (int I = 0; I < M * K; ++I) {
+    AH[I] = mxfp_bf16_from_f32(rnd_normal());
+    A[I] = mxfp_bf16_to_f32(AH[I]);
+  }
+  for (int I = 0; I < K * N; ++I) {
+    BH[I] = mxfp_bf16_from_f32(rnd_normal() * 3.0f);
+    B[I] = mxfp_bf16_to_f32(BH[I]);
+  }
+  for (int R = 0; R < K; ++R)
+    for (int Cc = 0; Cc < N; ++Cc) {
+      BT[Cc * K + R] = B[R * N + Cc];
+      BTH[Cc * K + R] = BH[R * N + Cc];
+    }
+
+  // bfloat16: a * b is a * transpose(transpose(b)), and close to the product
+  // of the values in double.
+  CHECK(mxfp_bf16_matmul_f32(AH, M, K, BH, N, C) == MXFP_OK, "bf16 matmul");
+  mxfp_bf16_gemm_f32(AH, M, BTH, N, K, Want);
+  CHECK(!memcmp(C, Want, sizeof(C)), "bf16 a * b");
+  for (int I = 0; I < M; ++I)
+    for (int J = 0; J < N; ++J) {
+      double S = 0, Mag = 0;
+      for (int X = 0; X < K; ++X) {
+        S += (double)A[I * K + X] * B[X * N + J];
+        Mag += fabs((double)A[I * K + X] * B[X * N + J]);
+      }
+      CHECK(fabs(C[I * N + J] - S) <= 1e-6 * Mag, "bf16 c[%d][%d]", I, J);
+    }
+  memset(C, 0, sizeof(C));
+  mxfp_rt_bf16_matmul_f32(AH, M, K, BH, N, C);
+  CHECK(!memcmp(C, Want, sizeof(C)), "bf16 rt matmul");
+  memset(C, 0, sizeof(C));
+  mxfp_rt_bf16_gemm_f32(AH, M, BTH, N, K, C);
+  CHECK(!memcmp(C, Want, sizeof(C)), "bf16 rt gemm");
+
+  // Block formats: quantizing the transpose is quantizing the transposed
+  // floats, from float and from bfloat16, and the product with it is a * b
+  // of the decoded operands.
+  for (int F = 0; F < MXFP_FORMAT_COUNT; ++F) {
+    const mxfp_format_info *Info = mxfp_get_format_info((mxfp_format)F);
+    static uint8_t AD[M * K], AS[M * K], BD[N * K], BS[N * K], BD2[N * K],
+        BS2[N * K];
+    static float DA[M * K], DB[N * K];
+    float AG = 1, BG = 1, BG2 = 1;
+    mxfp_quantize_options Opt = {MXFP_ROUND_NEAREST_EVEN, 0, F % 2 ? 4 : 0};
+    mxfp_quantize_f32((mxfp_format)F, A, M, K, AD, AS, &AG, NULL);
+    CHECK(mxfp_quantize_transposed_f32((mxfp_format)F, B, K, N, BD, BS, &BG,
+                                       &Opt) == MXFP_OK,
+          "%s: quantize transposed", Info->name);
+    mxfp_quantize_f32((mxfp_format)F, BT, N, K, BD2, BS2, &BG2, &Opt);
+    size_t Bytes = N * mxfp_data_bytes((mxfp_format)F, K);
+    size_t NS = N * mxfp_scale_count((mxfp_format)F, K);
+    CHECK(!memcmp(BD, BD2, Bytes) && !memcmp(BS, BS2, NS) && BG == BG2,
+          "%s: the transpose's bytes", Info->name);
+    memset(BD2, 0, Bytes);
+    mxfp_quantize_transposed_bf16((mxfp_format)F, BH, K, N, BD2, BS2, &BG2,
+                                  &Opt);
+    CHECK(!memcmp(BD, BD2, Bytes) && !memcmp(BS, BS2, NS) && BG == BG2,
+          "%s: from bfloat16", Info->name);
+    memset(BD2, 0, Bytes);
+    BG2 = mxfp_rt_quantize_transposed_f32(F, B, K, N, BD2, BS2, 0, 0,
+                                          Opt.tile_rows);
+    CHECK(!memcmp(BD, BD2, Bytes) && !memcmp(BS, BS2, NS) && BG == BG2,
+          "%s: rt", Info->name);
+
+    mxfp_tensor TA = {(mxfp_format)F, AD, AS, AG, M, K};
+    mxfp_tensor TB = {(mxfp_format)F, BD, BS, BG, N, K};
+    CHECK(mxfp_gemm_f32(&TA, &TB, C) == MXFP_OK, "%s: gemm", Info->name);
+    mxfp_dequantize_f32((mxfp_format)F, AD, AS, AG, M, K, DA);
+    mxfp_dequantize_f32((mxfp_format)F, BD, BS, BG, N, K, DB); // n rows of k
+    for (int I = 0; I < M; ++I)
+      for (int J = 0; J < N; ++J) {
+        double S = 0, Mag = 0;
+        for (int X = 0; X < K; ++X) { // decoded b[x][j] is DB[j][x]
+          S += (double)DA[I * K + X] * DB[J * K + X];
+          Mag += fabs((double)DA[I * K + X] * DB[J * K + X]);
+        }
+        CHECK(fabs(C[I * N + J] - S) <= 1e-5 * Mag + 1e-30,
+              "%s: a * b at %d, %d", Info->name, I, J);
+        // And the decoded b is close to b itself, element for element.
+        CHECK(fabsf(DB[J * K + I] - B[I * N + J]) <= 4.0f, "%s: b", Info->name);
+      }
+  }
+  CHECK(mxfp_bf16_matmul_f32(AH, M, K, BH, N, NULL) == MXFP_ERR_ARGUMENT,
+        "null");
+}
+
 int main(void) {
+  test_ab_products();
   test_bf16_products();
   test_accelerator();
   test_block128_and_tiles();

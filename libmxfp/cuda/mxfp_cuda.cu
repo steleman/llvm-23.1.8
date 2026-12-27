@@ -26,6 +26,7 @@
 #include "cutlass/detail/sm100_blockscaled_layout.hpp"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
+#include "cutlass/gemm/device/gemm.h"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
@@ -110,6 +111,46 @@ struct BlockScaledGemm {
          LayoutSFB},
         {{Alpha, 0.0f}, D, StrideD, D, StrideD}};
 
+    Gemm Op;
+    if (Op.can_implement(Arguments) != cutlass::Status::kSuccess)
+      return MXFP_ERR_UNSUPPORTED;
+    void *Workspace = nullptr;
+    size_t WorkspaceBytes = Gemm::get_workspace_size(Arguments);
+    if (WorkspaceBytes && cudaMalloc(&Workspace, WorkspaceBytes) != cudaSuccess)
+      return MXFP_ERR_MEMORY;
+    int Result = MXFP_OK;
+    if (Op.initialize(Arguments, Workspace) != cutlass::Status::kSuccess ||
+        Op.run() != cutlass::Status::kSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess)
+      Result = MXFP_ERR_DEVICE;
+    cudaFree(Workspace);
+    return Result;
+  }
+};
+
+/// The product of bfloat16 matrices, with CUTLASS's general tensor-core
+/// kernel: the Blackwell builders of CUTLASS only cover the 8-, 6- and
+/// 4-bit formats on this class of GPU.  The tile sizes are given because
+/// the default configuration for these types asks for more shared memory
+/// than such a GPU has.
+struct Bf16Gemm {
+  using Element = cutlass::bfloat16_t;
+  using Gemm = cutlass::gemm::device::Gemm<
+      Element, cutlass::layout::RowMajor, Element, cutlass::layout::ColumnMajor,
+      float, cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp,
+      cutlass::arch::Sm80, cutlass::gemm::GemmShape<128, 128, 32>,
+      cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<16, 8, 16>,
+      cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3>;
+
+  /// All pointers are device memory.  Returns an MXFP_ status.
+  static int run(int M, int N, int K, const void *A, const void *B, float *D) {
+    typename Gemm::Arguments Arguments{{M, N, K},
+                                       {static_cast<const Element *>(A), K},
+                                       {static_cast<const Element *>(B), K},
+                                       {D, N},
+                                       {D, N},
+                                       {1.0f, 0.0f}};
     Gemm Op;
     if (Op.can_implement(Arguments) != cutlass::Status::kSuccess)
       return MXFP_ERR_UNSUPPORTED;
@@ -680,6 +721,53 @@ static int acceleratedGemm(const mxfp_tensor *A, const mxfp_tensor *B,
   return Result;
 }
 
+extern "C" int mxfp_cuda_bf16_gemm_f32(const uint16_t *A, size_t ARows,
+                                       const uint16_t *B, size_t BRows,
+                                       size_t Cols, float *C) {
+  if (!A || !B || !C)
+    return MXFP_ERR_ARGUMENT;
+  if (!device().Usable || !ARows || !BRows || !Cols || Cols % 8 != 0 ||
+      ARows > INT32_MAX || BRows > INT32_MAX - 4 || Cols > INT32_MAX)
+    return MXFP_ERR_UNSUPPORTED;
+  // As for the block formats: rows of zeros make the number of rows of b a
+  // multiple of four, and the columns that they produce are not copied back.
+  size_t NPadded = padRows(BRows), RowBytes = Cols * sizeof(uint16_t);
+  DeviceBuffer DA, DB, DD;
+  if (!DA.upload(A, ARows * RowBytes) || !DB.alloc(NPadded * RowBytes) ||
+      !DD.alloc(ARows * NPadded * sizeof(float)))
+    return MXFP_ERR_MEMORY;
+  if (cudaMemset(DB.Ptr, 0, NPadded * RowBytes) != cudaSuccess ||
+      cudaMemcpy(DB.Ptr, B, BRows * RowBytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  int Result = Bf16Gemm::run((int)ARows, (int)NPadded, (int)Cols, DA.Ptr,
+                             DB.Ptr, static_cast<float *>(DD.Ptr));
+  if (Result != MXFP_OK)
+    return Result;
+  if (cudaMemcpy2D(C, BRows * sizeof(float), DD.Ptr, NPadded * sizeof(float),
+                   BRows * sizeof(float), ARows, cudaMemcpyDeviceToHost) !=
+      cudaSuccess)
+    return MXFP_ERR_DEVICE;
+  return MXFP_OK;
+}
+
+// The accelerator's bfloat16 product: as for the block formats, only what
+// is large enough to be worth the copies.
+static int acceleratedBf16Gemm(const uint16_t *A, size_t ARows,
+                               const uint16_t *B, size_t BRows, size_t Cols,
+                               float *C) {
+  const double Threshold = 4.0 * 1024 * 1024;
+  if ((double)ARows * (double)BRows * (double)Cols < Threshold)
+    return MXFP_ERR_UNSUPPORTED;
+  int Result = mxfp_cuda_bf16_gemm_f32(A, ARows, B, BRows, Cols, C);
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (Verbose)
+    fprintf(stderr, "libmxfp_cuda: %zu x %zu x %zu product of bfloat16: %s\n",
+            ARows, BRows, Cols,
+            Result == MXFP_OK ? device().Name : "left to the processor");
+  return Result;
+}
+
 // Matrices that stay on the device, for mxfp_rt_matrix_to_device.
 static void *acceleratedCreate(const mxfp_tensor *Host) {
   mxfp_cuda_matrix *Matrix = nullptr;
@@ -718,7 +806,8 @@ static const mxfp_rt_accelerator CudaAccelerator = {
     acceleratedGemm,           acceleratedCreate,
     acceleratedDestroy,        acceleratedMatrixGemm,
     acceleratedValuesGemm,     acceleratedValuesDownload,
-    acceleratedValuesDestroy,  acceleratedValuesQuantize};
+    acceleratedValuesDestroy,  acceleratedValuesQuantize,
+    acceleratedBf16Gemm};
 
 // Loading the library is enough: nothing has to be compiled for it.
 __attribute__((constructor)) static void installAccelerator() {
