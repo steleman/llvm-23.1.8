@@ -11509,13 +11509,24 @@ SDValue AArch64TargetLowering::LowerELFTLSDescCallSeq(SDValue SymAddr,
         ChainAndGlue(changeStreamingMode(DAG, DL, /*Enable=*/false, Chain, Glue,
                                          getSMToggleCondition(TLSCallAttrs)));
 
-  unsigned Opcode =
-      DAG.getMachineFunction().getInfo<AArch64FunctionInfo>()->hasELFSignedGOT()
-          ? AArch64ISD::TLSDESC_AUTH_CALLSEQ
-          : AArch64ISD::TLSDESC_CALLSEQ;
-  SDValue Ops[] = {Chain, SymAddr, Glue};
-  std::tie(Chain, Glue) = ChainAndGlue(DAG.getNode(
-      Opcode, DL, NodeTys, Glue ? ArrayRef(Ops) : ArrayRef(Ops).drop_back()));
+  if (Subtarget->isLargePIC()) {
+    // ADRP cannot be relied on to reach the descriptor. Address it by its
+    // offset from the GOT base instead; the GOT base is an operand so that it
+    // is shared with the other GOT accesses of the function.
+    SDValue Ops[] = {Chain, getGOTBaseLargePIC(DL, DAG), SymAddr, Glue};
+    std::tie(Chain, Glue) = ChainAndGlue(
+        DAG.getNode(AArch64ISD::TLSDESC_LARGE_CALLSEQ, DL, NodeTys,
+                    Glue ? ArrayRef(Ops) : ArrayRef(Ops).drop_back()));
+  } else {
+    unsigned Opcode = DAG.getMachineFunction()
+                              .getInfo<AArch64FunctionInfo>()
+                              ->hasELFSignedGOT()
+                          ? AArch64ISD::TLSDESC_AUTH_CALLSEQ
+                          : AArch64ISD::TLSDESC_CALLSEQ;
+    SDValue Ops[] = {Chain, SymAddr, Glue};
+    std::tie(Chain, Glue) = ChainAndGlue(DAG.getNode(
+        Opcode, DL, NodeTys, Glue ? ArrayRef(Ops) : ArrayRef(Ops).drop_back()));
+  }
 
   if (TLSCallAttrs.requiresLazySave())
     std::tie(Chain, Glue) = ChainAndGlue(DAG.getNode(
@@ -11548,17 +11559,19 @@ AArch64TargetLowering::LowerELFGlobalTLSAddress(SDValue Op,
   }
 
   // Local-exec needs no help: its TPREL sequence is already PC-independent and
-  // does not use ADRP. The large PIC code model additionally supports
-  // initial-exec, via the MOVZ/MOVK form of GOTTPREL indexed off the GOT base.
-  // The dynamic models still need TLSDESC, whose only sequence is ADRP-based.
-  bool ModelSupported =
-      Model == TLSModel::LocalExec ||
-      (Subtarget->isLargePIC() && Model == TLSModel::InitialExec);
+  // does not use ADRP. The large PIC code model supports the other models
+  // too, with sequences that address the GOT entry or the TLS descriptor by
+  // its offset from the GOT base: the MOVZ/MOVK form of GOTTPREL for
+  // initial-exec, and the MOVZ/MOVK form of TLSDESC for the dynamic models
+  // (see LowerELFTLSDescCallSeq). Without a GOT base, i.e. in the
+  // position-dependent large model, only local-exec is supported.
+  bool ModelSupported = Model == TLSModel::LocalExec ||
+                        (Subtarget->isLargePIC() && !MFI->hasELFSignedGOT());
   if (getTargetMachine().getCodeModel() == CodeModel::Large && !ModelSupported)
     DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
         DAG.getMachineFunction().getFunction(),
-        "the large code model only supports local-exec TLS, and initial-exec "
-        "when building position-independent code",
+        "the large code model only supports local-exec TLS, and the other "
+        "TLS models when building position-independent code",
         SDLoc(Op).getDebugLoc()));
   // Different choices can be made for the maximum size of the TLS area for a
   // module. For the small address model, the default TLS size is 16MiB and the

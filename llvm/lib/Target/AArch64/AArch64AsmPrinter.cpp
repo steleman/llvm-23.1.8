@@ -3689,6 +3689,78 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
     return;
   }
+  case AArch64::TLSDESC_LARGE_CALLSEQ: {
+    /// lower this to:
+    ///    movz  x0, #:tlsdesc_off_g1:var
+    ///    movk  x0, #:tlsdesc_off_g0_nc:var
+    ///    .tlsdescldr var
+    ///    ldr   x1, [gotbase, x0]
+    ///    .tlsdescadd var
+    ///    add   x0, gotbase, x0
+    ///    .tlsdesccall var
+    ///    blr   x1
+    ///    (TPIDR_EL0 offset now in x0)
+    /// Linkers optimize the sequence by rewriting the marked instructions,
+    /// so the registers x0 and x1 and the order are fixed.
+    MCRegister GOTBase = MI->getOperand(0).getReg();
+    const MachineOperand &MO_Sym = MI->getOperand(1);
+    MachineOperand MO_G1(MO_Sym), MO_G0(MO_Sym);
+    MCOperand Sym, SymG1, SymG0;
+    MO_G1.setTargetFlags(AArch64II::MO_TLS | AArch64II::MO_G1);
+    MO_G0.setTargetFlags(AArch64II::MO_TLS | AArch64II::MO_G0 |
+                         AArch64II::MO_NC);
+    MCInstLowering.lowerOperand(MO_Sym, Sym);
+    MCInstLowering.lowerOperand(MO_G1, SymG1);
+    MCInstLowering.lowerOperand(MO_G0, SymG0);
+
+    // The GOT offset is built in x0 and the resolver is loaded into x1, so
+    // the GOT base must be in neither.
+    if (GOTBase == AArch64::X0 || GOTBase == AArch64::X1) {
+      EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ORRXrs)
+                                       .addReg(AArch64::X16)
+                                       .addReg(AArch64::XZR)
+                                       .addReg(GOTBase)
+                                       .addImm(0));
+      GOTBase = AArch64::X16;
+    }
+
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::MOVZXi)
+                                     .addReg(AArch64::X0)
+                                     .addOperand(SymG1)
+                                     .addImm(16));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::MOVKXi)
+                                     .addReg(AArch64::X0)
+                                     .addReg(AArch64::X0)
+                                     .addOperand(SymG0)
+                                     .addImm(0));
+
+    // The markers expand to no code. Each requests a relocation on the
+    // instruction that follows it.
+    auto EmitMarker = [&](unsigned Opcode) {
+      EmitToStreamer(*OutStreamer, MCInstBuilder(Opcode).addOperand(Sym));
+#ifndef NDEBUG
+      --InstsEmitted; // no code emitted
+#endif
+    };
+
+    EmitMarker(AArch64::TLSDESCLDR);
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXroX)
+                                     .addReg(AArch64::X1)
+                                     .addReg(GOTBase)
+                                     .addReg(AArch64::X0)
+                                     .addImm(0)
+                                     .addImm(0));
+    EmitMarker(AArch64::TLSDESCADD);
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::ADDXrs)
+                                     .addReg(AArch64::X0)
+                                     .addReg(GOTBase)
+                                     .addReg(AArch64::X0)
+                                     .addImm(0));
+    EmitMarker(AArch64::TLSDESCCALL);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(AArch64::BLR).addReg(AArch64::X1));
+    return;
+  }
   case AArch64::TLSDESC_CALLSEQ: {
     /// lower this to:
     ///    adrp  x0, :tlsdesc:var

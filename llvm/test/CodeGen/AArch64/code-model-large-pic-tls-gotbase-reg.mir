@@ -1,0 +1,72 @@
+# RUN: llc -mtriple=aarch64-linux-gnu -code-model=large -relocation-model=pic \
+# RUN:   -start-after=aarch64-expand-pseudo -o - %s | FileCheck %s
+
+# The TLS descriptor call sequence of the large position-independent code model
+# builds the GOT offset in x0 and loads the resolver into x1, because linkers
+# optimize the sequence by rewriting those instructions. If the GOT base was
+# allocated to x0 or x1 it is copied to x16 first. Any other register is used
+# as it is.
+
+--- |
+  @gd = external thread_local global i32
+  define void @gotbase_in_x0() { ret void }
+  define void @gotbase_in_x1() { ret void }
+  define void @gotbase_in_x8() { ret void }
+...
+---
+name:            gotbase_in_x0
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $x0, $lr
+    ; CHECK-LABEL: gotbase_in_x0:
+    ; CHECK:      mov x16, x0
+    ; CHECK-NEXT: movz x0, #:tlsdesc_off_g1:gd
+    ; CHECK-NEXT: movk x0, #:tlsdesc_off_g0_nc:gd
+    ; CHECK-NEXT: .tlsdescldr gd
+    ; CHECK-NEXT: ldr x1, [x16, x0]
+    ; CHECK-NEXT: .tlsdescadd gd
+    ; CHECK-NEXT: add x0, x16, x0
+    ; CHECK-NEXT: .tlsdesccall gd
+    ; CHECK-NEXT: blr x1
+    TLSDESC_LARGE_CALLSEQ killed $x0, target-flags(aarch64-tls) @gd, implicit-def dead $lr, implicit-def $x0, implicit-def dead $x1, implicit-def dead $x16, implicit-def dead $nzcv
+    RET undef $lr, implicit $x0
+...
+---
+name:            gotbase_in_x1
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $x1, $lr
+    ; CHECK-LABEL: gotbase_in_x1:
+    ; CHECK:      mov x16, x1
+    ; CHECK-NEXT: movz x0, #:tlsdesc_off_g1:gd
+    ; CHECK-NEXT: movk x0, #:tlsdesc_off_g0_nc:gd
+    ; CHECK-NEXT: .tlsdescldr gd
+    ; CHECK-NEXT: ldr x1, [x16, x0]
+    ; CHECK-NEXT: .tlsdescadd gd
+    ; CHECK-NEXT: add x0, x16, x0
+    ; CHECK-NEXT: .tlsdesccall gd
+    ; CHECK-NEXT: blr x1
+    TLSDESC_LARGE_CALLSEQ killed $x1, target-flags(aarch64-tls) @gd, implicit-def dead $lr, implicit-def $x0, implicit-def dead $x1, implicit-def dead $x16, implicit-def dead $nzcv
+    RET undef $lr, implicit $x0
+...
+---
+name:            gotbase_in_x8
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $x8, $lr
+    ; CHECK-LABEL: gotbase_in_x8:
+    ; CHECK-NOT:  x16
+    ; CHECK:      movz x0, #:tlsdesc_off_g1:gd
+    ; CHECK-NEXT: movk x0, #:tlsdesc_off_g0_nc:gd
+    ; CHECK-NEXT: .tlsdescldr gd
+    ; CHECK-NEXT: ldr x1, [x8, x0]
+    ; CHECK-NEXT: .tlsdescadd gd
+    ; CHECK-NEXT: add x0, x8, x0
+    ; CHECK-NEXT: .tlsdesccall gd
+    ; CHECK-NEXT: blr x1
+    TLSDESC_LARGE_CALLSEQ $x8, target-flags(aarch64-tls) @gd, implicit-def dead $lr, implicit-def $x0, implicit-def dead $x1, implicit-def dead $x16, implicit-def dead $nzcv
+    RET undef $lr, implicit $x0
+...

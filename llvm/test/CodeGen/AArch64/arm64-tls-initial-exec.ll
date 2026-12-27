@@ -5,7 +5,7 @@
 ; FIXME: We currently error for the large code model
 ; RUN: not llc -mtriple=arm64-none-linux-gnu -verify-machineinstrs -show-mc-encoding -code-model=large < %s 2>&1 | FileCheck %s --check-prefix=CHECK-LARGE
 
-; CHECK-LARGE: error: {{.*}}the large code model only supports local-exec TLS, and initial-exec when building position-independent code
+; CHECK-LARGE: error: {{.*}}the large code model only supports local-exec TLS, and the other TLS models when building position-independent code
 
 @initial_exec_var = external thread_local(initialexec) global i32
 

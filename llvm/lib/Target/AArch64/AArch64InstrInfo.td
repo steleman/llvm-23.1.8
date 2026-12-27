@@ -555,6 +555,12 @@ def SDT_AArch64stnp : SDTypeProfile<0, 3, [SDTCisVT<0, v2i64>, SDTCisSameAs<0, 1
 def SDT_AArch64TLSDescCallSeq : SDTypeProfile<0,1,
                                           [SDTCisPtrTy<0>]>;
 
+// The same for the large position-independent code model, where the
+// descriptor is addressed by its offset from the GOT base: the GOT base and
+// the variable.
+def SDT_AArch64TLSDescLargeCallSeq : SDTypeProfile<0, 2,
+                                          [SDTCisPtrTy<0>, SDTCisPtrTy<1>]>;
+
 def SDT_AArch64WrapperLarge : SDTypeProfile<1, 4,
                                         [SDTCisVT<0, i64>, SDTCisVT<1, i32>,
                                          SDTCisSameAs<1, 2>, SDTCisSameAs<1, 3>,
@@ -1073,6 +1079,11 @@ def AArch64tlsdesc_callseq : SDNode<"AArch64ISD::TLSDESC_CALLSEQ",
 def AArch64tlsdesc_auth_callseq : SDNode<"AArch64ISD::TLSDESC_AUTH_CALLSEQ",
                                     SDT_AArch64TLSDescCallSeq,
                                     [SDNPOutGlue, SDNPOptInGlue, SDNPHasChain, SDNPVariadic]>;
+
+def AArch64tlsdesc_large_callseq
+    : SDNode<"AArch64ISD::TLSDESC_LARGE_CALLSEQ",
+             SDT_AArch64TLSDescLargeCallSeq,
+             [SDNPOutGlue, SDNPOptInGlue, SDNPHasChain, SDNPVariadic]>;
 
 def AArch64WrapperLarge : SDNode<"AArch64ISD::WrapperLarge",
                                  SDT_AArch64WrapperLarge>;
@@ -3792,6 +3803,33 @@ def TLSDESC_AUTH_CALLSEQ
       Sched<[WriteI, WriteLD, WriteI, WriteBrReg]>;
 def : Pat<(AArch64tlsdesc_callseq texternalsym:$sym),
           (TLSDESC_CALLSEQ texternalsym:$sym)>;
+
+// The TLS descriptor call sequence of the large position-independent code
+// model. ADRP cannot be relied on to reach the descriptor, so it is addressed
+// by its offset from the GOT base, which is an input:
+//
+//     movz x0, #:tlsdesc_off_g1:sym
+//     movk x0, #:tlsdesc_off_g0_nc:sym
+//     .tlsdescldr sym
+//     ldr  x1, [$gotbase, x0]
+//     .tlsdescadd sym
+//     add  x0, $gotbase, x0
+//     .tlsdesccall sym
+//     blr  x1
+//
+// Linkers optimize this sequence to initial-exec or local-exec by rewriting
+// the marked instructions, which fixes x0 and x1. If $gotbase is allocated to
+// x0 or x1 it is first copied to x16, hence the X16 def and the worst-case
+// size of 6 instructions.
+let isCall = 1, Defs = [NZCV, LR, X0, X1, X16], hasSideEffects = 1, Size = 24,
+    isCodeGenOnly = 1 in
+def TLSDESC_LARGE_CALLSEQ
+    : Pseudo<(outs), (ins GPR64:$gotbase, i64imm:$sym),
+             [(AArch64tlsdesc_large_callseq GPR64:$gotbase,
+                                            tglobaltlsaddr:$sym)]>,
+      Sched<[WriteI, WriteLD, WriteI, WriteBrReg]>;
+def : Pat<(AArch64tlsdesc_large_callseq GPR64:$gotbase, texternalsym:$sym),
+          (TLSDESC_LARGE_CALLSEQ GPR64:$gotbase, texternalsym:$sym)>;
 def : Pat<(AArch64tlsdesc_auth_callseq texternalsym:$sym),
           (TLSDESC_AUTH_CALLSEQ texternalsym:$sym)>;
 

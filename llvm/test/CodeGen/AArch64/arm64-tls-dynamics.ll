@@ -8,10 +8,12 @@
 ; RUN: llc -mtriple=arm64-none-linux-gnu -relocation-model=pic -filetype=obj < %s | llvm-objdump -r - | FileCheck --check-prefix=CHECK-NOLD-RELOC %s
 ; FIXME: We currently produce "small" code for the tiny model
 ; RUN: llc -mtriple=arm64-none-linux-gnu -relocation-model=pic -aarch64-elf-ldtls-generation=1 -code-model=tiny -verify-machineinstrs < %s | FileCheck %s
-; FIXME: We currently error for the large code model
-; RUN: not llc -mtriple=arm64-none-linux-gnu -relocation-model=pic -aarch64-elf-ldtls-generation=1 -code-model=large -verify-machineinstrs < %s 2>&1 | FileCheck %s --check-prefix=CHECK-LARGE
+; The position-dependent large code model has no GOT base to address a TLS
+; descriptor from, so it only supports local-exec. The position-independent
+; one is tested in code-model-large-pic-tls.ll.
+; RUN: not llc -mtriple=arm64-none-linux-gnu -relocation-model=static -aarch64-elf-ldtls-generation=1 -code-model=large -verify-machineinstrs < %s 2>&1 | FileCheck %s --check-prefix=CHECK-LARGE
 
-; CHECK-LARGE: error: {{.*}}the large code model only supports local-exec TLS, and initial-exec when building position-independent code
+; CHECK-LARGE: error: {{.*}}the large code model only supports local-exec TLS, and the other TLS models when building position-independent code
 
 @general_dynamic_var = external thread_local global i32
 

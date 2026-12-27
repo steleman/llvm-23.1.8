@@ -66,9 +66,12 @@ struct LDTLSCleanup : public MachineFunctionPass {
          ++I) {
       switch (I->getOpcode()) {
       case AArch64::TLSDESC_CALLSEQ:
-        // Make sure it's a local dynamic access.
-        if (!I->getOperand(0).isSymbol() ||
-            strcmp(I->getOperand(0).getSymbolName(), "_TLS_MODULE_BASE_"))
+      case AArch64::TLSDESC_LARGE_CALLSEQ: {
+        // Make sure it's a local dynamic access. The large code model's
+        // sequence takes the GOT base before the symbol.
+        const MachineOperand &Sym = I->getOperand(
+            I->getOpcode() == AArch64::TLSDESC_LARGE_CALLSEQ ? 1 : 0);
+        if (!Sym.isSymbol() || strcmp(Sym.getSymbolName(), "_TLS_MODULE_BASE_"))
           break;
 
         if (TLSBaseAddrReg)
@@ -77,6 +80,7 @@ struct LDTLSCleanup : public MachineFunctionPass {
           I = setRegister(*I, &TLSBaseAddrReg);
         Changed = true;
         break;
+      }
       default:
         break;
       }
