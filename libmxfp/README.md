@@ -33,6 +33,15 @@ Quantization can also share scales down the rows (`tile_rows` in
 NVFP4 and 128 x 128 for FP8 in blocks of 128. The stored form is the same,
 with the scale repeated in each row.
 
+bfloat16 is an ordinary scalar type, so besides the conversions there are
+plain products of bfloat16 data: `mxfp_bf16_dot` and `mxfp_bf16_gemm_f32`
+(`c = a * transpose(b)`, float result). Products of two bfloat16 values are
+exact in a double, the sum is taken in double in a fixed order and rounded
+to float once, and the vector kernels of the 8-bit formats do the work, so
+the results are the same on every processor. The bfloat16 dot-product
+instructions of AVX512-BF16, Armv8.6 and Zvfbfwma are not used: they
+accumulate in float and differ from one another in rounding.
+
 ## Layout
 
 - 4-bit elements are packed two per byte: element `2i` in the low nibble of

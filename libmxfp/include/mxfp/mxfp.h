@@ -148,6 +148,29 @@ MXFP_API float mxfp_bf16_to_f32(uint16_t x);
 MXFP_API void mxfp_bf16_from_f32_n(const float *src, size_t n, uint16_t *dst);
 MXFP_API void mxfp_bf16_to_f32_n(const uint16_t *src, size_t n, float *dst);
 
+/* Products of bfloat16 vectors and matrices, with a float result.
+
+   mxfp_bf16_dot is the dot product of two vectors of `n` elements.
+   mxfp_bf16_gemm_f32 is c = a * transpose(b) for `a` of arows x cols and `b`
+   of brows x cols, both row-major: c is arows x brows floats, and c[i][j]
+   the dot product of row i of a and row j of b, with the bits that
+   mxfp_bf16_dot gives.
+
+   The product of two bfloat16 values is exact in a double, and the sum is
+   taken in double and rounded to float once, so the result is at least as
+   accurate as accumulating in float, which is what the bfloat16 dot-product
+   instructions of processors do.  Those instructions are not used: they
+   differ from one another in how they round, and the results here are the
+   same on every processor.  The order of the additions is fixed: elements
+   are taken 32 at a time, each such sum formed from eight partial sums as
+   for the 8-bit formats, and the sums added in order.
+
+   mxfp_bf16_gemm_f32 returns MXFP_OK, MXFP_ERR_ARGUMENT or MXFP_ERR_MEMORY. */
+MXFP_API float mxfp_bf16_dot(const uint16_t *a, const uint16_t *b, size_t n);
+MXFP_API int mxfp_bf16_gemm_f32(const uint16_t *a, size_t arows,
+                                const uint16_t *b, size_t brows, size_t cols,
+                                float *c);
+
 /*--- Quantization -----------------------------------------------------------*/
 
 /* Quantize the matrix `src` (rows x cols, row-major) into `data`, `scales`

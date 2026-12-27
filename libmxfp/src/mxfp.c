@@ -1030,6 +1030,82 @@ static Operand row_of(const mxfp_tensor *T, const mxfp_format_info *I,
   return O;
 }
 
+//--- bfloat16 ---------------------------------------------------------------//
+
+// bfloat16 to double: exact.
+static void bf16_decode(const uint16_t *X, size_t N, double *Out) {
+  for (size_t I = 0; I < N; ++I)
+    Out[I] = (double)f32_from_bits((uint32_t)X[I] << 16);
+}
+
+float mxfp_bf16_dot(const uint16_t *A, const uint16_t *B, size_t N) {
+  enum { Blocks = 16, Piece = Blocks * 32 };
+  const mxfp_kernels *K = kernels();
+  double DA[Piece], DB[Piece], Sums[Blocks], Sum = 0.0;
+  for (size_t First = 0; First < N; First += Piece) {
+    size_t Run = N - First < Piece ? N - First : Piece;
+    bf16_decode(A + First, Run, DA);
+    bf16_decode(B + First, Run, DB);
+    size_t Full = Run / 32;
+    K->f64_block_sums(DA, DB, Full, Sums);
+    for (size_t Blk = 0; Blk < Full; ++Blk)
+      Sum += Sums[Blk];
+    if (Full * 32 < Run) // the last, short group
+      Sum += block_sum8(DA + Full * 32, DB + Full * 32, Run - Full * 32);
+  }
+  return (float)Sum;
+}
+
+// Rows are decoded once, a group of rows and a range of columns at a time,
+// as in gemm_fp8, and with the same running sums: the bits are those of
+// mxfp_bf16_dot.
+int mxfp_bf16_gemm_f32(const uint16_t *A, size_t ARows, const uint16_t *B,
+                       size_t BRows, size_t Cols, float *C) {
+  enum { W = 256, GAMax = 64, GBMax = 8 };
+  if (!C || ((!A || !B) && ARows && BRows && Cols))
+    return MXFP_ERR_ARGUMENT;
+  if (!ARows || !BRows)
+    return MXFP_OK;
+  size_t GA = ARows < GAMax ? ARows : GAMax;
+  size_t GB = BRows < GBMax ? BRows : GBMax;
+  double *D = malloc((GA + GB) * W * sizeof(double));
+  double *Acc = malloc(GA * BRows * sizeof(double));
+  if (!D || !Acc) {
+    free(D);
+    free(Acc);
+    return MXFP_ERR_MEMORY;
+  }
+  double *DA = D, *DB = D + GA * W;
+  double Ones[W / 32 + 1]; // no scales: every group of 32 counts once
+  for (size_t I = 0; I < W / 32 + 1; ++I)
+    Ones[I] = 1.0;
+
+  for (size_t I0 = 0; I0 < ARows; I0 += GA) {
+    size_t IN = ARows - I0 < GA ? ARows - I0 : GA;
+    for (size_t X = 0; X < IN * BRows; ++X)
+      Acc[X] = 0.0;
+    for (size_t C0 = 0; C0 < Cols; C0 += W) {
+      size_t CN = Cols - C0 < W ? Cols - C0 : W;
+      for (size_t I = 0; I < IN; ++I)
+        bf16_decode(A + (I0 + I) * Cols + C0, CN, DA + I * W);
+      for (size_t J0 = 0; J0 < BRows; J0 += GB) {
+        size_t JN = BRows - J0 < GB ? BRows - J0 : GB;
+        for (size_t J = 0; J < JN; ++J)
+          bf16_decode(B + (J0 + J) * Cols + C0, CN, DB + J * W);
+        for (size_t I = 0; I < IN; ++I)
+          for (size_t J = 0; J < JN; ++J)
+            dot_decoded(DA + I * W, DB + J * W, CN, Ones, Ones,
+                        &Acc[I * BRows + J0 + J]);
+      }
+    }
+    for (size_t X = 0; X < IN * BRows; ++X)
+      C[I0 * BRows + X] = (float)Acc[X];
+  }
+  free(D);
+  free(Acc);
+  return MXFP_OK;
+}
+
 // c = a * transpose(b) for 4-bit elements with a kernel set that multiplies
 // matrices: groups of rows of the two operands are decoded to bytes and
 // handed over a block at a time.  The block sums are integers, and they are

@@ -1022,7 +1022,82 @@ static void test_accelerator(void) {
   CHECK(DeviceMatrices == 0, "released");
 }
 
+// bfloat16 products against the definition written out: products in double,
+// eight partial sums for every 32 elements, those sums added in order.
+static float bf16_dot_definition(const uint16_t *A, const uint16_t *B,
+                                 size_t N) {
+  double Sum = 0;
+  for (size_t First = 0; First < N; First += 32) {
+    double L[8] = {0};
+    for (size_t I = First; I < First + 32 && I < N; ++I)
+      L[(I - First) & 7] +=
+          (double)mxfp_bf16_to_f32(A[I]) * (double)mxfp_bf16_to_f32(B[I]);
+    Sum += ((L[0] + L[4]) + (L[2] + L[6])) + ((L[1] + L[5]) + (L[3] + L[7]));
+  }
+  return (float)Sum;
+}
+
+static void test_bf16_products(void) {
+  enum { M = 70, N = 11, MaxK = 1000 };
+  static uint16_t A[M * MaxK], B[N * MaxK];
+  static float C[M * N], CRef[M * N];
+  static const size_t Cols[] = {0,   1,   7,   31,  32,  33,  64,
+                                255, 256, 257, 512, 513, 1000};
+  for (size_t CI = 0; CI < sizeof(Cols) / sizeof(Cols[0]); ++CI) {
+    size_t K = Cols[CI];
+    // Ordinary values with a wide spread of magnitudes, and in every other
+    // case any bit pattern: infinities, NaNs, subnormals, and products that
+    // would overflow or vanish in a float.
+    for (size_t I = 0; I < M * K; ++I)
+      A[I] = CI % 2 ? (uint16_t)rnd()
+                    : mxfp_bf16_from_f32(rnd_normal() *
+                                         ldexpf(1.0f, (int)(rnd() % 40) - 20));
+    for (size_t I = 0; I < N * K; ++I)
+      B[I] = CI % 2 ? (uint16_t)rnd()
+                    : mxfp_bf16_from_f32(rnd_normal() *
+                                         ldexpf(1.0f, (int)(rnd() % 40) - 20));
+    for (size_t KS = 0; mxfp_kernel_available(KS); ++KS) {
+      CHECK(mxfp_select_kernel(mxfp_kernel_available(KS)) == MXFP_OK, "select");
+      memset(C, 0x55, sizeof(C));
+      CHECK(mxfp_bf16_gemm_f32(A, M, B, N, K, C) == MXFP_OK, "bf16 gemm");
+      for (int I = 0; I < M; ++I)
+        for (int J = 0; J < N; ++J) {
+          float Want = bf16_dot_definition(A + I * K, B + J * K, K);
+          float Dot = mxfp_bf16_dot(A + I * K, B + J * K, K);
+          float Got = C[I * N + J];
+          CHECK(bits_of(Dot) == bits_of(Want) || (isnan(Dot) && isnan(Want)),
+                "%s: bf16 dot of %zu: %a, want %a", mxfp_kernel_available(KS),
+                K, Dot, Want);
+          CHECK(bits_of(Got) == bits_of(Want) || (isnan(Got) && isnan(Want)),
+                "%s: bf16 gemm of %zu, c[%d][%d]: %a, want %a",
+                mxfp_kernel_available(KS), K, I, J, Got, Want);
+        }
+      if (KS == 0)
+        memcpy(CRef, C, sizeof(C));
+    }
+    mxfp_select_kernel(NULL);
+  }
+
+  // Exactly representable: (1 + 2^-7)^2 summed 3 times, and a product that
+  // overflows a float but not the double that holds it before it is added
+  // to its opposite.
+  uint16_t X[3], Big[2], Opp[2];
+  for (int I = 0; I < 3; ++I)
+    X[I] = mxfp_bf16_from_f32(1.0f + ldexpf(1.0f, -7));
+  CHECK(mxfp_bf16_dot(X, X, 3) ==
+            3.0f * (1.0f + ldexpf(1.0f, -6) + ldexpf(1.0f, -14)),
+        "exact bf16 dot");
+  Big[0] = Big[1] = mxfp_bf16_from_f32(1e30f);
+  Opp[0] = mxfp_bf16_from_f32(1e30f);
+  Opp[1] = mxfp_bf16_from_f32(-1e30f);
+  CHECK(mxfp_bf16_dot(Big, Opp, 2) == 0.0f, "no overflow in between");
+  CHECK(mxfp_bf16_dot(Big, Big, 2) == INFINITY, "overflow of the result");
+  CHECK(mxfp_bf16_gemm_f32(NULL, 0, NULL, 0, 5, C) == MXFP_OK, "empty");
+  CHECK(mxfp_bf16_gemm_f32(X, 1, X, 1, 3, NULL) == MXFP_ERR_ARGUMENT, "null");
+}
+
 int main(void) {
+  test_bf16_products();
   test_accelerator();
   test_block128_and_tiles();
   test_rt();
