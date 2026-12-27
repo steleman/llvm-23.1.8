@@ -89,7 +89,12 @@ belongs to the whole tensor.
 | Stochastic rounding | Unbiased, but uses its own random generator: not bit-compatible |
 | Scale layout that GPU matrix products require ("swizzled") | `mxfp_swizzle_scales` / `mxfp_unswizzle_scales`; follows the cuBLAS documentation ("1D Block Scaling Factors Layout") and the index functions in Transformer Engine's `cast/mxfp8/swizzle.cuh` and `cast/nvfp4/swizzle.cuh` |
 
-Nothing here has been compared against the output of a GPU.
+The element encodings and the products of NVFP4 and of MXFP8 with E4M3 have
+been compared with a GPU (an RTX PRO 4500 Blackwell): the conversions agree
+exactly, and the products through cuBLASLt, from the same bytes and the
+tiled scales, agree to float rounding. `test/gpu/README.md` has the method
+and the results. What a GPU cannot settle is which scales quantization
+chooses; that still rests on the paper and on Transformer Engine's source.
 
 Products sum each block's element products first and multiply that sum by
 the two block scales. Results can differ from a GPU in the last bits, since
