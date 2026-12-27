@@ -331,11 +331,95 @@ static __device__ inline uint8_t encodeElement(float X, float Factor,
                                                          : __NV_E5M2);
 }
 
+/// The same with stochastic rounding: mxfp_encode_element's own steps, since
+/// they define which way an element goes for given random bits.  RBits are
+/// the eight random bits of this element.
+static __device__ inline uint8_t encodeStochastic(float X, float Factor,
+                                                  int Element, uint32_t RBits) {
+  // Exponent bits, mantissa bits, bias, largest finite code, NaN code.
+  const int ExpBits = Element == MXFP_ELEM_E2M1   ? 2
+                      : Element == MXFP_ELEM_E4M3 ? 4
+                                                  : 5;
+  const int MantBits = Element == MXFP_ELEM_E2M1   ? 1
+                       : Element == MXFP_ELEM_E4M3 ? 3
+                                                   : 2;
+  const int Bias = Element == MXFP_ELEM_E2M1   ? 1
+                   : Element == MXFP_ELEM_E4M3 ? 7
+                                               : 15;
+  const uint32_t MaxCode = Element == MXFP_ELEM_E2M1   ? 0x7
+                           : Element == MXFP_ELEM_E4M3 ? 0x7e
+                                                       : 0x7b;
+  const uint32_t NaNCode = Element == MXFP_ELEM_E2M1   ? 0
+                           : Element == MXFP_ELEM_E4M3 ? 0x7f
+                                                       : 0x7e;
+  float V = X * Factor;
+  uint32_t SignBit = 1u << (ExpBits + MantBits);
+  uint32_t Bits = __float_as_uint(V);
+  uint32_t Abs = Bits & 0x7fffffffu;
+  if (Abs > 0x7f800000u) // NaN: the sign of the element, see encodeElement
+    return (uint8_t)(NaNCode ? ((signbit(X) ? SignBit : 0) | NaNCode)
+                             : MaxCode);
+  uint32_t Sign = (Bits >> 31) ? SignBit : 0;
+  if (Abs == 0)
+    return (uint8_t)Sign;
+  if (Abs == 0x7f800000u)
+    return (uint8_t)(Sign | MaxCode);
+  int EMin = 1 - Bias;
+  int Exp = (int)(Abs >> 23) - 127;
+  if (Exp < EMin)
+    Exp = EMin;
+  if (Exp > 64)
+    return (uint8_t)(Sign | MaxCode);
+  // The significand in units of the last place; exact.
+  double Q = scalbn((double)__uint_as_float(Abs), MantBits - Exp);
+  uint32_t N = (uint32_t)Q;
+  double Frac = Q - (double)N;
+  if ((uint32_t)(Frac * 256.0) + RBits >= 256u)
+    ++N;
+  uint32_t Implicit = 1u << MantBits;
+  if (N == 2 * Implicit) {
+    N = Implicit;
+    ++Exp;
+  }
+  uint32_t Code = N < Implicit
+                      ? N
+                      : (((uint32_t)(Exp + Bias) << MantBits) | (N - Implicit));
+  if (Code > MaxCode)
+    Code = MaxCode;
+  return (uint8_t)(Sign | Code);
+}
+
+/// The random bits of element Index for a seed: libmxfp draws one byte for
+/// each element in order from the 64-bit outputs of a counter-based
+/// generator, low byte first, so they can be computed for any element.
+static __device__ inline uint32_t randomBits(uint64_t Seed, size_t Index) {
+  uint64_t Z = Seed + (uint64_t)(Index / 8 + 1) * 0x9e3779b97f4a7c15ull;
+  Z = (Z ^ (Z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  Z = (Z ^ (Z >> 27)) * 0x94d049bb133111ebull;
+  Z ^= Z >> 31;
+  return (uint32_t)(Z >> (8 * (Index % 8))) & 0xff;
+}
+
+static __device__ inline uint8_t encodeAt(const float *XRow,
+                                          const float *FRow, size_t Row,
+                                          size_t Col, size_t Cols, int Block,
+                                          int Element, int Stochastic,
+                                          uint64_t Seed) {
+  float X = XRow[Col], Factor = FRow[Col / Block];
+  if (!Stochastic)
+    return encodeElement(X, Factor, Element);
+  return encodeStochastic(X, Factor, Element,
+                          randomBits(Seed, Row * Cols + Col));
+}
+
 /// One byte of element data per thread: an 8-bit element, or two 4-bit ones
 /// with the first in the low four bits.
-static __global__ void encodeKernel(const float *X, const float *Factors, size_t Cols,
-                             int Block, size_t BlocksPerRow, size_t RowBytes,
-                             size_t NBytes, int Element, uint8_t *Out) {
+static __global__ void encodeKernel(const float *X, const float *Factors,
+                                    size_t Cols, int Block,
+                                    size_t BlocksPerRow, size_t RowBytes,
+                                    size_t NBytes, int Element,
+                                    int Stochastic, uint64_t Seed,
+                                    uint8_t *Out) {
   size_t I = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (I >= NBytes)
     return;
@@ -343,23 +427,32 @@ static __global__ void encodeKernel(const float *X, const float *Factors, size_t
   const float *XRow = X + Row * Cols;
   const float *FRow = Factors + Row * BlocksPerRow;
   if (Element != MXFP_ELEM_E2M1) {
-    Out[I] = encodeElement(XRow[Byte], FRow[Byte / Block], Element);
+    Out[I] = encodeAt(XRow, FRow, Row, Byte, Cols, Block, Element, Stochastic,
+                      Seed);
     return;
   }
   size_t Col = 2 * Byte; // the number of columns is even
-  uint8_t Lo = encodeElement(XRow[Col], FRow[Col / Block], Element);
-  uint8_t Hi = encodeElement(XRow[Col + 1], FRow[(Col + 1) / Block], Element);
+  uint8_t Lo = encodeAt(XRow, FRow, Row, Col, Cols, Block, Element,
+                        Stochastic, Seed);
+  uint8_t Hi = encodeAt(XRow, FRow, Row, Col + 1, Cols, Block, Element,
+                        Stochastic, Seed);
   Out[I] = (uint8_t)(Lo | (Hi << 4));
 }
 
 static unsigned gridFor(size_t N) { return (unsigned)((N + 255) / 256); }
 
-extern "C" int mxfp_cuda_quantize_f32_device(mxfp_format Format,
-                                             const float *Values, size_t Rows,
-                                             size_t Cols,
-                                             mxfp_cuda_matrix **Out) {
+extern "C" int
+mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
+                              size_t Rows, size_t Cols,
+                              const mxfp_quantize_options *Options,
+                              mxfp_cuda_matrix **Out) {
   if (!Values || !Out)
     return MXFP_ERR_ARGUMENT;
+  mxfp_rounding Rounding =
+      Options ? Options->rounding : MXFP_ROUND_NEAREST_EVEN;
+  if (Rounding != MXFP_ROUND_NEAREST_EVEN && Rounding != MXFP_ROUND_STOCHASTIC)
+    return MXFP_ERR_ARGUMENT;
+  size_t Tile = Options ? Options->tile_rows : 0;
   if (int Status = checkShape(Format, Rows, Cols))
     return Status;
   const mxfp_format_info *I = mxfp_get_format_info(Format);
@@ -384,6 +477,20 @@ extern "C" int mxfp_cuda_quantize_f32_device(mxfp_format Format,
   for (float A : AMax)
     if (A > TensorAMax)
       TensorAMax = A;
+  // Scales shared down the rows: every block takes the largest magnitude of
+  // its group of rows.  The magnitudes are here anyway.
+  if (Tile > 1)
+    for (size_t R0 = 0; R0 < Rows; R0 += Tile) {
+      size_t RN = Rows - R0 < Tile ? Rows - R0 : Tile;
+      for (size_t B = 0; B < BlocksPerRow; ++B) {
+        float Max = 0.0f;
+        for (size_t R = R0; R < R0 + RN; ++R)
+          if (AMax[R * BlocksPerRow + B] > Max)
+            Max = AMax[R * BlocksPerRow + B];
+        for (size_t R = R0; R < R0 + RN; ++R)
+          AMax[R * BlocksPerRow + B] = Max;
+      }
+    }
   std::vector<uint8_t> Scales(NBlocks);
   if (int Status =
           mxfp_scales_from_amax(Format, AMax.data(), NBlocks, TensorAMax,
@@ -401,6 +508,7 @@ extern "C" int mxfp_cuda_quantize_f32_device(mxfp_format Format,
   encodeKernel<<<gridFor(Rows * RowBytes), 256>>>(
       Values, static_cast<const float *>(DFactors.Ptr), Cols, (int)Block,
       BlocksPerRow, RowBytes, Rows * RowBytes, (int)I->element,
+      Rounding == MXFP_ROUND_STOCHASTIC, Options ? Options->seed : 0,
       static_cast<uint8_t *>(DData.Ptr));
   if (cudaDeviceSynchronize() != cudaSuccess)
     return MXFP_ERR_DEVICE;
@@ -478,10 +586,11 @@ static void acceleratedValuesDestroy(void *Values) {
 }
 
 static void *acceleratedValuesQuantize(const void *Values, mxfp_format Format,
+                                       const mxfp_quantize_options *Options,
                                        float *Global) {
   auto *V = static_cast<const CudaValues *>(Values);
   mxfp_cuda_matrix *Matrix = nullptr;
-  if (mxfp_cuda_quantize_f32_device(Format, V->Ptr, V->Rows, V->Cols,
+  if (mxfp_cuda_quantize_f32_device(Format, V->Ptr, V->Rows, V->Cols, Options,
                                     &Matrix) != MXFP_OK)
     return nullptr;
   *Global = Matrix->Global;

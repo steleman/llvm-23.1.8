@@ -293,7 +293,8 @@ void Lowering::define(QuantizeOp op) {
       b, loc, isBF16 ? "mxfp_rt_quantize_bf16" : "mxfp_rt_quantize_f32",
       b.getF32Type(),
       {formatOf(b, loc, op.getResult()), toPointer(b, loc, op.getSrc()), p.rows,
-       p.cols, p.data, p.scales, constI32(b, loc, op.getSeed() ? 1 : 0), seed});
+       p.cols, p.data, p.scales, constI32(b, loc, op.getSeed() ? 1 : 0), seed,
+       constI64(b, loc, op.getTileRows().value_or(0))});
   parts[op.getResult()] = p;
   replaced.push_back(op);
 }
@@ -355,11 +356,14 @@ void Lowering::define(DeviceQuantizeOp op) {
   Value values = handleOf(op.getValues());
   OpBuilder b(op);
   Location loc = op.getLoc();
+  Value seed = op.getSeed() ? op.getSeed() : constI64(b, loc, 0);
   handles[op.getResult()] = callRuntime(
       b, loc, "mxfp_rt_values_quantize", LLVM::LLVMPointerType::get(ctx()),
       {values,
        constI32(b, loc,
-                static_cast<int32_t>(op.getResult().getType().getFormat()))});
+                static_cast<int32_t>(op.getResult().getType().getFormat())),
+       constI32(b, loc, op.getSeed() ? 1 : 0), seed,
+       constI64(b, loc, op.getTileRows().value_or(0))});
   replaced.push_back(op);
 }
 

@@ -256,8 +256,19 @@ LogicalResult PackOp::verify() {
   return verifyBufferSizes(*this, matrix, getData(), getScales());
 }
 
+/// The number of rows that share a scale, if given, is at least one.
+static LogicalResult verifyTileRows(Operation *op,
+                                    std::optional<uint64_t> tileRows) {
+  if (tileRows && static_cast<int64_t>(*tileRows) < 1)
+    return op->emitOpError() << "tile_rows must be at least 1 but is "
+                             << static_cast<int64_t>(*tileRows);
+  return success();
+}
+
 LogicalResult QuantizeOp::verify() {
   MatrixType matrix = getResult().getType();
+  if (failed(verifyTileRows(*this, getTileRows())))
+    return failure();
   if (failed(verifyContiguous(*this, getSrc(), "the source")) ||
       failed(verifySameShape(*this, matrix, getSrc(), "the source")))
     return failure();
@@ -326,6 +337,8 @@ LogicalResult DeviceMatmulTransposedKeepOp::verify() {
 }
 
 LogicalResult DeviceQuantizeOp::verify() {
+  if (failed(verifyTileRows(*this, getTileRows())))
+    return failure();
   DeviceValuesType values = getValues().getType();
   MatrixType matrix = getResult().getType().getHostType();
   if (!compatible(values.getRows(), matrix.getRows()) ||

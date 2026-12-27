@@ -1194,9 +1194,10 @@ static void rt_check(int Result, const char *What) {
 
 static float rt_quantize(int32_t Fmt, const Source *Src, size_t Rows,
                          size_t Cols, uint8_t *Data, uint8_t *Scales,
-                         int32_t Stochastic, uint64_t Seed) {
-  mxfp_quantize_options Options = {
-      Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, Seed, 0};
+                         int32_t Stochastic, uint64_t Seed, uint64_t TileRows) {
+  mxfp_quantize_options Options = {Stochastic ? MXFP_ROUND_STOCHASTIC
+                                              : MXFP_ROUND_NEAREST_EVEN,
+                                   Seed, (uint32_t)TileRows};
   float Global = 1.0f;
   rt_check(quantize((mxfp_format)Fmt, Src, Rows, Cols, Data, Scales, &Global,
                     &Options),
@@ -1206,16 +1207,20 @@ static float rt_quantize(int32_t Fmt, const Source *Src, size_t Rows,
 
 float mxfp_rt_quantize_f32(int32_t Fmt, const float *Src, size_t Rows,
                            size_t Cols, uint8_t *Data, uint8_t *Scales,
-                           int32_t Stochastic, uint64_t Seed) {
+                           int32_t Stochastic, uint64_t Seed,
+                           uint64_t TileRows) {
   Source S = {Src, NULL};
-  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed);
+  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed,
+                     TileRows);
 }
 
 float mxfp_rt_quantize_bf16(int32_t Fmt, const uint16_t *Src, size_t Rows,
                             size_t Cols, uint8_t *Data, uint8_t *Scales,
-                            int32_t Stochastic, uint64_t Seed) {
+                            int32_t Stochastic, uint64_t Seed,
+                            uint64_t TileRows) {
   Source S = {NULL, Src};
-  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed);
+  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed,
+                     TileRows);
 }
 
 void mxfp_rt_dequantize_f32(int32_t Fmt, const uint8_t *Data,
@@ -1371,7 +1376,12 @@ void mxfp_rt_values_release(void *Values) {
   free(V);
 }
 
-void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt) {
+void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt,
+                              int32_t Stochastic, uint64_t Seed,
+                              uint64_t TileRows) {
+  mxfp_quantize_options Options = {Stochastic ? MXFP_ROUND_STOCHASTIC
+                                              : MXFP_ROUND_NEAREST_EVEN,
+                                   Seed, (uint32_t)TileRows};
   const RtValues *V = Values;
   const mxfp_format_info *I = mxfp_get_format_info((mxfp_format)Fmt);
   rt_check(V ? MXFP_OK : MXFP_ERR_ARGUMENT, "quantizing on a device");
@@ -1385,8 +1395,8 @@ void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt) {
   // On the device, if the values are there and it can.
   if (V->Device && V->Owner->values_quantize && V->Owner->matrix_destroy &&
       V->Owner->matrix_gemm) {
-    M->Device =
-        V->Owner->values_quantize(V->Device, M->Host.format, &M->Host.global);
+    M->Device = V->Owner->values_quantize(V->Device, M->Host.format, &Options,
+                                          &M->Host.global);
     if (M->Device)
       return M;
   }
@@ -1403,7 +1413,7 @@ void *mxfp_rt_values_quantize(const void *Values, int32_t Fmt) {
                             "quantizing");
   rt_check(mxfp_quantize_f32(M->Host.format, Floats, V->Rows, V->Cols,
                              M->OwnedData, M->OwnedScales, &M->Host.global,
-                             NULL),
+                             &Options),
            "quantizing");
   if (Floats != V->Host)
     free(Floats);

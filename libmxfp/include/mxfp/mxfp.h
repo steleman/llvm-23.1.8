@@ -238,16 +238,19 @@ MXFP_API int mxfp_unswizzle_scales(const uint8_t *swizzled, size_t rows,
    dialect lowers to these).  They cannot report an error: on one, they print
    a message and call abort().  `fmt` is an mxfp_format.
 
-   mxfp_rt_quantize_* return the global scale (1 for a format without one)
-   and round stochastically, with `seed`, if `stochastic` is nonzero.
+   mxfp_rt_quantize_* return the global scale (1 for a format without one),
+   round stochastically, with `seed`, if `stochastic` is nonzero, and share
+   scales down `tile_rows` rows if that is above 1 (see
+   mxfp_quantize_options).
    mxfp_rt_dot is the product of row `arow` of a and row `brow` of b. */
 MXFP_API float mxfp_rt_quantize_f32(int32_t fmt, const float *src, size_t rows,
                                     size_t cols, uint8_t *data, uint8_t *scales,
-                                    int32_t stochastic, uint64_t seed);
+                                    int32_t stochastic, uint64_t seed,
+                                    uint64_t tile_rows);
 MXFP_API float mxfp_rt_quantize_bf16(int32_t fmt, const uint16_t *src,
                                      size_t rows, size_t cols, uint8_t *data,
                                      uint8_t *scales, int32_t stochastic,
-                                     uint64_t seed);
+                                     uint64_t seed, uint64_t tile_rows);
 MXFP_API void mxfp_rt_dequantize_f32(int32_t fmt, const uint8_t *data,
                                      const uint8_t *scales, float global,
                                      size_t rows, size_t cols, float *dst);
@@ -291,7 +294,8 @@ typedef struct mxfp_rt_accelerator {
   void *(*values_gemm)(const void *a, const void *b);
   int (*values_download)(const void *values, float *dst);
   void (*values_destroy)(void *values);
-  void *(*values_quantize)(const void *values, mxfp_format fmt, float *global);
+  void *(*values_quantize)(const void *values, mxfp_format fmt,
+                           const mxfp_quantize_options *options, float *global);
 } mxfp_rt_accelerator;
 
 /* The structure must stay valid while it is installed. */
@@ -324,17 +328,19 @@ MXFP_API void mxfp_rt_device_gemm_f32(const void *a, const void *b, float *c);
    there.  mxfp_rt_values_to_host copies them to host memory, and
    mxfp_rt_values_release frees the handle.
 
-   mxfp_rt_values_quantize quantizes such a result to a format, to nearest
-   even, and returns a matrix handle as mxfp_rt_matrix_to_device does, to be
-   released with mxfp_rt_matrix_release.  With an accelerator that can, this
-   happens on the device, so that the result of one product becomes an
-   operand of the next without leaving it; the bytes are the ones that
-   mxfp_quantize_f32 produces.  Otherwise it happens here, in buffers that
-   belong to the handle. */
+   mxfp_rt_values_quantize quantizes such a result to a format, with the
+   options of mxfp_rt_quantize_f32, and returns a matrix handle as
+   mxfp_rt_matrix_to_device does, to be released with mxfp_rt_matrix_release.
+   With an accelerator that can, this happens on the device, so that the result
+   of one product becomes an operand of the next without leaving it; the bytes
+   are the ones that mxfp_quantize_f32 produces.  Otherwise it happens here, in
+   buffers that belong to the handle. */
 MXFP_API void *mxfp_rt_device_gemm(const void *a, const void *b);
 MXFP_API void mxfp_rt_values_to_host(const void *values, float *dst);
 MXFP_API void mxfp_rt_values_release(void *values);
-MXFP_API void *mxfp_rt_values_quantize(const void *values, int32_t fmt);
+MXFP_API void *mxfp_rt_values_quantize(const void *values, int32_t fmt,
+                                       int32_t stochastic, uint64_t seed,
+                                       uint64_t tile_rows);
 
 /*--- Kernels ----------------------------------------------------------------*/
 

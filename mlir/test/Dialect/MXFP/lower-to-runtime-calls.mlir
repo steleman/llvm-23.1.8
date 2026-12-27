@@ -3,8 +3,8 @@
 // RUN:   | FileCheck %s --implicit-check-not=mxfp. --implicit-check-not='!mxfp'
 
 // The runtime functions are declared once each.
-// CHECK-DAG: func.func private @mxfp_rt_quantize_f32(i32, !llvm.ptr, i64, i64, !llvm.ptr, !llvm.ptr, i32, i64) -> f32
-// CHECK-DAG: func.func private @mxfp_rt_quantize_bf16(i32, !llvm.ptr, i64, i64, !llvm.ptr, !llvm.ptr, i32, i64) -> f32
+// CHECK-DAG: func.func private @mxfp_rt_quantize_f32(i32, !llvm.ptr, i64, i64, !llvm.ptr, !llvm.ptr, i32, i64, i64) -> f32
+// CHECK-DAG: func.func private @mxfp_rt_quantize_bf16(i32, !llvm.ptr, i64, i64, !llvm.ptr, !llvm.ptr, i32, i64, i64) -> f32
 // CHECK-DAG: func.func private @mxfp_rt_dequantize_f32(i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, !llvm.ptr)
 // CHECK-DAG: func.func private @mxfp_rt_dequantize_bf16(i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, !llvm.ptr)
 // CHECK-DAG: func.func private @mxfp_rt_gemm_f32(i32, !llvm.ptr, !llvm.ptr, f32, i64, i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, !llvm.ptr)
@@ -30,7 +30,7 @@
 // CHECK-DAG:   %[[FMT:.*]] = arith.constant 3 : i32
 // CHECK-DAG:   %[[NEAREST:.*]] = arith.constant 0 : i32
 // CHECK-DAG:   %[[SEED:.*]] = arith.constant 0 : i64
-// CHECK:       %[[GLOBAL:.*]] = call @mxfp_rt_quantize_f32(%[[FMT]], %[[SRCP]], %[[ROWS]], %[[COLS]], %[[DATAP]], %[[SCALESP]], %[[NEAREST]], %[[SEED]])
+// CHECK:       %[[GLOBAL:.*]] = call @mxfp_rt_quantize_f32(%[[FMT]], %[[SRCP]], %[[ROWS]], %[[COLS]], %[[DATAP]], %[[SCALESP]], %[[NEAREST]], %[[SEED]], %{{.*}})
 // CHECK:       %[[DSTI:.*]] = memref.extract_aligned_pointer_as_index %[[DST]]
 // CHECK:       %[[DST64:.*]] = arith.index_cast %[[DSTI]] : index to i64
 // CHECK:       %[[DSTP:.*]] = llvm.inttoptr %[[DST64]] : i64 to !llvm.ptr
@@ -58,7 +58,7 @@ func.func @quantize(%src: memref<4x48xf32>, %data: memref<?xi8>,
 // CHECK-DAG:   %[[D1:.*]] = memref.dim %[[SRC]], %[[C1]]
 // CHECK-DAG:   %[[COLS:.*]] = arith.index_cast %[[D1]] : index to i64
 // CHECK-DAG:   %[[ONE:.*]] = arith.constant 1 : i32
-// CHECK:       %[[GLOBAL:.*]] = call @mxfp_rt_quantize_bf16(%{{.*}}, %{{.*}}, %[[ROWS]], %[[COLS]], %{{.*}}, %{{.*}}, %{{.*}}, %[[SEED]])
+// CHECK:       %[[GLOBAL:.*]] = call @mxfp_rt_quantize_bf16(%{{.*}}, %{{.*}}, %[[ROWS]], %[[COLS]], %{{.*}}, %{{.*}}, %{{.*}}, %[[SEED]], %{{.*}})
 // CHECK:       call @mxfp_rt_dequantize_bf16(%{{.*}}, %{{.*}}, %{{.*}}, %[[GLOBAL]], %[[ROWS]], %[[COLS]], %{{.*}})
 func.func @quantize_dynamic(%src: memref<?x?xbf16>, %data: memref<?xi8>,
                             %scales: memref<?xi8>, %seed: i64,
@@ -217,8 +217,7 @@ func.func @device_caller(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
 // CHECK-LABEL: func.func @chain(
 // CHECK-SAME:    %[[X:.*]]: !llvm.ptr, %[[W:.*]]: !llvm.ptr, %[[C:.*]]: memref<8x64xf32>) -> !llvm.ptr
 // CHECK:       %[[R:.*]] = call @mxfp_rt_device_gemm(%[[X]], %[[W]]) : (!llvm.ptr, !llvm.ptr) -> !llvm.ptr
-// CHECK:       %[[FMT:.*]] = arith.constant 3 : i32
-// CHECK:       %[[H:.*]] = call @mxfp_rt_values_quantize(%[[R]], %[[FMT]]) : (!llvm.ptr, i32) -> !llvm.ptr
+// CHECK:       %[[H:.*]] = call @mxfp_rt_values_quantize(%[[R]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (!llvm.ptr, i32, i32, i64, i64) -> !llvm.ptr
 // CHECK:       call @mxfp_rt_values_release(%[[R]])
 // CHECK:       %[[R2:.*]] = call @mxfp_rt_device_gemm(%[[H]], %[[W]])
 // CHECK:       call @mxfp_rt_matrix_release(%[[H]])
@@ -239,4 +238,28 @@ func.func @chain(%x: !mxfp.device_matrix<nvfp4, 8x64>,
   mxfp.release %h : !mxfp.device_matrix<nvfp4, 8x64>
   mxfp.from_device %r2 into %c : !mxfp.device_values<8x64>, memref<8x64xf32>
   return %r2 : !mxfp.device_values<8x64>
+}
+
+// The options of quantization: 1 and the seed for stochastic rounding, and
+// the number of rows that share a scale.
+
+// CHECK-LABEL: func.func @options(
+// CHECK-SAME:    %{{.*}}: memref<32x64xf32>, %{{.*}}: memref<?xi8>, %{{.*}}: memref<?xi8>, %[[SEED:.*]]: i64, %[[V:.*]]: !llvm.ptr) -> !llvm.ptr
+// CHECK-DAG:   %[[ONE:.*]] = arith.constant 1 : i32
+// CHECK-DAG:   %[[TILE:.*]] = arith.constant 16 : i64
+// CHECK:       call @mxfp_rt_quantize_f32(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ONE]], %[[SEED]], %[[TILE]])
+// CHECK-DAG:   %[[ONE2:.*]] = arith.constant 1 : i32
+// CHECK-DAG:   %[[TILE2:.*]] = arith.constant 8 : i64
+// CHECK:       %[[Q:.*]] = call @mxfp_rt_values_quantize(%[[V]], %{{.*}}, %[[ONE2]], %[[SEED]], %[[TILE2]])
+// CHECK:       return %[[Q]] : !llvm.ptr
+func.func @options(%src: memref<32x64xf32>, %data: memref<?xi8>,
+                   %scales: memref<?xi8>, %seed: i64,
+                   %v: !mxfp.device_values<32x64>)
+    -> !mxfp.device_matrix<nvfp4, 32x64> {
+  %m = mxfp.quantize %src into %data, %scales stochastic(%seed) tile_rows(16)
+      : memref<32x64xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 32x64>
+  %q = mxfp.device_quantize %v stochastic(%seed) tile_rows(8)
+      : !mxfp.device_values<32x64> to !mxfp.device_matrix<nvfp4, 32x64>
+  return %q : !mxfp.device_matrix<nvfp4, 32x64>
 }

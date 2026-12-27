@@ -85,13 +85,17 @@ MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
                                        const mxfp_cuda_matrix *b, float *c);
 
 /* Quantizes floats that are on the device, `values` being rows x cols of
-   them row-major, to a matrix on the device, to nearest even.  The result
-   has the bytes that mxfp_quantize_f32 produces from the same floats.  The
-   number of columns must be a multiple of 32 and the format one with block
-   scales. */
+   them row-major, to a matrix on the device, with the options of
+   mxfp_quantize_f32 (NULL for the defaults): to nearest even or
+   stochastically, and with scales shared down the rows.  The result has the
+   bytes that mxfp_quantize_f32 produces from the same floats and options,
+   stochastic rounding included: the random bits of an element depend only
+   on the seed and its position.  The number of columns must be a multiple
+   of 32 and the format one with block scales. */
 MXFP_API int mxfp_cuda_quantize_f32_device(mxfp_format format,
                                            const float *values, size_t rows,
                                            size_t cols,
+                                           const mxfp_quantize_options *options,
                                            mxfp_cuda_matrix **matrix);
 
 /* Copies a matrix back: its element data, its block scales in the row-major

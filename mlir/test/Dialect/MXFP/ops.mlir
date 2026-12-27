@@ -112,3 +112,24 @@ func.func @device_values(%a: !mxfp.device_matrix<nvfp4, 8x64>,
   mxfp.release %q : !mxfp.device_matrix<mxfp8_e4m3, 8x64>
   return
 }
+
+// CHECK-LABEL: func @options(
+func.func @options(%src: memref<32x64xf32>, %data: memref<?xi8>,
+                   %scales: memref<?xi8>, %seed: i64,
+                   %v: !mxfp.device_values<32x64>) {
+  // CHECK: mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} tile_rows(16) : memref<32x64xf32>
+  %0 = mxfp.quantize %src into %data, %scales tile_rows(16)
+      : memref<32x64xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 32x64>
+  // CHECK: mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} stochastic(%{{.*}}) tile_rows(16) : memref<32x64xf32>
+  %1 = mxfp.quantize %src into %data, %scales stochastic(%seed) tile_rows(16)
+      : memref<32x64xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 32x64>
+  // CHECK: mxfp.device_quantize %{{.*}} stochastic(%{{.*}}) : !mxfp.device_values<32x64>
+  %2 = mxfp.device_quantize %v stochastic(%seed)
+      : !mxfp.device_values<32x64> to !mxfp.device_matrix<nvfp4, 32x64>
+  // CHECK: mxfp.device_quantize %{{.*}} stochastic(%{{.*}}) tile_rows(8) : !mxfp.device_values<32x64>
+  %3 = mxfp.device_quantize %v stochastic(%seed) tile_rows(8)
+      : !mxfp.device_values<32x64> to !mxfp.device_matrix<nvfp4, 32x64>
+  return
+}

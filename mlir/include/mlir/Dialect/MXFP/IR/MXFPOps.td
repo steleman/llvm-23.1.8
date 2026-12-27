@@ -244,18 +244,26 @@ def MXFP_QuantizeOp : MXFP_Op<"quantize"> {
     away, which makes the result unbiased; the `i64` seed selects the
     sequence of random numbers.
 
+    With `tile_rows(n)` the blocks share their scale down the rows as well,
+    in groups of `n` rows: the "2D" scaling used for weights, with 16 for
+    `nvfp4`, which gives the same scales for a matrix and its transpose.
+    The matrix is stored as usual, with the scale repeated in each row.
+
     ```mlir
     %m = mxfp.quantize %src into %data, %scales
         : memref<128x4096xf32>, memref<?xi8>, memref<?xi8>
           to !mxfp.matrix<nvfp4, 128x4096>
     %g = mxfp.quantize %grad into %data, %scales stochastic(%seed) : ...
+    %w = mxfp.quantize %weights into %data, %scales tile_rows(16) : ...
     ```
   }];
   let arguments = (ins MXFP_Values:$src, MXFP_Bytes:$data, MXFP_Bytes:$scales,
-                       Optional<I64>:$seed);
+                       Optional<I64>:$seed,
+                       OptionalAttr<I64Attr>:$tileRows);
   let results = (outs MXFP_Matrix:$result);
   let assemblyFormat = [{
-    $src `into` $data `,` $scales (`stochastic` `(` $seed^ `)`)? attr-dict
+    $src `into` $data `,` $scales (`stochastic` `(` $seed^ `)`)?
+    (`tile_rows` `(` $tileRows^ `)`)? attr-dict
     `:` type($src) `,` type($data) `,` type($scales) `to` qualified(type($result))
   }];
   let hasVerifier = 1;
@@ -417,7 +425,8 @@ def MXFP_DeviceQuantizeOp : MXFP_Op<"device_quantize"> {
   let summary = "Quantize a kept result into a kept matrix";
   let description = [{
     Quantizes a result that is kept on a device to the format of the result
-    type, to nearest even, into a matrix that is kept there as well: the
+    type into a matrix that is kept there as well, to nearest even or with
+    `stochastic(%seed)`, and with `tile_rows(n)`, as `mxfp.quantize` does: the
     result of one product becomes an operand of the next without being
     copied to host memory and back. The matrix has the element data and the
     scales that `mxfp.quantize` gives for the same values. Blocks run along
@@ -430,10 +439,12 @@ def MXFP_DeviceQuantizeOp : MXFP_Op<"device_quantize"> {
         : !mxfp.device_values<128x4096> to !mxfp.device_matrix<nvfp4, 128x4096>
     ```
   }];
-  let arguments = (ins MXFP_DeviceValues:$values);
+  let arguments = (ins MXFP_DeviceValues:$values, Optional<I64>:$seed,
+                       OptionalAttr<I64Attr>:$tileRows);
   let results = (outs MXFP_DeviceMatrix:$result);
   let assemblyFormat = [{
-    $values attr-dict `:` qualified(type($values)) `to`
+    $values (`stochastic` `(` $seed^ `)`)? (`tile_rows` `(` $tileRows^ `)`)?
+    attr-dict `:` qualified(type($values)) `to`
     qualified(type($result))
   }];
   let hasVerifier = 1;

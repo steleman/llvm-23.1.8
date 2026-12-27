@@ -735,12 +735,12 @@ static void test_rt(void) {
           Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, 99, 0};
       float G = 1.0f, GB = 1.0f;
       mxfp_quantize_f32((mxfp_format)F, A, M, K, AD, AS, &G, &Opt);
-      float G2 = mxfp_rt_quantize_f32(F, A, M, K, AD2, AS2, Stochastic, 99);
+      float G2 = mxfp_rt_quantize_f32(F, A, M, K, AD2, AS2, Stochastic, 99, 0);
       size_t Bytes = M * mxfp_data_bytes((mxfp_format)F, K);
       size_t NS = M * mxfp_scale_count((mxfp_format)F, K);
       CHECK(G == G2 && !memcmp(AD, AD2, Bytes) && !memcmp(AS, AS2, NS),
             "format %d: rt quantize", F);
-      G2 = mxfp_rt_quantize_bf16(F, ABF, M, K, AD2, AS2, Stochastic, 99);
+      G2 = mxfp_rt_quantize_bf16(F, ABF, M, K, AD2, AS2, Stochastic, 99, 0);
       mxfp_quantize_bf16((mxfp_format)F, ABF, M, K, AD, AS, &G, &Opt);
       CHECK(G == G2 && !memcmp(AD, AD2, Bytes) && !memcmp(AS, AS2, NS),
             "format %d: rt quantize bf16", F);
@@ -926,7 +926,7 @@ static void test_accelerator(void) {
     mxfp_rt_values_to_host(V, Got);
     CHECK(!memcmp(Want, Got, sizeof(Want)), "kept result");
     // M x N floats quantized to MXFP4 are a matrix of M rows of N columns.
-    void *Q = mxfp_rt_values_quantize(V, MXFP_FMT_MXFP4);
+    void *Q = mxfp_rt_values_quantize(V, MXFP_FMT_MXFP4, 0, 0, 0);
     uint8_t QD[M * N], QS[M];
     float QOut[M * M], QWant[M * M];
     mxfp_quantize_f32(MXFP_FMT_MXFP4, Want, M, N, QD, QS, NULL, NULL);

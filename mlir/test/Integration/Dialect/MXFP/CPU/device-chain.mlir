@@ -92,11 +92,14 @@ func.func @main() {
   %h = mxfp.device_quantize %r1
       : !mxfp.device_values<8x64> to !mxfp.device_matrix<mxfp8_e4m3, 8x64>
   mxfp.release %r1 : !mxfp.device_values<8x64>
-  // ... and so does a second weight matrix, made the same way from it.
+  // ... and so does a second weight matrix, made the same way from it, with
+  // stochastic rounding and with scales shared down 16 rows: both give the
+  // same bytes on a processor and on a GPU.
   %h2 = mxfp.device_matmul_transposed_keep %w, %w
       : !mxfp.device_matrix<mxfp4, 64x64>, !mxfp.device_matrix<mxfp4, 64x64>
         to !mxfp.device_values<64x64>
-  %w2 = mxfp.device_quantize %h2
+  %seed = arith.constant 2026 : i64
+  %w2 = mxfp.device_quantize %h2 stochastic(%seed) tile_rows(16)
       : !mxfp.device_values<64x64> to !mxfp.device_matrix<mxfp8_e4m3, 64x64>
   mxfp.release %h2 : !mxfp.device_values<64x64>
   %r2 = mxfp.device_matmul_transposed_keep %h, %w2

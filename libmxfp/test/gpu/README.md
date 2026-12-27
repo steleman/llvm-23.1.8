@@ -51,7 +51,9 @@ on 2026-12-27:
   without touching the result.
 - Quantization on the device gives the bytes of `mxfp_quantize_f32` for
   NVFP4, MXFP4 and MXFP8 with E4M3 and with E5M2, on data with zeros,
-  infinities, NaNs of both signs and a block of zeros.
+  infinities, NaNs of both signs and a block of zeros: to nearest even, with
+  stochastic rounding for two seeds, with scales shared down 16 rows, and
+  with both.
 - CUTLASS therefore covers what cuBLASLt refused on this GPU: MXFP4 and
   MXFP8 with E5M2. Those two were until then checked against the GPU only
   through their conversions.

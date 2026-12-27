@@ -235,35 +235,51 @@ int main() {
     static const mxfp_format fmts[] = {MXFP_FMT_NVFP4, MXFP_FMT_MXFP4,
                                        MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2,
                                        MXFP_FMT_FP8_B128_E4M3};
-    for (mxfp_format f : fmts) {
-      size_t bytes = M * mxfp_data_bytes(f, N);
-      size_t ns = M * mxfp_scale_count(f, N);
-      std::vector<uint8_t> wd(bytes), ws(ns), gd(bytes, 0xee), gs(ns, 0xee);
-      float wg = 1, gg = 1;
-      mxfp_quantize_f32(f, v.data(), M, N, wd.data(), ws.data(), &wg, NULL);
-      mxfp_cuda_matrix *q = nullptr;
-      int r = mxfp_cuda_quantize_f32_device(f, dv, M, N, &q);
-      bool ok;
-      if (f == MXFP_FMT_FP8_B128_E4M3) { // 96 columns are not whole blocks
-        ok = r == MXFP_ERR_UNSUPPORTED && q == nullptr;
-      } else {
-        ok = r == MXFP_OK &&
-             mxfp_cuda_matrix_download(q, gd.data(), gs.data(), &gg) ==
-                 MXFP_OK &&
-             gd == wd && gs == ws &&
-             (!mxfp_get_format_info(f)->has_global_scale || gg == wg);
+    // To nearest; stochastic with two seeds; scales shared down 16 rows;
+    // and both.
+    static const mxfp_quantize_options options[] = {
+        {MXFP_ROUND_NEAREST_EVEN, 0, 0},
+        {MXFP_ROUND_STOCHASTIC, 0, 0},
+        {MXFP_ROUND_STOCHASTIC, 0x1234567887654321ull, 0},
+        {MXFP_ROUND_NEAREST_EVEN, 0, 16},
+        {MXFP_ROUND_STOCHASTIC, 77, 16},
+    };
+    for (mxfp_format f : fmts)
+      for (const mxfp_quantize_options &opt : options) {
+        size_t bytes = M * mxfp_data_bytes(f, N);
+        size_t ns = M * mxfp_scale_count(f, N);
+        std::vector<uint8_t> wd(bytes), ws(ns), gd(bytes, 0xee), gs(ns, 0xee);
+        std::vector<uint8_t> nd(bytes), nsc(ns);
+        float wg = 1, gg = 1, ng = 1;
+        mxfp_quantize_f32(f, v.data(), M, N, wd.data(), ws.data(), &wg, &opt);
+        mxfp_quantize_f32(f, v.data(), M, N, nd.data(), nsc.data(), &ng, NULL);
+        mxfp_cuda_matrix *q = nullptr;
+        int r = mxfp_cuda_quantize_f32_device(f, dv, M, N, &opt, &q);
+        bool ok;
+        size_t diff = 0;
+        if (f == MXFP_FMT_FP8_B128_E4M3) { // 96 columns are not whole blocks
+          ok = r == MXFP_ERR_UNSUPPORTED && q == nullptr;
+        } else {
+          ok = r == MXFP_OK &&
+               mxfp_cuda_matrix_download(q, gd.data(), gs.data(), &gg) ==
+                   MXFP_OK &&
+               gd == wd && gs == ws &&
+               (!mxfp_get_format_info(f)->has_global_scale || gg == wg);
+          for (size_t i = 0; i < bytes; ++i)
+            diff += gd[i] != wd[i];
+          // The options must have had an effect to be tested at all.
+          if (opt.rounding == MXFP_ROUND_STOCHASTIC || opt.tile_rows > 1)
+            ok = ok && (wd != nd || ws != nsc);
+        }
+        mxfp_cuda_matrix_destroy(q);
+        failures += !ok;
+        printf("device quantization to %-13s %s%s  status %d, %zu of %zu "
+               "bytes differ  %s\n",
+               mxfp_get_format_info(f)->name,
+               opt.rounding == MXFP_ROUND_STOCHASTIC ? "stochastic" : "nearest",
+               opt.tile_rows > 1 ? ", 16-row tiles" : "", r, diff, bytes,
+               ok ? "ok" : "WRONG");
       }
-      size_t diff = 0;
-      for (size_t i = 0; i < bytes; ++i)
-        diff += gd[i] != wd[i];
-      mxfp_cuda_matrix_destroy(q);
-      failures += !ok;
-      printf("device quantization to %-11s %zu x %zu  status %d, %zu of %zu "
-             "bytes differ  %s\n",
-             mxfp_get_format_info(f)->name, M, N, r,
-             f == MXFP_FMT_FP8_B128_E4M3 ? 0 : diff, bytes,
-             ok ? "ok" : "WRONG");
-    }
     cudaFree(dv);
   }
 
@@ -283,7 +299,7 @@ int main() {
     mxfp_rt_values_to_host(hv, got.data());
     bool ok = !std::memcmp(got.data(), want.data(), M * N * sizeof(float));
     // M x N floats quantized to NVFP4, times itself transposed: M x M.
-    void *hq = mxfp_rt_values_quantize(hv, MXFP_FMT_NVFP4);
+    void *hq = mxfp_rt_values_quantize(hv, MXFP_FMT_NVFP4, 0, 0, 0);
     mxfp_rt_device_gemm_f32(hq, hq, again.data());
     std::vector<uint8_t> qd(M * N / 2), qs(M * N / 16);
     float qg = 1;

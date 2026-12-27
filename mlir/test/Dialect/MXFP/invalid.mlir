@@ -245,3 +245,14 @@ func.func @release_host(%m: !mxfp.matrix<nvfp4, 8x64>) {
   mxfp.release %m : !mxfp.matrix<nvfp4, 8x64>
   return
 }
+
+// -----
+
+func.func @tile_rows(%src: memref<4x64xf32>, %data: memref<?xi8>,
+                     %scales: memref<?xi8>) {
+  // expected-error @+1 {{tile_rows must be at least 1 but is 0}}
+  %0 = mxfp.quantize %src into %data, %scales tile_rows(0)
+      : memref<4x64xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 4x64>
+  return
+}

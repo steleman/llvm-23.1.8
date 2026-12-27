@@ -120,7 +120,12 @@ the next product, and `mxfp_rt_values_to_host()` fetches it
 the elements on the device, and has libmxfp compute the scales from those
 magnitudes on the host (`mxfp_scales_from_amax()`), so that the result has
 the bytes of `mxfp_quantize_f32`; `mxfp_cuda_matrix_download()` brings a
-matrix back. It is to nearest even only, and for whole blocks.
+matrix back. It takes the options of `mxfp_quantize_f32`: stochastic
+rounding gives the same bytes as on the processor, because the random bits
+of an element depend only on the seed and the element's position and can be
+computed for any element on its own; and scales shared down the rows
+(`tile_rows`) cost nothing more, as the largest magnitudes pass through the
+host anyway. It is for whole blocks only.
 
 Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
 kernel for the operands, without computing anything, so that the caller can
