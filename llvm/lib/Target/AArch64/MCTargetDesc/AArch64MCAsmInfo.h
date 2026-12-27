@@ -82,6 +82,7 @@ enum {
   S_AUTHADDR     = 0x00b,
   S_GOT_AUTH     = 0x00c,
   S_TLSDESC_AUTH = 0x00d,
+  S_TLSGD        = 0x00e,
   S_SymLocBits   = 0x00f,
 
   // Variants specifying which part of the final address calculation is
@@ -163,6 +164,10 @@ enum {
   S_TPREL_LO12_NC     = S_TPREL        | S_PAGEOFF | S_NC,
   S_TLSDESC_LO12      = S_TLSDESC      | S_PAGEOFF,
   S_TLSDESC_PAGE      = S_TLSDESC      | S_PAGE,
+  S_TLSDESC_OFF_G1    = S_TLSDESC      | S_G1,
+  S_TLSDESC_OFF_G0_NC = S_TLSDESC      | S_G0      | S_NC,
+  S_TLSGD_G1          = S_TLSGD        | S_G1,
+  S_TLSGD_G0_NC       = S_TLSGD        | S_G0      | S_NC,
   S_TLSDESC_AUTH_LO12 = S_TLSDESC_AUTH | S_PAGEOFF,
   S_TLSDESC_AUTH_PAGE = S_TLSDESC_AUTH | S_PAGE,
   S_SECREL_LO12       = S_SECREL       | S_PAGEOFF,

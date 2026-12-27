@@ -3753,6 +3753,20 @@ def TLSDESCCALL : Pseudo<(outs), (ins i64imm:$sym), []>, Sched<[]> {
   let AsmString = ".tlsdesccall $sym";
 }
 
+// Likewise for the MOVZ/MOVK form of TLSDESC, in which the descriptor is
+// addressed by its offset from the GOT base. Its LDR and ADD take that offset
+// in a register and have no relocation of their own, so these insert an
+// R_AARCH64_TLSDESC_LDR or R_AARCH64_TLSDESC_ADD at the offset of the
+// following instruction for the linker to find them by.
+let hasSideEffects = 1 in {
+def TLSDESCLDR : Pseudo<(outs), (ins i64imm:$sym), []>, Sched<[]> {
+  let AsmString = ".tlsdescldr $sym";
+}
+def TLSDESCADD : Pseudo<(outs), (ins i64imm:$sym), []>, Sched<[]> {
+  let AsmString = ".tlsdescadd $sym";
+}
+}
+
 // Pseudo instruction to tell the streamer to emit a 'B' character into the
 // augmentation string.
 def EMITBKEY : Pseudo<(outs), (ins), []>, Sched<[]> {}

@@ -80,6 +80,10 @@ bool AArch64ELFObjectWriter::isNonILP32reloc(const MCFixup &Fixup,
   case AArch64::S_GOTOFF_G2:
   case AArch64::S_GOTOFF_G2_NC:
   case AArch64::S_GOTOFF_G3:
+  case AArch64::S_TLSDESC_OFF_G1:
+  case AArch64::S_TLSDESC_OFF_G0_NC:
+  case AArch64::S_TLSGD_G1:
+  case AArch64::S_TLSGD_G0_NC:
     reportError(Fixup.getLoc(),
                 "absolute MOV relocation is not supported in ILP32");
     return true;
@@ -104,6 +108,7 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
   case AArch64::S_TPREL:
   case AArch64::S_TLSDESC:
   case AArch64::S_TLSDESC_AUTH:
+  case AArch64::S_TLSGD:
     if (auto *SA = const_cast<MCSymbol *>(Target.getAddSym()))
       static_cast<MCSymbolELF *>(SA)->setType(ELF::STT_TLS);
     break;
@@ -514,6 +519,14 @@ unsigned AArch64ELFObjectWriter::getRelocType(const MCFixup &Fixup,
         return ELF::R_AARCH64_MOVW_GOTOFF_G2_NC;
       if (RefKind == AArch64::S_GOTOFF_G3)
         return ELF::R_AARCH64_MOVW_GOTOFF_G3;
+      if (RefKind == AArch64::S_TLSDESC_OFF_G1)
+        return ELF::R_AARCH64_TLSDESC_OFF_G1;
+      if (RefKind == AArch64::S_TLSDESC_OFF_G0_NC)
+        return ELF::R_AARCH64_TLSDESC_OFF_G0_NC;
+      if (RefKind == AArch64::S_TLSGD_G1)
+        return ELF::R_AARCH64_TLSGD_MOVW_G1;
+      if (RefKind == AArch64::S_TLSGD_G0_NC)
+        return ELF::R_AARCH64_TLSGD_MOVW_G0_NC;
       reportError(Fixup.getLoc(), "invalid fixup for movz/movk instruction");
       return ELF::R_AARCH64_NONE;
     default:

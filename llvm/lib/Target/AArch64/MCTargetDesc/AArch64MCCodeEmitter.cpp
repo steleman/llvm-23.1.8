@@ -742,6 +742,18 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
     return;
   }
 
+  if (MI.getOpcode() == AArch64::TLSDESCLDR ||
+      MI.getOpcode() == AArch64::TLSDESCADD) {
+    // Likewise for the markers of the MOVZ/MOVK form of TLSDESC: they apply
+    // an R_AARCH64_TLSDESC_LDR or R_AARCH64_TLSDESC_ADD to the following
+    // register-offset LDR or ADD, which has no relocation of its own.
+    addFixup(Fixups, 0, MI.getOperand(0).getExpr(),
+             MI.getOpcode() == AArch64::TLSDESCLDR
+                 ? ELF::R_AARCH64_TLSDESC_LDR
+                 : ELF::R_AARCH64_TLSDESC_ADD);
+    return;
+  }
+
   if (MI.getOpcode() == AArch64::SPACE) {
     // SPACE just increases basic block size, in both cases no actual code.
     return;

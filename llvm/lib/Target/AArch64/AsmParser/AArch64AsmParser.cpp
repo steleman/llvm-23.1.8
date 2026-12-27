@@ -192,7 +192,7 @@ private:
   bool parseDirectiveCPU(SMLoc L);
   bool parseDirectiveInst(SMLoc L);
 
-  bool parseDirectiveTLSDescCall(SMLoc L);
+  bool parseDirectiveTLSDescCall(SMLoc L, unsigned Opcode);
 
   bool parseDirectiveLOH(StringRef LOH, SMLoc L);
   bool parseDirectiveLtorg(SMLoc L);
@@ -1116,21 +1116,21 @@ public:
   }
 
   bool isMovWSymbolG1() const {
-    return isMovWSymbol({AArch64::S_ABS_G1, AArch64::S_ABS_G1_S,
-                         AArch64::S_ABS_G1_NC, AArch64::S_PREL_G1,
-                         AArch64::S_PREL_G1_NC, AArch64::S_GOTTPREL_G1,
-                         AArch64::S_TPREL_G1, AArch64::S_TPREL_G1_NC,
-                         AArch64::S_DTPREL_G1, AArch64::S_DTPREL_G1_NC,
-                         AArch64::S_GOTOFF_G1, AArch64::S_GOTOFF_G1_NC});
+    return isMovWSymbol(
+        {AArch64::S_ABS_G1, AArch64::S_ABS_G1_S, AArch64::S_ABS_G1_NC,
+         AArch64::S_PREL_G1, AArch64::S_PREL_G1_NC, AArch64::S_GOTTPREL_G1,
+         AArch64::S_TPREL_G1, AArch64::S_TPREL_G1_NC, AArch64::S_DTPREL_G1,
+         AArch64::S_DTPREL_G1_NC, AArch64::S_GOTOFF_G1, AArch64::S_GOTOFF_G1_NC,
+         AArch64::S_TLSDESC_OFF_G1, AArch64::S_TLSGD_G1});
   }
 
   bool isMovWSymbolG0() const {
-    return isMovWSymbol({AArch64::S_ABS_G0, AArch64::S_ABS_G0_S,
-                         AArch64::S_ABS_G0_NC, AArch64::S_PREL_G0,
-                         AArch64::S_PREL_G0_NC, AArch64::S_GOTTPREL_G0_NC,
-                         AArch64::S_TPREL_G0, AArch64::S_TPREL_G0_NC,
-                         AArch64::S_DTPREL_G0, AArch64::S_DTPREL_G0_NC,
-                         AArch64::S_GOTOFF_G0, AArch64::S_GOTOFF_G0_NC});
+    return isMovWSymbol(
+        {AArch64::S_ABS_G0, AArch64::S_ABS_G0_S, AArch64::S_ABS_G0_NC,
+         AArch64::S_PREL_G0, AArch64::S_PREL_G0_NC, AArch64::S_GOTTPREL_G0_NC,
+         AArch64::S_TPREL_G0, AArch64::S_TPREL_G0_NC, AArch64::S_DTPREL_G0,
+         AArch64::S_DTPREL_G0_NC, AArch64::S_GOTOFF_G0, AArch64::S_GOTOFF_G0_NC,
+         AArch64::S_TLSDESC_OFF_G0_NC, AArch64::S_TLSGD_G0_NC});
   }
 
   template<int RegWidth, int Shift>
@@ -4466,6 +4466,10 @@ bool AArch64AsmParser::parseSymbolicImmVal(const MCExpr *&ImmVal) {
                   .Case("gottprel_g1", AArch64::S_GOTTPREL_G1)
                   .Case("gottprel_g0_nc", AArch64::S_GOTTPREL_G0_NC)
                   .Case("tlsdesc", AArch64::S_TLSDESC_PAGE)
+                  .Case("tlsdesc_off_g1", AArch64::S_TLSDESC_OFF_G1)
+                  .Case("tlsdesc_off_g0_nc", AArch64::S_TLSDESC_OFF_G0_NC)
+                  .Case("tlsgd_g1", AArch64::S_TLSGD_G1)
+                  .Case("tlsgd_g0_nc", AArch64::S_TLSGD_G0_NC)
                   .Case("tlsdesc_auth", AArch64::S_TLSDESC_AUTH_PAGE)
                   .Case("secrel_lo12", AArch64::S_SECREL_LO12)
                   .Case("secrel_hi12", AArch64::S_SECREL_HI12)
@@ -7081,7 +7085,11 @@ bool AArch64AsmParser::ParseDirective(AsmToken DirectiveID) {
   else if (IDVal == ".cpu")
     parseDirectiveCPU(Loc);
   else if (IDVal == ".tlsdesccall")
-    parseDirectiveTLSDescCall(Loc);
+    parseDirectiveTLSDescCall(Loc, AArch64::TLSDESCCALL);
+  else if (IDVal == ".tlsdescldr")
+    parseDirectiveTLSDescCall(Loc, AArch64::TLSDESCLDR);
+  else if (IDVal == ".tlsdescadd")
+    parseDirectiveTLSDescCall(Loc, AArch64::TLSDESCADD);
   else if (IDVal == ".ltorg" || IDVal == ".pool")
     parseDirectiveLtorg(Loc);
   else if (IDVal == ".unreq")
@@ -7405,7 +7413,11 @@ bool AArch64AsmParser::parseDirectiveInst(SMLoc Loc) {
 
 // parseDirectiveTLSDescCall:
 //   ::= .tlsdesccall symbol
-bool AArch64AsmParser::parseDirectiveTLSDescCall(SMLoc L) {
+//   ::= .tlsdescldr symbol
+//   ::= .tlsdescadd symbol
+// The last two mark the LDR and the ADD of the MOVZ/MOVK form of TLSDESC,
+// which the large code model uses.
+bool AArch64AsmParser::parseDirectiveTLSDescCall(SMLoc L, unsigned Opcode) {
   StringRef Name;
   if (check(getParser().parseIdentifier(Name), L, "expected symbol") ||
       parseToken(AsmToken::EndOfStatement))
@@ -7416,7 +7428,7 @@ bool AArch64AsmParser::parseDirectiveTLSDescCall(SMLoc L) {
   Expr = MCSpecifierExpr::create(Expr, AArch64::S_TLSDESC, getContext());
 
   MCInst Inst;
-  Inst.setOpcode(AArch64::TLSDESCCALL);
+  Inst.setOpcode(Opcode);
   Inst.addOperand(MCOperand::createExpr(Expr));
 
   getParser().getStreamer().emitInstruction(Inst, getSTI());
