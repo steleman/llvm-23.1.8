@@ -32,6 +32,10 @@ def LowerToRuntimeCallsPass
     | number of rows | `i64` |
     | number of columns | `i64` |
 
+    A matrix that is kept on a device, `!mxfp.device_matrix`, is replaced by
+    one value: the `!llvm.ptr` handle that `mxfp_rt_matrix_to_device`
+    returns for it.
+
     A function `@f(%m: !mxfp.matrix<nvfp4, ?x?>)` therefore becomes one that
     C code can call as `f(const uint8_t *data, const uint8_t *scales,
     float global, size_t rows, size_t cols)`, and the same holds for

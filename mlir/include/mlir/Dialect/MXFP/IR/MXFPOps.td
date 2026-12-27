@@ -132,6 +132,38 @@ def MXFP_Matrix : TypeDef<MXFP_Dialect, "Matrix"> {
   }];
 }
 
+def MXFP_DeviceMatrix : TypeDef<MXFP_Dialect, "DeviceMatrix"> {
+  let mnemonic = "device_matrix";
+  let summary = "A matrix in a block-scaled format that stays on a device";
+  let description = [{
+    Syntax:
+
+    ```
+    device-matrix-type ::= `!mxfp.device_matrix` `<` format `,` dim `x` dim `>`
+    ```
+
+    A matrix that the runtime keeps where products are computed, which is a
+    GPU if the program runs with one and its own memory otherwise, so that
+    it can take part in many products without being copied each time. It is
+    made from an `!mxfp.matrix` of the same format and shape by
+    `mxfp.to_device` and given up by `mxfp.release`.
+
+    Example: `!mxfp.device_matrix<nvfp4, 4096x4096>`
+  }];
+  let parameters = (ins
+    "::mlir::mxfp::Format":$format,
+    ArrayRefParameter<"int64_t">:$shape
+  );
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    /// The type of the matrix as it is in host memory.
+    MatrixType getHostType() const {
+      return MatrixType::get(getContext(), getFormat(), getShape());
+    }
+  }];
+}
+
 //===----------------------------------------------------------------------===//
 // Operations
 //===----------------------------------------------------------------------===//
@@ -256,6 +288,66 @@ def MXFP_MatmulTransposedOp : MXFP_Op<"matmul_transposed"> {
     ```
   }];
   let arguments = (ins MXFP_Matrix:$lhs, MXFP_Matrix:$rhs,
+                       MemRefRankOf<[F32], [2]>:$dst);
+  let assemblyFormat = [{
+    $lhs `,` $rhs `into` $dst attr-dict
+    `:` qualified(type($lhs)) `,` qualified(type($rhs)) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_ToDeviceOp : MXFP_Op<"to_device"> {
+  let summary = "Keep a matrix where products are computed";
+  let description = [{
+    Gives the matrix to the runtime to keep for products. With a GPU, the
+    element data and the scales are copied to it once, here; without one,
+    the result refers to the buffers of the matrix. In both cases those
+    buffers must stay valid and unchanged until the result is released with
+    `mxfp.release`.
+
+    ```mlir
+    %w = mxfp.to_device %m
+        : !mxfp.matrix<nvfp4, 4096x4096> to !mxfp.device_matrix<nvfp4, 4096x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$matrix);
+  let results = (outs MXFP_DeviceMatrix:$result);
+  let assemblyFormat = [{
+    $matrix attr-dict `:` qualified(type($matrix)) `to`
+    qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_ReleaseOp : MXFP_Op<"release"> {
+  let summary = "Give up a matrix that was kept for products";
+  let description = [{
+    Frees what `mxfp.to_device` made. The value must not be used afterwards.
+
+    ```mlir
+    mxfp.release %w : !mxfp.device_matrix<nvfp4, 4096x4096>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceMatrix:$matrix);
+  let assemblyFormat = "$matrix attr-dict `:` qualified(type($matrix))";
+}
+
+def MXFP_DeviceMatmulTransposedOp : MXFP_Op<"device_matmul_transposed"> {
+  let summary = "Product of two matrices that are kept for products";
+  let description = [{
+    `c = a * transpose(b)` as `mxfp.matmul_transposed` computes it, for two
+    matrices that `mxfp.to_device` made. On a GPU the operands are there
+    already and only the result is copied, to a `memref` of `f32` in host
+    memory. The result agrees with `mxfp.matmul_transposed` to rounding on a
+    GPU and to the last bit otherwise.
+
+    ```mlir
+    mxfp.device_matmul_transposed %x, %w into %c
+        : !mxfp.device_matrix<nvfp4, 128x4096>,
+          !mxfp.device_matrix<nvfp4, 4096x4096>, memref<128x4096xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_DeviceMatrix:$lhs, MXFP_DeviceMatrix:$rhs,
                        MemRefRankOf<[F32], [2]>:$dst);
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict

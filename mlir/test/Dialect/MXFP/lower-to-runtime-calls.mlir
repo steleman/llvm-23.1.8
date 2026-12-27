@@ -9,6 +9,9 @@
 // CHECK-DAG: func.func private @mxfp_rt_dequantize_bf16(i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, !llvm.ptr)
 // CHECK-DAG: func.func private @mxfp_rt_gemm_f32(i32, !llvm.ptr, !llvm.ptr, f32, i64, i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, !llvm.ptr)
 // CHECK-DAG: func.func private @mxfp_rt_dot(i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, i32, !llvm.ptr, !llvm.ptr, f32, i64, i64, i64) -> f32
+// CHECK-DAG: func.func private @mxfp_rt_matrix_to_device(i32, !llvm.ptr, !llvm.ptr, f32, i64, i64) -> !llvm.ptr
+// CHECK-DAG: func.func private @mxfp_rt_matrix_release(!llvm.ptr)
+// CHECK-DAG: func.func private @mxfp_rt_device_gemm_f32(!llvm.ptr, !llvm.ptr, !llvm.ptr)
 
 // Static sizes; nvfp4 is format 3; rounding to nearest.
 // CHECK-LABEL: func.func @quantize(
@@ -154,4 +157,57 @@ func.func @blocks(%a: !mxfp.matrix<mxfp4, 8x64>, %b: !mxfp.matrix<mxfp4, 8x64>,
   %d = mxfp.dot %m[%i], %a[%i]
       : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp4, 8x64>
   return %d : f32
+}
+
+// Matrices that are kept on a device: one handle each, also across
+// functions and blocks.
+
+// CHECK-LABEL: func.func @device_product(
+// CHECK-SAME:    %[[A:.*]]: !llvm.ptr, %[[B:.*]]: !llvm.ptr, %[[C:.*]]: memref<8x4xf32>) -> !llvm.ptr
+// CHECK:       %[[CP:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr
+// CHECK:       call @mxfp_rt_device_gemm_f32(%[[A]], %[[B]], %[[CP]])
+// CHECK:       return %[[B]] : !llvm.ptr
+func.func @device_product(%a: !mxfp.device_matrix<nvfp4, 8x64>,
+                          %b: !mxfp.device_matrix<nvfp4, 4x64>,
+                          %c: memref<8x4xf32>)
+    -> !mxfp.device_matrix<nvfp4, 4x64> {
+  mxfp.device_matmul_transposed %a, %b into %c
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 4x64>,
+        memref<8x4xf32>
+  return %b : !mxfp.device_matrix<nvfp4, 4x64>
+}
+
+// CHECK-LABEL: func.func @device_caller(
+// CHECK-SAME:    %{{.*}}: memref<?xi8>, %{{.*}}: memref<?xi8>, %[[G:.*]]: f32, %[[C:.*]]: memref<8x4xf32>, %[[COND:.*]]: i1)
+// CHECK-DAG:   %[[R8:.*]] = arith.constant 8 : i64
+// CHECK-DAG:   %[[R4:.*]] = arith.constant 4 : i64
+// CHECK-DAG:   %[[K:.*]] = arith.constant 64 : i64
+// CHECK-DAG:   %[[F:.*]] = arith.constant 3 : i32
+// CHECK:       %[[HA:.*]] = call @mxfp_rt_matrix_to_device(%{{.*}}, %{{.*}}, %{{.*}}, %[[G]], %[[R8]], %{{.*}})
+// CHECK:       %[[HB:.*]] = call @mxfp_rt_matrix_to_device(%{{.*}}, %{{.*}}, %{{.*}}, %[[G]], %[[R4]], %{{.*}})
+// CHECK:       %[[HR:.*]] = call @device_product(%[[HA]], %[[HB]], %[[C]]) : (!llvm.ptr, !llvm.ptr, memref<8x4xf32>) -> !llvm.ptr
+// CHECK:       %[[HC:.*]] = call @mxfp_rt_matrix_to_device(%{{.*}}, %{{.*}}, %{{.*}}, %[[G]], %[[R4]], %{{.*}})
+// CHECK:       cf.cond_br %[[COND]], ^[[FREE:.*]](%[[HC]] : !llvm.ptr), ^[[FREE]](%[[HR]] : !llvm.ptr)
+// CHECK:     ^[[FREE]](%[[H:.*]]: !llvm.ptr):
+// CHECK:       call @mxfp_rt_matrix_release(%[[H]])
+func.func @device_caller(%data: memref<?xi8>, %scales: memref<?xi8>, %g: f32,
+                         %c: memref<8x4xf32>, %cond: i1) {
+  %ma = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %mb = mxfp.pack %data, %scales, %g
+      : memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 4x64>
+  %a = mxfp.to_device %ma
+      : !mxfp.matrix<nvfp4, 8x64> to !mxfp.device_matrix<nvfp4, 8x64>
+  %b = mxfp.to_device %mb
+      : !mxfp.matrix<nvfp4, 4x64> to !mxfp.device_matrix<nvfp4, 4x64>
+  %r = call @device_product(%a, %b, %c)
+      : (!mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 4x64>,
+         memref<8x4xf32>) -> !mxfp.device_matrix<nvfp4, 4x64>
+  %a4 = mxfp.to_device %mb
+      : !mxfp.matrix<nvfp4, 4x64> to !mxfp.device_matrix<nvfp4, 4x64>
+  cf.cond_br %cond, ^free(%a4 : !mxfp.device_matrix<nvfp4, 4x64>),
+                    ^free(%r : !mxfp.device_matrix<nvfp4, 4x64>)
+^free(%x: !mxfp.device_matrix<nvfp4, 4x64>):
+  mxfp.release %x : !mxfp.device_matrix<nvfp4, 4x64>
+  return
 }

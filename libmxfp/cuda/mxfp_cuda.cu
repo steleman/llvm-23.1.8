@@ -303,13 +303,51 @@ static int acceleratedGemm(const mxfp_tensor *A, const mxfp_tensor *B,
   return Result;
 }
 
+// Matrices that stay on the device, for mxfp_rt_matrix_to_device.
+static void *acceleratedCreate(const mxfp_tensor *Host) {
+  mxfp_cuda_matrix *Matrix = nullptr;
+  return mxfp_cuda_matrix_create(Host, &Matrix) == MXFP_OK ? Matrix : nullptr;
+}
+
+static void acceleratedDestroy(void *Matrix) {
+  mxfp_cuda_matrix_destroy(static_cast<mxfp_cuda_matrix *>(Matrix));
+}
+
+// The operands are on the device already; only the result is copied.
+static int acceleratedMatrixGemm(const void *AMatrix, const void *BMatrix,
+                                 float *C) {
+  auto *A = static_cast<const mxfp_cuda_matrix *>(AMatrix);
+  auto *B = static_cast<const mxfp_cuda_matrix *>(BMatrix);
+  DeviceBuffer DC;
+  size_t Bytes = A->Rows * B->Rows * sizeof(float);
+  if (!DC.alloc(Bytes))
+    return MXFP_ERR_MEMORY;
+  int Result = mxfp_cuda_gemm_f32_device(A, B, static_cast<float *>(DC.Ptr));
+  if (Result == MXFP_OK &&
+      cudaMemcpy(C, DC.Ptr, Bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+    Result = MXFP_ERR_DEVICE;
+  static const bool Verbose = getenv("MXFP_RT_VERBOSE") != nullptr;
+  if (Verbose)
+    fprintf(stderr,
+            "libmxfp_cuda: %zu x %zu x %zu product of %s and %s on the "
+            "device: %s\n",
+            A->Rows, B->Rows, A->Cols, mxfp_get_format_info(A->Format)->name,
+            mxfp_get_format_info(B->Format)->name,
+            Result == MXFP_OK ? device().Name : "left to the processor");
+  return Result;
+}
+
+static const mxfp_rt_accelerator CudaAccelerator = {
+    acceleratedGemm, acceleratedCreate, acceleratedDestroy,
+    acceleratedMatrixGemm};
+
 // Loading the library is enough: nothing has to be compiled for it.
 __attribute__((constructor)) static void installAccelerator() {
-  mxfp_rt_set_gemm_accelerator(acceleratedGemm);
+  mxfp_rt_set_accelerator(&CudaAccelerator);
 }
 
 extern "C" void mxfp_cuda_rt_enable(int Enable) {
-  mxfp_rt_set_gemm_accelerator(Enable ? acceleratedGemm : nullptr);
+  mxfp_rt_set_accelerator(Enable ? &CudaAccelerator : nullptr);
 }
 
 extern "C" const char *mxfp_cuda_device_name(void) {

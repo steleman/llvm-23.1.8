@@ -106,6 +106,12 @@ everything else on the processor as before. `mxfp_cuda_rt_enable(0)`
 switches this off, and `MXFP_RT_VERBOSE` in the environment reports each
 product that reaches the accelerator. `mxfp_gemm_f32` is never redirected.
 
+The same mechanism serves matrices that a program keeps on the device:
+`mxfp_rt_matrix_to_device()` returns a handle that is a copy on the GPU when
+this library is loaded and a reference to the host buffers when it is not,
+and `mxfp_rt_device_gemm_f32()` multiplies two handles where they are. The
+MLIR type `!mxfp.device_matrix` lowers to these.
+
 Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
 kernel for the operands, without computing anything, so that the caller can
 use `mxfp_gemm_f32` instead.

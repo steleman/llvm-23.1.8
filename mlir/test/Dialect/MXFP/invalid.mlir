@@ -161,3 +161,50 @@ func.func @dequantize_shape(%data: memref<?xi8>, %scales: memref<?xi8>,
   mxfp.dequantize %a into %dst : !mxfp.matrix<nvfp4, 8x64>, memref<8x32xf32>
   return
 }
+
+// -----
+
+func.func @to_device_format(%m: !mxfp.matrix<nvfp4, 8x64>) {
+  // expected-error @+1 {{result must have the format and the shape of the operand, '!mxfp.matrix<nvfp4, 8x64>', but is '!mxfp.device_matrix<mxfp4, 8x64>'}}
+  %d = mxfp.to_device %m
+      : !mxfp.matrix<nvfp4, 8x64> to !mxfp.device_matrix<mxfp4, 8x64>
+  return
+}
+
+// -----
+
+func.func @to_device_shape(%m: !mxfp.matrix<nvfp4, 8x64>) {
+  // expected-error @+1 {{result must have the format and the shape of the operand}}
+  %d = mxfp.to_device %m
+      : !mxfp.matrix<nvfp4, 8x64> to !mxfp.device_matrix<nvfp4, ?x64>
+  return
+}
+
+// -----
+
+func.func @device_block_sizes(%a: !mxfp.device_matrix<nvfp4, 8x64>,
+                              %b: !mxfp.device_matrix<mxfp4, 8x64>,
+                              %c: memref<8x8xf32>) {
+  // expected-error @+1 {{operands have different block sizes: nvfp4 has 16 and mxfp4 has 32}}
+  mxfp.device_matmul_transposed %a, %b into %c
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<mxfp4, 8x64>,
+        memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @device_product_shape(%a: !mxfp.device_matrix<nvfp4, 8x64>,
+                                %b: !mxfp.device_matrix<nvfp4, 4x64>,
+                                %c: memref<8x8xf32>) {
+  // expected-error @+1 {{destination must have the rows of the first operand by the rows of the second (8x4) but has 8x8}}
+  mxfp.device_matmul_transposed %a, %b into %c
+      : !mxfp.device_matrix<nvfp4, 8x64>, !mxfp.device_matrix<nvfp4, 4x64>,
+        memref<8x8xf32>
+  return
+}
+
+// -----
+
+// expected-error @+1 {{expected two dimensions, rows x columns, but got 1}}
+func.func private @device_rank(!mxfp.device_matrix<nvfp4, 4>)

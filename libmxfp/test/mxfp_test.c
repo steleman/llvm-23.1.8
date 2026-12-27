@@ -861,16 +861,33 @@ static void test_block128_and_tiles(void) {
   }
 }
 
-// An accelerator of mxfp_rt_gemm_f32 is tried first, may decline, and never
-// touches mxfp_gemm_f32.
-static int AcceleratorCalls, AcceleratorResult;
-static int test_accelerator_fn(const mxfp_tensor *A, const mxfp_tensor *B,
-                               float *C) {
+// An accelerator is tried first, may decline, and never touches
+// mxfp_gemm_f32.
+static int AcceleratorCalls, AcceleratorResult, DeviceMatrices;
+static int test_accelerator_gemm(const mxfp_tensor *A, const mxfp_tensor *B,
+                                 float *C) {
   ++AcceleratorCalls;
   if (AcceleratorResult == MXFP_OK)
     for (size_t I = 0; I < A->rows * B->rows; ++I)
       C[I] = 12345.0f;
   return AcceleratorResult;
+}
+// A "device" matrix that is just a counted copy of the description.
+static void *test_accelerator_create(const mxfp_tensor *Host) {
+  if (AcceleratorResult != MXFP_OK)
+    return NULL;
+  mxfp_tensor *Copy = malloc(sizeof(*Copy));
+  *Copy = *Host;
+  ++DeviceMatrices;
+  return Copy;
+}
+static void test_accelerator_destroy(void *Matrix) {
+  --DeviceMatrices;
+  free(Matrix);
+}
+static int test_accelerator_matrix_gemm(const void *A, const void *B,
+                                        float *C) {
+  return test_accelerator_gemm(A, B, C);
 }
 
 static void test_accelerator(void) {
@@ -889,21 +906,56 @@ static void test_accelerator(void) {
   mxfp_tensor TB = {(mxfp_format)F, BD, BS, BG, N, K};
   mxfp_gemm_f32(&TA, &TB, Want);
 
-  mxfp_rt_set_gemm_accelerator(test_accelerator_fn);
+  // Without an accelerator a "device" matrix stays on the host.
+  void *HA = mxfp_rt_matrix_to_device(F, AD, AS, AG, M, K);
+  void *HB = mxfp_rt_matrix_to_device(F, BD, BS, BG, N, K);
+  memset(Got, 0, sizeof(Got));
+  mxfp_rt_device_gemm_f32(HA, HB, Got);
+  CHECK(!memcmp(Want, Got, sizeof(Want)), "host handles");
+  mxfp_rt_matrix_release(HA);
+  mxfp_rt_matrix_release(HB);
+  mxfp_rt_matrix_release(NULL);
+
+  static const mxfp_rt_accelerator Acc = {
+      test_accelerator_gemm, test_accelerator_create, test_accelerator_destroy,
+      test_accelerator_matrix_gemm};
+  mxfp_rt_set_accelerator(&Acc);
   AcceleratorResult = MXFP_ERR_UNSUPPORTED; // declines: computed here
   mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
   CHECK(AcceleratorCalls == 1 && !memcmp(Want, Got, sizeof(Want)), "declined");
   AcceleratorResult = MXFP_ERR_DEVICE; // fails: computed here as well
   mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
   CHECK(AcceleratorCalls == 2 && !memcmp(Want, Got, sizeof(Want)), "failed");
+  // A matrix that the accelerator does not take stays on the host.
+  HA = mxfp_rt_matrix_to_device(F, AD, AS, AG, M, K);
+  CHECK(DeviceMatrices == 0, "declined matrix");
   AcceleratorResult = MXFP_OK; // its result is the result
   mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
   CHECK(AcceleratorCalls == 3 && Got[0] == 12345.0f, "accelerated");
   mxfp_gemm_f32(&TA, &TB, Got); // never accelerated
   CHECK(AcceleratorCalls == 3 && !memcmp(Want, Got, sizeof(Want)), "gemm");
-  mxfp_rt_set_gemm_accelerator(NULL);
+
+  // One operand on the device and one not: computed here.
+  HB = mxfp_rt_matrix_to_device(F, BD, BS, BG, N, K);
+  CHECK(DeviceMatrices == 1, "matrix on the device");
+  mxfp_rt_device_gemm_f32(HA, HB, Got);
+  CHECK(AcceleratorCalls == 3 && !memcmp(Want, Got, sizeof(Want)), "mixed");
+  mxfp_rt_matrix_release(HA);
+  // Both on the device: the accelerator's product.
+  HA = mxfp_rt_matrix_to_device(F, AD, AS, AG, M, K);
+  mxfp_rt_device_gemm_f32(HA, HB, Got);
+  CHECK(AcceleratorCalls == 4 && Got[0] == 12345.0f, "device product");
+  // A device product that fails is computed here.
+  AcceleratorResult = MXFP_ERR_DEVICE;
+  mxfp_rt_device_gemm_f32(HA, HB, Got);
+  CHECK(AcceleratorCalls == 5 && !memcmp(Want, Got, sizeof(Want)), "fallback");
+  // Removing the accelerator does not strand the matrices it made.
+  mxfp_rt_set_accelerator(NULL);
   mxfp_rt_gemm_f32(F, AD, AS, AG, M, F, BD, BS, BG, N, K, Got);
-  CHECK(AcceleratorCalls == 3 && !memcmp(Want, Got, sizeof(Want)), "removed");
+  CHECK(AcceleratorCalls == 5 && !memcmp(Want, Got, sizeof(Want)), "removed");
+  mxfp_rt_matrix_release(HA);
+  mxfp_rt_matrix_release(HB);
+  CHECK(DeviceMatrices == 0, "released");
 }
 
 int main(void) {

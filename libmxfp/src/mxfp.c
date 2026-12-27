@@ -1207,11 +1207,15 @@ void mxfp_rt_dequantize_bf16(int32_t Fmt, const uint8_t *Data,
       "dequantize");
 }
 
-// Tried first by mxfp_rt_gemm_f32; see mxfp.h.
-static mxfp_rt_gemm_fn GemmAccelerator;
+// Tried first by the entry points below; see mxfp.h.
+static const mxfp_rt_accelerator *Accelerator;
 
-void mxfp_rt_set_gemm_accelerator(mxfp_rt_gemm_fn Accelerator) {
-  __atomic_store_n(&GemmAccelerator, Accelerator, __ATOMIC_RELAXED);
+void mxfp_rt_set_accelerator(const mxfp_rt_accelerator *New) {
+  __atomic_store_n(&Accelerator, New, __ATOMIC_RELAXED);
+}
+
+static const mxfp_rt_accelerator *accelerator(void) {
+  return __atomic_load_n(&Accelerator, __ATOMIC_RELAXED);
 }
 
 void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
@@ -1221,11 +1225,55 @@ void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
                       size_t Cols, float *C) {
   mxfp_tensor A = {(mxfp_format)AFmt, AData, AScales, AGlobal, ARows, Cols};
   mxfp_tensor B = {(mxfp_format)BFmt, BData, BScales, BGlobal, BRows, Cols};
-  mxfp_rt_gemm_fn Accelerator =
-      __atomic_load_n(&GemmAccelerator, __ATOMIC_RELAXED);
-  if (Accelerator && Accelerator(&A, &B, C) == MXFP_OK)
+  const mxfp_rt_accelerator *Acc = accelerator();
+  if (Acc && Acc->gemm && Acc->gemm(&A, &B, C) == MXFP_OK)
     return;
   rt_check(mxfp_gemm_f32(&A, &B, C), "matrix product");
+}
+
+// A matrix that may have a copy on a device.  The functions of the
+// accelerator that made the copy are kept with it, so that it is used and
+// released correctly whatever is installed later.
+typedef struct RtMatrix {
+  mxfp_tensor Host;
+  void *Device; // NULL: only on the host
+  const mxfp_rt_accelerator *Owner;
+} RtMatrix;
+
+void *mxfp_rt_matrix_to_device(int32_t Fmt, const uint8_t *Data,
+                               const uint8_t *Scales, float Global, size_t Rows,
+                               size_t Cols) {
+  RtMatrix *M = malloc(sizeof(RtMatrix));
+  rt_check(M ? MXFP_OK : MXFP_ERR_MEMORY, "moving a matrix to a device");
+  mxfp_tensor Host = {(mxfp_format)Fmt, Data, Scales, Global, Rows, Cols};
+  rt_check(mxfp_get_format_info(Host.format) ? MXFP_OK : MXFP_ERR_FORMAT,
+           "moving a matrix to a device");
+  M->Host = Host;
+  M->Device = NULL;
+  M->Owner = accelerator();
+  if (M->Owner && M->Owner->matrix_create && M->Owner->matrix_destroy &&
+      M->Owner->matrix_gemm)
+    M->Device = M->Owner->matrix_create(&M->Host);
+  return M;
+}
+
+void mxfp_rt_matrix_release(void *Matrix) {
+  RtMatrix *M = Matrix;
+  if (!M)
+    return;
+  if (M->Device)
+    M->Owner->matrix_destroy(M->Device);
+  free(M);
+}
+
+void mxfp_rt_device_gemm_f32(const void *AMatrix, const void *BMatrix,
+                             float *C) {
+  const RtMatrix *A = AMatrix, *B = BMatrix;
+  rt_check(A && B && C ? MXFP_OK : MXFP_ERR_ARGUMENT, "matrix product");
+  if (A->Device && B->Device && A->Owner == B->Owner &&
+      A->Owner->matrix_gemm(A->Device, B->Device, C) == MXFP_OK)
+    return;
+  rt_check(mxfp_gemm_f32(&A->Host, &B->Host, C), "matrix product");
 }
 
 float mxfp_rt_dot(int32_t AFmt, const uint8_t *AData, const uint8_t *AScales,

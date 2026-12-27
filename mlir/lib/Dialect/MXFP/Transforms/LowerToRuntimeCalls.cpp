@@ -58,6 +58,9 @@ private:
   MLIRContext *ctx() { return module.getContext(); }
 
   static bool isMatrix(Type type) { return isa<MatrixType>(type); }
+  static bool isDevice(Type type) { return isa<DeviceMatrixType>(type); }
+  /// A type that this pass replaces.
+  static bool isOurs(Type type) { return isMatrix(type) || isDevice(type); }
 
   /// The types that stand for a matrix.
   void appendPartTypes(SmallVectorImpl<Type> &types) {
@@ -72,6 +75,8 @@ private:
     for (Type type : types) {
       if (isMatrix(type))
         appendPartTypes(expanded);
+      else if (isDevice(type)) // the runtime's handle
+        expanded.push_back(LLVM::LLVMPointerType::get(ctx()));
       else
         expanded.push_back(type);
     }
@@ -84,6 +89,8 @@ private:
     for (Value value : values) {
       if (isMatrix(value.getType()))
         partsOf(value).appendTo(expanded);
+      else if (isDevice(value.getType()))
+        expanded.push_back(handleOf(value));
       else
         expanded.push_back(value);
     }
@@ -144,23 +151,29 @@ private:
   }
 
   MatrixParts partsOf(Value matrix);
+  Value handleOf(Value deviceMatrix);
 
   void expandBlockArguments(Block &block);
   void define(PackOp op);
   void define(QuantizeOp op);
   void define(func::CallOp op);
+  void define(ToDeviceOp op);
 
   void lower(DequantizeOp op);
   void lower(GlobalScaleOp op);
   void lower(MatmulTransposedOp op);
   void lower(DotOp op);
+  void lower(ReleaseOp op);
+  void lower(DeviceMatmulTransposedOp op);
   void lower(func::ReturnOp op);
   void lower(cf::BranchOp op);
   void lower(cf::CondBranchOp op);
 
   ModuleOp module;
-  /// The parts of the matrices seen so far.
+  /// The parts of the matrices seen so far, and the runtime's handles of
+  /// the matrices that are kept on a device.
   DenseMap<Value, MatrixParts> parts;
+  DenseMap<Value, Value> handles;
   /// Operations that defined matrices and have been replaced; they are
   /// erased once nothing refers to the matrices any more.
   SmallVector<Operation *> replaced;
@@ -187,10 +200,31 @@ MatrixParts Lowering::partsOf(Value matrix) {
   return parts.lookup(matrix);
 }
 
-/// Replaces each matrix argument of a block by five arguments.
+/// The handle of a matrix that is kept on a device, replacing the operation
+/// that defines it if that has not happened yet.
+Value Lowering::handleOf(Value deviceMatrix) {
+  auto it = handles.find(deviceMatrix);
+  if (it != handles.end())
+    return it->second;
+  Operation *def = deviceMatrix.getDefiningOp();
+  assert(def && "the handles of block arguments are recorded first");
+  if (auto toDevice = dyn_cast<ToDeviceOp>(def))
+    define(toDevice);
+  else
+    define(cast<func::CallOp>(def));
+  return handles.lookup(deviceMatrix);
+}
+
+/// Replaces each matrix argument of a block by five arguments, and each
+/// matrix that is kept on a device by its handle.
 void Lowering::expandBlockArguments(Block &block) {
   for (unsigned i = block.getNumArguments(); i-- > 0;) {
     BlockArgument arg = block.getArgument(i);
+    if (isDevice(arg.getType())) {
+      handles[arg] = block.insertArgument(
+          i + 1, LLVM::LLVMPointerType::get(ctx()), arg.getLoc());
+      continue;
+    }
     if (!isMatrix(arg.getType()))
       continue;
     SmallVector<Type> types;
@@ -265,6 +299,10 @@ void Lowering::define(func::CallOp op) {
                            expandTypes(op.getResultTypes()), operands);
   unsigned next = 0;
   for (Value result : op.getResults()) {
+    if (isDevice(result.getType())) {
+      handles[result] = call.getResult(next++);
+      continue;
+    }
     if (!isMatrix(result.getType())) {
       result.replaceAllUsesWith(call.getResult(next++));
       continue;
@@ -275,6 +313,35 @@ void Lowering::define(func::CallOp op) {
     next += kNumParts;
   }
   replaced.push_back(op);
+}
+
+void Lowering::define(ToDeviceOp op) {
+  if (!defined.insert(op).second)
+    return;
+  MatrixParts m = partsOf(op.getMatrix());
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  handles[op.getResult()] = callRuntime(
+      b, loc, "mxfp_rt_matrix_to_device", LLVM::LLVMPointerType::get(ctx()),
+      {formatOf(b, loc, op.getMatrix()), m.data, m.scales, m.global, m.rows,
+       m.cols});
+  replaced.push_back(op);
+}
+
+void Lowering::lower(ReleaseOp op) {
+  Value handle = handleOf(op.getMatrix());
+  OpBuilder b(op);
+  callRuntime(b, op.getLoc(), "mxfp_rt_matrix_release", Type(), {handle});
+  op.erase();
+}
+
+void Lowering::lower(DeviceMatmulTransposedOp op) {
+  Value lhs = handleOf(op.getLhs()), rhs = handleOf(op.getRhs());
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  callRuntime(b, loc, "mxfp_rt_device_gemm_f32", Type(),
+              {lhs, rhs, toPointer(b, loc, op.getDst())});
+  op.erase();
 }
 
 void Lowering::lower(DequantizeOp op) {
@@ -358,14 +425,14 @@ LogicalResult Lowering::run() {
     for (Region &region : op->getRegions())
       for (Block &block : region)
         for (BlockArgument arg : block.getArguments())
-          if (isMatrix(arg.getType())) {
+          if (isOurs(arg.getType())) {
             emitError(arg.getLoc())
                 << "!mxfp.matrix as a block argument of '" << op->getName()
                 << "' is not supported by this lowering";
             failed = true;
           }
-    bool touchesMatrix = llvm::any_of(op->getOperandTypes(), isMatrix) ||
-                         llvm::any_of(op->getResultTypes(), isMatrix);
+    bool touchesMatrix = llvm::any_of(op->getOperandTypes(), isOurs) ||
+                         llvm::any_of(op->getResultTypes(), isOurs);
     if (isa<MXFPDialect>(op->getDialect()) ||
         (touchesMatrix &&
          isa<func::CallOp, func::ReturnOp, cf::BranchOp, cf::CondBranchOp>(
@@ -392,6 +459,12 @@ LogicalResult Lowering::run() {
       define(quantize);
     else if (auto call = dyn_cast<func::CallOp>(op))
       define(call);
+    else if (auto toDevice = dyn_cast<ToDeviceOp>(op))
+      define(toDevice);
+    else if (auto release = dyn_cast<ReleaseOp>(op))
+      lower(release);
+    else if (auto deviceMatmul = dyn_cast<DeviceMatmulTransposedOp>(op))
+      lower(deviceMatmul);
     else if (auto dequantize = dyn_cast<DequantizeOp>(op))
       lower(dequantize);
     else if (auto global = dyn_cast<GlobalScaleOp>(op))
@@ -418,7 +491,7 @@ LogicalResult Lowering::run() {
   for (func::FuncOp function : functions) {
     for (Block &block : function.getBody())
       block.eraseArguments(
-          [](BlockArgument arg) { return isMatrix(arg.getType()); });
+          [](BlockArgument arg) { return isOurs(arg.getType()); });
     FunctionType type = function.getFunctionType();
     function.setType(FunctionType::get(ctx(), expandTypes(type.getInputs()),
                                        expandTypes(type.getResults())));

@@ -252,20 +252,49 @@ MXFP_API float mxfp_rt_dot(int32_t afmt, const uint8_t *adata,
                            const uint8_t *bscales, float bglobal, size_t brows,
                            size_t brow, size_t cols);
 
-/* An accelerator for mxfp_rt_gemm_f32: a function with the interface of
-   mxfp_gemm_f32 that mxfp_rt_gemm_f32 tries first.  If it returns anything
-   but MXFP_OK, the product is computed here as usual, so an accelerator can
+/* An accelerator for the entry points above: functions that they try
+   first.  Each may be NULL.  If one returns anything but MXFP_OK (or NULL,
+   for matrix_create), the work is done here as usual, so an accelerator can
    decline what it does not handle (MXFP_ERR_UNSUPPORTED) and cannot make a
-   product fail.  NULL removes it.
+   product fail.  mxfp_rt_set_accelerator(NULL) removes it.
 
    libmxfp_cuda installs one when it is loaded, which is how code that a
    compiler generated uses a GPU without being compiled for it.  With an
    accelerator the results agree with the ones computed here to rounding,
-   not to the last bit.  Only mxfp_rt_gemm_f32 is affected: mxfp_gemm_f32
-   always computes here. */
-typedef int (*mxfp_rt_gemm_fn)(const mxfp_tensor *a, const mxfp_tensor *b,
-                               float *c);
-MXFP_API void mxfp_rt_set_gemm_accelerator(mxfp_rt_gemm_fn accelerator);
+   not to the last bit.  Only the mxfp_rt_ functions are affected:
+   mxfp_gemm_f32 always computes here. */
+typedef struct mxfp_rt_accelerator {
+  /* The interface of mxfp_gemm_f32. */
+  int (*gemm)(const mxfp_tensor *a, const mxfp_tensor *b, float *c);
+  /* A copy of a matrix on the device, or NULL; its release; and the product
+     of two such copies, written to host memory. */
+  void *(*matrix_create)(const mxfp_tensor *host);
+  void (*matrix_destroy)(void *matrix);
+  int (*matrix_gemm)(const void *a, const void *b, float *c);
+} mxfp_rt_accelerator;
+
+/* The structure must stay valid while it is installed. */
+MXFP_API void mxfp_rt_set_accelerator(const mxfp_rt_accelerator *accelerator);
+
+/* Matrices that stay on a device between products, for compiler-generated
+   code (the MLIR dialect's !mxfp.device_matrix).
+
+   mxfp_rt_matrix_to_device returns a handle for the matrix.  If an
+   accelerator is installed and takes the matrix, a copy now lives on its
+   device and products of such handles run there without copying the
+   operands again.  Otherwise the handle refers to the host buffers and the
+   products are computed here.  Either way the buffers must stay valid and
+   unchanged until mxfp_rt_matrix_release, which frees the handle and the
+   copy.
+
+   mxfp_rt_device_gemm_f32 is c = a * transpose(b) for two handles, written
+   to host memory.  Like the other mxfp_rt_ functions, these abort on an
+   error. */
+MXFP_API void *mxfp_rt_matrix_to_device(int32_t fmt, const uint8_t *data,
+                                        const uint8_t *scales, float global,
+                                        size_t rows, size_t cols);
+MXFP_API void mxfp_rt_matrix_release(void *matrix);
+MXFP_API void mxfp_rt_device_gemm_f32(const void *a, const void *b, float *c);
 
 /*--- Kernels ----------------------------------------------------------------*/
 

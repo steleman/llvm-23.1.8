@@ -89,8 +89,45 @@ int64_t MatrixType::getRowScales() const {
   return (cols + block - 1) / block;
 }
 
+static LogicalResult verifyShape(function_ref<InFlightDiagnostic()> emitError,
+                                 ArrayRef<int64_t> shape);
+
 LogicalResult MatrixType::verify(function_ref<InFlightDiagnostic()> emitError,
                                  Format format, ArrayRef<int64_t> shape) {
+  return verifyShape(emitError, shape);
+}
+
+/// `<` format `,` rows `x` cols `>`, shared by the two types.
+static ParseResult parseFormatAndShape(AsmParser &parser, Format &format,
+                                       SmallVectorImpl<int64_t> &shape,
+                                       SMLoc &shapeLoc) {
+  SMLoc formatLoc;
+  StringRef keyword;
+  if (parser.parseLess() || parser.getCurrentLocation(&formatLoc) ||
+      parser.parseKeyword(&keyword))
+    return failure();
+  std::optional<Format> parsed = symbolizeFormat(keyword);
+  if (!parsed)
+    return parser.emitError(formatLoc)
+           << "unknown format '" << keyword
+           << "'; expected one of mxfp8_e4m3, mxfp8_e5m2, mxfp4, nvfp4, "
+              "fp8_e4m3, fp8_e5m2, fp8_b128_e4m3, fp8_b128_e5m2";
+  format = *parsed;
+  return failure(parser.parseComma() || parser.getCurrentLocation(&shapeLoc) ||
+                 parser.parseDimensionList(shape, /*allowDynamic=*/true,
+                                           /*withTrailingX=*/false) ||
+                 parser.parseGreater());
+}
+
+static void printFormatAndShape(AsmPrinter &printer, Format format,
+                                ArrayRef<int64_t> shape) {
+  printer << "<" << stringifyFormat(format) << ", ";
+  printer.printDimensionList(shape);
+  printer << ">";
+}
+
+static LogicalResult verifyShape(function_ref<InFlightDiagnostic()> emitError,
+                                 ArrayRef<int64_t> shape) {
   if (shape.size() != 2)
     return emitError() << "expected two dimensions, rows x columns, but got "
                        << shape.size();
@@ -101,34 +138,37 @@ LogicalResult MatrixType::verify(function_ref<InFlightDiagnostic()> emitError,
 }
 
 Type MatrixType::parse(AsmParser &parser) {
-  SMLoc formatLoc;
-  StringRef keyword;
+  Format format;
   SmallVector<int64_t, 2> shape;
-  if (parser.parseLess() || parser.getCurrentLocation(&formatLoc) ||
-      parser.parseKeyword(&keyword))
-    return {};
-  std::optional<Format> format = symbolizeFormat(keyword);
-  if (!format) {
-    parser.emitError(formatLoc)
-        << "unknown format '" << keyword
-        << "'; expected one of mxfp8_e4m3, mxfp8_e5m2, mxfp4, nvfp4, "
-           "fp8_e4m3, fp8_e5m2, fp8_b128_e4m3, fp8_b128_e5m2";
-    return {};
-  }
   SMLoc shapeLoc;
-  if (parser.parseComma() || parser.getCurrentLocation(&shapeLoc) ||
-      parser.parseDimensionList(shape, /*allowDynamic=*/true,
-                                /*withTrailingX=*/false) ||
-      parser.parseGreater())
+  if (parseFormatAndShape(parser, format, shape, shapeLoc))
     return {};
-  return parser.getChecked<MatrixType>(shapeLoc, parser.getContext(), *format,
+  return parser.getChecked<MatrixType>(shapeLoc, parser.getContext(), format,
                                        ArrayRef<int64_t>(shape));
 }
 
 void MatrixType::print(AsmPrinter &printer) const {
-  printer << "<" << stringifyFormat(getFormat()) << ", ";
-  printer.printDimensionList(getShape());
-  printer << ">";
+  printFormatAndShape(printer, getFormat(), getShape());
+}
+
+LogicalResult
+DeviceMatrixType::verify(function_ref<InFlightDiagnostic()> emitError,
+                         Format format, ArrayRef<int64_t> shape) {
+  return verifyShape(emitError, shape);
+}
+
+Type DeviceMatrixType::parse(AsmParser &parser) {
+  Format format;
+  SmallVector<int64_t, 2> shape;
+  SMLoc shapeLoc;
+  if (parseFormatAndShape(parser, format, shape, shapeLoc))
+    return {};
+  return parser.getChecked<DeviceMatrixType>(shapeLoc, parser.getContext(),
+                                             format, ArrayRef<int64_t>(shape));
+}
+
+void DeviceMatrixType::print(AsmPrinter &printer) const {
+  printFormatAndShape(printer, getFormat(), getShape());
 }
 
 //===----------------------------------------------------------------------===//
@@ -233,6 +273,31 @@ LogicalResult DequantizeOp::verify() {
 
 LogicalResult MatmulTransposedOp::verify() {
   MatrixType lhs = getLhs().getType(), rhs = getRhs().getType();
+  if (failed(verifyOperands(*this, lhs, rhs)) ||
+      failed(verifyContiguous(*this, getDst(), "the destination")))
+    return failure();
+  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  if (!compatible(lhs.getRows(), shape[0]) ||
+      !compatible(rhs.getRows(), shape[1]))
+    return emitOpError() << "destination must have the rows of the first "
+                            "operand by the rows of the second ("
+                         << lhs.getRows() << "x" << rhs.getRows()
+                         << ") but has " << shape[0] << "x" << shape[1];
+  return success();
+}
+
+LogicalResult ToDeviceOp::verify() {
+  if (getResult().getType().getHostType() != getMatrix().getType())
+    return emitOpError() << "result must have the format and the shape of "
+                            "the operand, "
+                         << getMatrix().getType() << ", but is "
+                         << getResult().getType();
+  return success();
+}
+
+LogicalResult DeviceMatmulTransposedOp::verify() {
+  MatrixType lhs = getLhs().getType().getHostType();
+  MatrixType rhs = getRhs().getType().getHostType();
   if (failed(verifyOperands(*this, lhs, rhs)) ||
       failed(verifyContiguous(*this, getDst(), "the destination")))
     return failure();

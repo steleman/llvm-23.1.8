@@ -86,19 +86,23 @@ MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
 
 /*--- Code that a compiler generated -----------------------------------------*/
 
-/* When this library is loaded it installs itself as the accelerator of
-   mxfp_rt_gemm_f32 (see mxfp_rt_set_gemm_accelerator in <mxfp/mxfp.h>),
-   which is what the MLIR `mxfp` dialect lowers `mxfp.matmul_transposed`
-   to.  A program compiled from that dialect therefore uses the GPU when it
-   is linked with, or simply loads, this library, and the processor
-   otherwise, without being recompiled.
+/* When this library is loaded it installs itself as the accelerator of the
+   mxfp_rt_ functions (see mxfp_rt_set_accelerator in <mxfp/mxfp.h>), which
+   are what the MLIR `mxfp` dialect lowers its products to:
+   mxfp_rt_gemm_f32 for `mxfp.matmul_transposed`, and
+   mxfp_rt_matrix_to_device and mxfp_rt_device_gemm_f32 for matrices that
+   the program keeps on the device (`!mxfp.device_matrix`).  A program compiled
+   from that dialect therefore uses the GPU when it is linked with, or simply
+   loads, this library, and the processor otherwise, without being recompiled.
 
-   The GPU gets the products that it has a kernel for and that are large
-   enough to be worth the copies: at least 4 * 2^20 element products (rows of
-   a times rows of b times columns).  Everything else is computed by
-   libmxfp.  mxfp_cuda_rt_enable(0) switches this off and (1) on again.
-   With the environment variable MXFP_RT_VERBOSE set, each product that
-   reaches the accelerator is reported on stderr. */
+   Of the products whose operands are in host memory, the GPU gets those
+   that it has a kernel for and that are large enough to be worth the
+   copies: at least 4 * 2^20 element products (rows of a times rows of b
+   times columns).  Products of matrices that are on the device run there
+   whatever their size.  Everything else is computed by libmxfp.
+   mxfp_cuda_rt_enable(0) switches this off and (1) on again. With the
+   environment variable MXFP_RT_VERBOSE set, each product that reaches the
+   accelerator is reported on stderr. */
 MXFP_API void mxfp_cuda_rt_enable(int enable);
 
 #ifdef __cplusplus
