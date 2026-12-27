@@ -1296,20 +1296,14 @@ define float @fcvt_s_bf16(bfloat %a) nounwind {
 }
 
 define bfloat @fcvt_bf16_d(double %a) nounwind {
-; RV32IZFBFMIN-LABEL: fcvt_bf16_d:
-; RV32IZFBFMIN:       # %bb.0:
-; RV32IZFBFMIN-NEXT:    addi sp, sp, -16
-; RV32IZFBFMIN-NEXT:    sw ra, 12(sp) # 4-byte Folded Spill
-; RV32IZFBFMIN-NEXT:    call __truncdfbf2
-; RV32IZFBFMIN-NEXT:    lw ra, 12(sp) # 4-byte Folded Reload
-; RV32IZFBFMIN-NEXT:    addi sp, sp, 16
-; RV32IZFBFMIN-NEXT:    ret
-;
-; R32IDZFBFMIN-LABEL: fcvt_bf16_d:
-; R32IDZFBFMIN:       # %bb.0:
-; R32IDZFBFMIN-NEXT:    fcvt.s.d fa5, fa0
-; R32IDZFBFMIN-NEXT:    fcvt.bf16.s fa0, fa5
-; R32IDZFBFMIN-NEXT:    ret
+; CHECK32ZFBFMIN-LABEL: fcvt_bf16_d:
+; CHECK32ZFBFMIN:       # %bb.0:
+; CHECK32ZFBFMIN-NEXT:    addi sp, sp, -16
+; CHECK32ZFBFMIN-NEXT:    sw ra, 12(sp) # 4-byte Folded Spill
+; CHECK32ZFBFMIN-NEXT:    call __truncdfbf2
+; CHECK32ZFBFMIN-NEXT:    lw ra, 12(sp) # 4-byte Folded Reload
+; CHECK32ZFBFMIN-NEXT:    addi sp, sp, 16
+; CHECK32ZFBFMIN-NEXT:    ret
 ;
 ; RV32ID-LABEL: fcvt_bf16_d:
 ; RV32ID:       # %bb.0:
@@ -1324,20 +1318,14 @@ define bfloat @fcvt_bf16_d(double %a) nounwind {
 ; RV32ID-NEXT:    addi sp, sp, 16
 ; RV32ID-NEXT:    ret
 ;
-; RV64IZFBFMIN-LABEL: fcvt_bf16_d:
-; RV64IZFBFMIN:       # %bb.0:
-; RV64IZFBFMIN-NEXT:    addi sp, sp, -16
-; RV64IZFBFMIN-NEXT:    sd ra, 8(sp) # 8-byte Folded Spill
-; RV64IZFBFMIN-NEXT:    call __truncdfbf2
-; RV64IZFBFMIN-NEXT:    ld ra, 8(sp) # 8-byte Folded Reload
-; RV64IZFBFMIN-NEXT:    addi sp, sp, 16
-; RV64IZFBFMIN-NEXT:    ret
-;
-; RV64IDZFBFMIN-LABEL: fcvt_bf16_d:
-; RV64IDZFBFMIN:       # %bb.0:
-; RV64IDZFBFMIN-NEXT:    fcvt.s.d fa5, fa0
-; RV64IDZFBFMIN-NEXT:    fcvt.bf16.s fa0, fa5
-; RV64IDZFBFMIN-NEXT:    ret
+; CHECK64ZFBFMIN-LABEL: fcvt_bf16_d:
+; CHECK64ZFBFMIN:       # %bb.0:
+; CHECK64ZFBFMIN-NEXT:    addi sp, sp, -16
+; CHECK64ZFBFMIN-NEXT:    sd ra, 8(sp) # 8-byte Folded Spill
+; CHECK64ZFBFMIN-NEXT:    call __truncdfbf2
+; CHECK64ZFBFMIN-NEXT:    ld ra, 8(sp) # 8-byte Folded Reload
+; CHECK64ZFBFMIN-NEXT:    addi sp, sp, 16
+; CHECK64ZFBFMIN-NEXT:    ret
 ;
 ; RV64ID-LABEL: fcvt_bf16_d:
 ; RV64ID:       # %bb.0:

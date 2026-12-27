@@ -724,6 +724,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
   }
 
   if (Subtarget.hasStdExtZfbfmin()) {
+    // f64 -> bf16 needs care: see LowerOperation.
+    setOperationAction(ISD::FP_ROUND, MVT::bf16, Custom);
     setOperationAction(ISD::BITCAST, MVT::i16, Custom);
     setOperationAction(ISD::ConstantFP, MVT::bf16, Expand);
     setOperationAction(ISD::SELECT_CC, MVT::bf16, Expand);
@@ -8393,8 +8395,22 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
     if (isPromotedOpNeedingSplit(Op, Subtarget, *this))
       return SplitVectorOp(Op, DAG);
     return lowerFMAXIMUM_FMINIMUM(Op, DAG, Subtarget);
-  case ISD::FP_EXTEND:
   case ISD::FP_ROUND:
+    if (Op.getValueType() == MVT::bf16) {
+      // f32 -> bf16 is fcvt.bf16.s.  f64 -> bf16 cannot be fcvt.s.d followed
+      // by that: each rounds to nearest, and two such roundings are not one
+      // (0x1.0100000001p+0 would become 1.0, not 1.0078125).  The library
+      // function rounds once.
+      if (Op.getOperand(0).getValueType() != MVT::f64)
+        return Op;
+      SDLoc DL(Op);
+      MakeLibCallOptions CallOptions;
+      RTLIB::Libcall LC = RTLIB::getFPROUND(MVT::f64, MVT::bf16);
+      return makeLibCall(DAG, LC, MVT::bf16, Op.getOperand(0), CallOptions, DL)
+          .first;
+    }
+    return lowerVectorFPExtendOrRound(Op, DAG);
+  case ISD::FP_EXTEND:
     return lowerVectorFPExtendOrRound(Op, DAG);
   case ISD::STRICT_FP_ROUND:
   case ISD::STRICT_FP_EXTEND:
