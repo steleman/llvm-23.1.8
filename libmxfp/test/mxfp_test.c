@@ -674,7 +674,58 @@ static void test_swizzle(void) {
   CHECK(mxfp_swizzle_scales(In, 1, 1, NULL) == MXFP_ERR_ARGUMENT, "null");
 }
 
+// The entry points for compiler-generated code against the ordinary ones.
+static void test_rt(void) {
+  enum { M = 3, N = 2, K = 80 };
+  static float A[M * K], B[N * K], Out[M * K], Out2[M * K], C[M * N], C2[M * N];
+  static uint16_t ABF[M * K], OutBF[M * K], OutBF2[M * K];
+  static uint8_t AD[M * K], AS[M * K], AD2[M * K], AS2[M * K], BD[N * K],
+      BS[N * K];
+  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F)
+    for (int Stochastic = 0; Stochastic < 2; ++Stochastic) {
+      for (int I = 0; I < M * K; ++I) {
+        A[I] = rnd_normal();
+        ABF[I] = mxfp_bf16_from_f32(A[I]);
+      }
+      for (int I = 0; I < N * K; ++I)
+        B[I] = rnd_normal() * 4.0f;
+      mxfp_quantize_options Opt = {
+          Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, 99};
+      float G = 1.0f, GB = 1.0f;
+      mxfp_quantize_f32((mxfp_format)F, A, M, K, AD, AS, &G, &Opt);
+      float G2 = mxfp_rt_quantize_f32(F, A, M, K, AD2, AS2, Stochastic, 99);
+      size_t Bytes = M * mxfp_data_bytes((mxfp_format)F, K);
+      size_t NS = M * mxfp_scale_count((mxfp_format)F, K);
+      CHECK(G == G2 && !memcmp(AD, AD2, Bytes) && !memcmp(AS, AS2, NS),
+            "format %d: rt quantize", F);
+      G2 = mxfp_rt_quantize_bf16(F, ABF, M, K, AD2, AS2, Stochastic, 99);
+      mxfp_quantize_bf16((mxfp_format)F, ABF, M, K, AD, AS, &G, &Opt);
+      CHECK(G == G2 && !memcmp(AD, AD2, Bytes) && !memcmp(AS, AS2, NS),
+            "format %d: rt quantize bf16", F);
+
+      mxfp_dequantize_f32((mxfp_format)F, AD, AS, G, M, K, Out);
+      mxfp_rt_dequantize_f32(F, AD, AS, G, M, K, Out2);
+      CHECK(!memcmp(Out, Out2, sizeof(Out)), "format %d: rt dequantize", F);
+      mxfp_dequantize_bf16((mxfp_format)F, AD, AS, G, M, K, OutBF);
+      mxfp_rt_dequantize_bf16(F, AD, AS, G, M, K, OutBF2);
+      CHECK(!memcmp(OutBF, OutBF2, sizeof(OutBF)), "format %d: rt bf16", F);
+
+      mxfp_quantize_f32((mxfp_format)F, B, N, K, BD, BS, &GB, NULL);
+      mxfp_tensor TA = {(mxfp_format)F, AD, AS, G, M, K};
+      mxfp_tensor TB = {(mxfp_format)F, BD, BS, GB, N, K};
+      mxfp_gemm_f32(&TA, &TB, C);
+      mxfp_rt_gemm_f32(F, AD, AS, G, M, F, BD, BS, GB, N, K, C2);
+      CHECK(!memcmp(C, C2, sizeof(C)), "format %d: rt gemm", F);
+      for (int I = 0; I < M; ++I)
+        for (int J = 0; J < N; ++J)
+          CHECK(bits_of(mxfp_rt_dot(F, AD, AS, G, M, I, F, BD, BS, GB, N, J,
+                                    K)) == bits_of(C[I * N + J]),
+                "format %d: rt dot %d %d", F, I, J);
+    }
+}
+
 int main(void) {
+  test_rt();
   test_swizzle();
   test_kernels();
   test_elements();

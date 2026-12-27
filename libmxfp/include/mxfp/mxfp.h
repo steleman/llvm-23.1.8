@@ -200,6 +200,40 @@ MXFP_API int mxfp_swizzle_scales(const uint8_t *scales, size_t rows,
 MXFP_API int mxfp_unswizzle_scales(const uint8_t *swizzled, size_t rows,
                                    size_t scales_per_row, uint8_t *out);
 
+/*--- Entry points for compiler-generated code -------------------------------*/
+
+/* The same operations with every argument a scalar or a pointer, so that a
+   compiler can call them without building structures (the MLIR `mxfp`
+   dialect lowers to these).  They cannot report an error: on one, they print
+   a message and call abort().  `fmt` is an mxfp_format.
+
+   mxfp_rt_quantize_* return the global scale (1 for a format without one)
+   and round stochastically, with `seed`, if `stochastic` is nonzero.
+   mxfp_rt_dot is the product of row `arow` of a and row `brow` of b. */
+MXFP_API float mxfp_rt_quantize_f32(int32_t fmt, const float *src, size_t rows,
+                                    size_t cols, uint8_t *data, uint8_t *scales,
+                                    int32_t stochastic, uint64_t seed);
+MXFP_API float mxfp_rt_quantize_bf16(int32_t fmt, const uint16_t *src,
+                                     size_t rows, size_t cols, uint8_t *data,
+                                     uint8_t *scales, int32_t stochastic,
+                                     uint64_t seed);
+MXFP_API void mxfp_rt_dequantize_f32(int32_t fmt, const uint8_t *data,
+                                     const uint8_t *scales, float global,
+                                     size_t rows, size_t cols, float *dst);
+MXFP_API void mxfp_rt_dequantize_bf16(int32_t fmt, const uint8_t *data,
+                                      const uint8_t *scales, float global,
+                                      size_t rows, size_t cols, uint16_t *dst);
+MXFP_API void mxfp_rt_gemm_f32(int32_t afmt, const uint8_t *adata,
+                               const uint8_t *ascales, float aglobal,
+                               size_t arows, int32_t bfmt, const uint8_t *bdata,
+                               const uint8_t *bscales, float bglobal,
+                               size_t brows, size_t cols, float *c);
+MXFP_API float mxfp_rt_dot(int32_t afmt, const uint8_t *adata,
+                           const uint8_t *ascales, float aglobal, size_t arows,
+                           size_t arow, int32_t bfmt, const uint8_t *bdata,
+                           const uint8_t *bscales, float bglobal, size_t brows,
+                           size_t brow, size_t cols);
+
 /*--- Kernels ----------------------------------------------------------------*/
 
 /* The products use vector instructions where the processor has them: "avx2"

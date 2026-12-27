@@ -21,6 +21,7 @@
 #include "mxfp/mxfp.h"
 #include "mxfp_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -969,4 +970,82 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
   }
   free(F);
   return MXFP_OK;
+}
+
+//===----------------------------------------------------------------------===//
+// Entry points for compiler-generated code
+//===----------------------------------------------------------------------===//
+
+static void rt_check(int Result, const char *What) {
+  if (Result == MXFP_OK)
+    return;
+  fprintf(stderr, "libmxfp: %s failed: %s\n", What,
+          Result == MXFP_ERR_FORMAT     ? "unknown format"
+          : Result == MXFP_ERR_ARGUMENT ? "invalid argument"
+          : Result == MXFP_ERR_MEMORY   ? "out of memory"
+                                        : "unknown error");
+  abort();
+}
+
+static float rt_quantize(int32_t Fmt, const Source *Src, size_t Rows,
+                         size_t Cols, uint8_t *Data, uint8_t *Scales,
+                         int32_t Stochastic, uint64_t Seed) {
+  mxfp_quantize_options Options = {
+      Stochastic ? MXFP_ROUND_STOCHASTIC : MXFP_ROUND_NEAREST_EVEN, Seed};
+  float Global = 1.0f;
+  rt_check(quantize((mxfp_format)Fmt, Src, Rows, Cols, Data, Scales, &Global,
+                    &Options),
+           "quantize");
+  return Global;
+}
+
+float mxfp_rt_quantize_f32(int32_t Fmt, const float *Src, size_t Rows,
+                           size_t Cols, uint8_t *Data, uint8_t *Scales,
+                           int32_t Stochastic, uint64_t Seed) {
+  Source S = {Src, NULL};
+  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed);
+}
+
+float mxfp_rt_quantize_bf16(int32_t Fmt, const uint16_t *Src, size_t Rows,
+                            size_t Cols, uint8_t *Data, uint8_t *Scales,
+                            int32_t Stochastic, uint64_t Seed) {
+  Source S = {NULL, Src};
+  return rt_quantize(Fmt, &S, Rows, Cols, Data, Scales, Stochastic, Seed);
+}
+
+void mxfp_rt_dequantize_f32(int32_t Fmt, const uint8_t *Data,
+                            const uint8_t *Scales, float Global, size_t Rows,
+                            size_t Cols, float *Dst) {
+  rt_check(
+      dequantize((mxfp_format)Fmt, Data, Scales, Global, Rows, Cols, Dst, NULL),
+      "dequantize");
+}
+
+void mxfp_rt_dequantize_bf16(int32_t Fmt, const uint8_t *Data,
+                             const uint8_t *Scales, float Global, size_t Rows,
+                             size_t Cols, uint16_t *Dst) {
+  rt_check(
+      dequantize((mxfp_format)Fmt, Data, Scales, Global, Rows, Cols, NULL, Dst),
+      "dequantize");
+}
+
+void mxfp_rt_gemm_f32(int32_t AFmt, const uint8_t *AData,
+                      const uint8_t *AScales, float AGlobal, size_t ARows,
+                      int32_t BFmt, const uint8_t *BData,
+                      const uint8_t *BScales, float BGlobal, size_t BRows,
+                      size_t Cols, float *C) {
+  mxfp_tensor A = {(mxfp_format)AFmt, AData, AScales, AGlobal, ARows, Cols};
+  mxfp_tensor B = {(mxfp_format)BFmt, BData, BScales, BGlobal, BRows, Cols};
+  rt_check(mxfp_gemm_f32(&A, &B, C), "matrix product");
+}
+
+float mxfp_rt_dot(int32_t AFmt, const uint8_t *AData, const uint8_t *AScales,
+                  float AGlobal, size_t ARows, size_t ARow, int32_t BFmt,
+                  const uint8_t *BData, const uint8_t *BScales, float BGlobal,
+                  size_t BRows, size_t BRow, size_t Cols) {
+  mxfp_tensor A = {(mxfp_format)AFmt, AData, AScales, AGlobal, ARows, Cols};
+  mxfp_tensor B = {(mxfp_format)BFmt, BData, BScales, BGlobal, BRows, Cols};
+  float Result = 0.0f;
+  rt_check(mxfp_dot(&A, ARow, &B, BRow, &Result), "dot product");
+  return Result;
 }
