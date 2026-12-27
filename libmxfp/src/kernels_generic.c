@@ -13,6 +13,11 @@
 
 const mxfp_kernels *mxfp_kernels_native(void) { return NULL; }
 
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  (void)Index;
+  return NULL;
+}
+
 #else
 
 // ISO C does not allow an empty translation unit.

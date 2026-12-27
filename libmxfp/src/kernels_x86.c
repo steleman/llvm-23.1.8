@@ -298,7 +298,9 @@ static const mxfp_kernels Avx2Kernels = {"avx2",
                                          avx2_decode_f32,
                                          avx2_fp4_block_sums,
                                          avx2_e4m3_block_sums,
-                                         avx2_f64_block_sums};
+                                         avx2_f64_block_sums,
+                                         NULL,
+                                         NULL};
 
 const mxfp_kernels *mxfp_kernels_native(void) {
   unsigned A, B, C, D;
@@ -314,5 +316,101 @@ const mxfp_kernels *mxfp_kernels_native(void) {
     return NULL;
   return &Avx2Kernels;
 }
+
+//--- AMX --------------------------------------------------------------------//
+//
+// A tile holds up to 16 rows of 64 bytes, and one instruction multiplies two
+// tiles of signed bytes into a tile of 32-bit sums: C[m][n] += sum over k and
+// t < 4 of A[m][4k + t] * B[k][4n + t].  A is the rows of the first operand
+// as they are; B is the rows of the second with their columns taken four at
+// a time, which is how its tile wants them.
+//
+// This code has been compiled but never run: neither a processor nor an
+// emulator with AMX was available where it was written.  It is therefore
+// only used when selected by name.
+
+#if defined(__linux__)
+
+#include <string.h>
+#include <sys/syscall.h>
+
+// <unistd.h> only declares this with extensions enabled.
+long syscall(long Number, ...);
+
+#define AMX __attribute__((target("amx-tile,amx-int8")))
+
+static size_t amx_fp4_tile_rows(void) { return 16; }
+
+AMX static void amx_fp4_tile_sums(const int8_t *A, size_t AStride, size_t ARows,
+                                  const int8_t *B, size_t BStride, size_t BRows,
+                                  size_t Block, int32_t *Out) {
+  struct {
+    uint8_t Palette, StartRow, Reserved[14];
+    uint16_t ColsB[16];
+    uint8_t Rows[16];
+  } __attribute__((aligned(64))) Config;
+  memset(&Config, 0, sizeof(Config));
+  Config.Palette = 1;
+  Config.Rows[0] = (uint8_t)ARows; // A: ARows x Block bytes
+  Config.ColsB[0] = (uint16_t)Block;
+  Config.Rows[1] = (uint8_t)(Block / 4); // B: a row for every four columns
+  Config.ColsB[1] = (uint16_t)(BRows * 4);
+  Config.Rows[2] = (uint8_t)ARows; // C: ARows x BRows sums
+  Config.ColsB[2] = (uint16_t)(BRows * 4);
+
+  int8_t QB[8 * 64];
+  int32_t C[16 * 16];
+  for (size_t Q = 0; Q < Block / 4; ++Q)
+    for (size_t J = 0; J < BRows; ++J)
+      memcpy(QB + Q * 64 + 4 * J, B + J * BStride + 4 * Q, 4);
+
+  _tile_loadconfig(&Config);
+  _tile_zero(2);
+  _tile_loadd(0, A, AStride);
+  _tile_loadd(1, QB, 64);
+  _tile_dpbssd(2, 0, 1);
+  _tile_stored(2, C, 64);
+  _tile_release();
+  for (size_t I = 0; I < ARows; ++I)
+    memcpy(Out + I * BRows, C + I * 16, BRows * sizeof(int32_t));
+}
+
+static const mxfp_kernels AmxKernels = {"amx",
+                                        avx2_amax_f32,
+                                        avx2_encode_f32,
+                                        avx2_decode_f32,
+                                        avx2_fp4_block_sums,
+                                        avx2_e4m3_block_sums,
+                                        avx2_f64_block_sums,
+                                        amx_fp4_tile_rows,
+                                        amx_fp4_tile_sums};
+
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  if (Index != 0 || !mxfp_kernels_native())
+    return NULL;
+  unsigned A, B, C, D;
+  // AMX tiles and 8-bit integer products.
+  if (!__get_cpuid_count(7, 0, &A, &B, &C, &D) || !(D & (1u << 24)) ||
+      !(D & (1u << 25)))
+    return NULL;
+  // The system only saves the tile registers of a process that asks for
+  // them: ARCH_REQ_XCOMP_PERM for the tile data, state component 18.
+  if (syscall(SYS_arch_prctl, 0x1023, 18) != 0)
+    return NULL;
+  unsigned XCR0Lo, XCR0Hi;
+  __asm__("xgetbv" : "=a"(XCR0Lo), "=d"(XCR0Hi) : "c"(0));
+  if ((XCR0Lo & (3u << 17)) != (3u << 17))
+    return NULL;
+  return &AmxKernels;
+}
+
+#else // !__linux__
+
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  (void)Index;
+  return NULL;
+}
+
+#endif
 
 #endif // __x86_64__

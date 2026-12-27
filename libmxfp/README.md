@@ -127,6 +127,17 @@ first used:
 | `rvv` | `src/kernels_riscv.c` | Linux reports the V extension; any vector length |
 | `reference` | `src/mxfp.c` | otherwise |
 
+Two more sets exist for hardware that multiplies matrices. They are only
+used when selected with `mxfp_select_kernel()`, because nothing measured
+shows them to be faster (`mxfp_kernel_available()` lists what a processor
+offers):
+
+| Name | Where | What |
+|---|---|---|
+| `sme` | `src/kernels_aarch64.c` | Matrix products of 4-bit formats with the SME ZA array (outer products of signed bytes); tested under qemu at two vector lengths |
+| `amx` | `src/kernels_x86.c` | The same with AMX tiles; compiled but never run, for want of a processor or an emulator with AMX |
+| `reference-tiles` | `src/mxfp.c` | The portable code through the path those two take, so that it is tested everywhere |
+
 They cover:
 
 - quantization: the largest magnitude of each block, and encoding the

@@ -264,8 +264,86 @@ static const mxfp_kernels NeonKernels = {"neon",
                                          neon_decode_f32,
                                          neon_fp4_block_sums,
                                          neon_e4m3_block_sums,
-                                         neon_f64_block_sums};
+                                         neon_f64_block_sums,
+                                         NULL,
+                                         NULL};
 
 const mxfp_kernels *mxfp_kernels_native(void) { return &NeonKernels; }
+
+//--- SME --------------------------------------------------------------------//
+//
+// The ZA array accumulates outer products of vectors of signed bytes taken
+// four at a time: with the bytes of four columns of every row of A in one
+// vector and those of every row of B in another, one instruction adds the
+// products of those four columns to all the dot products at once.
+
+#if defined(__linux__)
+
+#include <arm_sme.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+#ifndef HWCAP2_SME
+#define HWCAP2_SME (1UL << 23)
+#endif
+
+// Clang and GCC spell the feature differently in the attribute.
+#if defined(__clang__)
+#define SME __attribute__((target("sme")))
+#else
+#define SME __attribute__((target("+sme")))
+#endif
+
+// A 32-bit tile of ZA has one row and one column for each 32 bits of the
+// streaming vector length.
+SME static size_t sme_fp4_tile_rows(void) {
+  size_t Rows = svcntsw();
+  return Rows > 16 ? 16 : Rows;
+}
+
+__arm_locally_streaming __arm_new("za") SME
+    static void sme_fp4_tile_sums(const int8_t *A, size_t AStride, size_t ARows,
+                                  const int8_t *B, size_t BStride, size_t BRows,
+                                  size_t Block, int32_t *Out) {
+  int8_t QA[16 * 4], QB[16 * 4];
+  svbool_t PA = svwhilelt_b8_u64(0, ARows * 4);
+  svbool_t PB = svwhilelt_b8_u64(0, BRows * 4);
+  svzero_za();
+  for (size_t Col = 0; Col < Block; Col += 4) {
+    for (size_t I = 0; I < ARows; ++I)
+      memcpy(QA + 4 * I, A + I * AStride + Col, 4);
+    for (size_t J = 0; J < BRows; ++J)
+      memcpy(QB + 4 * J, B + J * BStride + Col, 4);
+    svmopa_za32_s8_m(0, PA, PB, svld1_s8(PA, QA), svld1_s8(PB, QB));
+  }
+  svbool_t PO = svwhilelt_b32_u64(0, BRows);
+  for (size_t I = 0; I < ARows; ++I)
+    svst1_hor_za32(0, (uint32_t)I, PO, Out + I * BRows);
+}
+
+static const mxfp_kernels SmeKernels = {"sme",
+                                        neon_amax_f32,
+                                        neon_encode_f32,
+                                        neon_decode_f32,
+                                        neon_fp4_block_sums,
+                                        neon_e4m3_block_sums,
+                                        neon_f64_block_sums,
+                                        sme_fp4_tile_rows,
+                                        sme_fp4_tile_sums};
+
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  if (Index == 0 && (getauxval(AT_HWCAP2) & HWCAP2_SME))
+    return &SmeKernels;
+  return NULL;
+}
+
+#else // !__linux__
+
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  (void)Index;
+  return NULL;
+}
+
+#endif
 
 #endif // __aarch64__

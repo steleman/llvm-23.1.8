@@ -528,8 +528,8 @@ static void test_products(void) {
   CHECK(fabsf(Dot - (18 + 4 - 3 - 3)) < 1e-4f, "dot = %g, want 16", Dot);
 }
 
-// Every kernel set gives the same bits as the portable one.
-static void test_kernels(void) {
+// A kernel set gives the same bits as the portable one.
+static void test_kernel_set(const char *Native) {
   enum { M = 5, N = 4, MaxK = 32 * 70 + 16 };
   static float A[M * MaxK], B[N * MaxK], Ref[M * N], Got[M * N];
   static uint8_t AData[M * MaxK], BData[N * MaxK], AScales[M * MaxK],
@@ -550,9 +550,6 @@ static void test_kernels(void) {
   // number of elements, and more blocks than are handed over at once.
   static const size_t Cols[] = {16,  32,  48, 80, 100,
                                 101, 144, 7,  1,  32 * 70 + 16};
-  CHECK(mxfp_select_kernel("no such kernel") == MXFP_ERR_ARGUMENT, "name");
-  CHECK(mxfp_select_kernel(NULL) == MXFP_OK, "best");
-  const char *Native = mxfp_kernel_name();
   printf("kernels: %s\n", Native);
 
   for (size_t P = 0; P < sizeof(Pairs) / sizeof(Pairs[0]); ++P)
@@ -591,6 +588,31 @@ static void test_kernels(void) {
       }
     }
 
+  // 4-bit formats with more rows than a tile of a matrix-multiplying
+  // kernel holds, and a short last block.
+  {
+    enum { FM = 37, FN = 21, FK = 16 * 9 + 5 };
+    static float FA[FM * FK], FB[FN * FK], FRef[FM * FN], FGot[FM * FN];
+    static uint8_t FAD[FM * FK], FBD[FN * FK], FAS[FM * 10], FBS[FN * 10];
+    static const mxfp_format Formats[] = {MXFP_FMT_NVFP4, MXFP_FMT_MXFP4};
+    for (int FI = 0; FI < 2; ++FI) {
+      for (int I = 0; I < FM * FK; ++I)
+        FA[I] = rnd_normal();
+      for (int I = 0; I < FN * FK; ++I)
+        FB[I] = rnd_normal() * 7.0f;
+      mxfp_tensor TA = {Formats[FI], FAD, FAS, 0, FM, FK};
+      mxfp_tensor TB = {Formats[FI], FBD, FBS, 0, FN, FK};
+      mxfp_quantize_f32(TA.format, FA, FM, FK, FAD, FAS, &TA.global, NULL);
+      mxfp_quantize_f32(TB.format, FB, FN, FK, FBD, FBS, &TB.global, NULL);
+      mxfp_select_kernel("reference");
+      mxfp_gemm_f32(&TA, &TB, FRef);
+      CHECK(mxfp_select_kernel(Native) == MXFP_OK, "native");
+      mxfp_gemm_f32(&TA, &TB, FGot);
+      CHECK(!memcmp(FRef, FGot, sizeof(FRef)), "%s: %d x %d product of %s",
+            Native, FM, FN, mxfp_get_format_info(Formats[FI])->name);
+    }
+  }
+
   // A matrix product large enough to be decoded in several groups of rows
   // and ranges of columns, with a NaN in one row of each operand.
   enum { TM = 67, TN = 19, TK = 1000 };
@@ -624,6 +646,24 @@ static void test_kernels(void) {
       }
   }
   mxfp_select_kernel(NULL);
+}
+
+// Every set that this processor can run, the ones that are only used when
+// selected included.
+static void test_kernels(void) {
+  CHECK(mxfp_select_kernel("no such kernel") == MXFP_ERR_ARGUMENT, "name");
+  CHECK(mxfp_select_kernel(NULL) == MXFP_OK, "best");
+  const char *Default = mxfp_kernel_name();
+  CHECK(!strcmp(mxfp_kernel_available(0), "reference"), "first set");
+  int SawDefault = 0;
+  for (size_t I = 1; mxfp_kernel_available(I); ++I) {
+    SawDefault |= !strcmp(mxfp_kernel_available(I), Default);
+    test_kernel_set(mxfp_kernel_available(I));
+  }
+  CHECK(SawDefault || !strcmp(Default, "reference"), "default is listed");
+  CHECK(mxfp_select_kernel(NULL) == MXFP_OK &&
+            !strcmp(mxfp_kernel_name(), Default),
+        "back to the default");
 }
 
 // The tiled scale layout, against the description in the cuBLAS

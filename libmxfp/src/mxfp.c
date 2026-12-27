@@ -707,9 +707,36 @@ static void ref_f64_block_sums(const double *A, const double *B, size_t NBlocks,
     Out[Blk] = block_sum8(A + Blk * 32, B + Blk * 32, 32);
 }
 
-const mxfp_kernels mxfp_kernels_reference = {
-    "reference",        ref_amax_f32,        ref_encode_f32,    ref_decode_f32,
-    ref_fp4_block_sums, ref_e4m3_block_sums, ref_f64_block_sums};
+const mxfp_kernels mxfp_kernels_reference = {"reference",
+                                             ref_amax_f32,
+                                             ref_encode_f32,
+                                             ref_decode_f32,
+                                             ref_fp4_block_sums,
+                                             ref_e4m3_block_sums,
+                                             ref_f64_block_sums,
+                                             NULL,
+                                             NULL};
+
+// The portable kernels with a matrix-multiplying one in plain C: it makes
+// the path that AMX and SME take available, and testable, everywhere.
+static size_t ref_fp4_tile_rows(void) { return 16; }
+
+static void ref_fp4_tile_sums(const int8_t *A, size_t AStride, size_t ARows,
+                              const int8_t *B, size_t BStride, size_t BRows,
+                              size_t Block, int32_t *Out) {
+  for (size_t I = 0; I < ARows; ++I)
+    for (size_t J = 0; J < BRows; ++J) {
+      int32_t Acc = 0;
+      for (size_t X = 0; X < Block; ++X)
+        Acc += A[I * AStride + X] * B[J * BStride + X];
+      Out[I * BRows + J] = Acc;
+    }
+}
+
+static const mxfp_kernels ReferenceTilesKernels = {
+    "reference-tiles",  ref_amax_f32,       ref_encode_f32,
+    ref_decode_f32,     ref_fp4_block_sums, ref_e4m3_block_sums,
+    ref_f64_block_sums, ref_fp4_tile_rows,  ref_fp4_tile_sums};
 
 //--- Kernel selection -------------------------------------------------------//
 
@@ -729,17 +756,41 @@ static const mxfp_kernels *kernels(void) {
 
 const char *mxfp_kernel_name(void) { return kernels()->name; }
 
-int mxfp_select_kernel(const char *Name) {
+// Every set that can run here: the portable one, the processor's default,
+// then the ones that are only used on request.
+static const mxfp_kernels *available(size_t Index) {
+  if (Index == 0)
+    return &mxfp_kernels_reference;
   const mxfp_kernels *Native = mxfp_kernels_native();
-  const mxfp_kernels *K;
-  if (!Name)
-    K = Native ? Native : &mxfp_kernels_reference;
-  else if (!strcmp(Name, mxfp_kernels_reference.name))
-    K = &mxfp_kernels_reference;
-  else if (Native && !strcmp(Name, Native->name))
-    K = Native;
-  else
-    return MXFP_ERR_ARGUMENT;
+  if (Native && Index == 1)
+    return Native;
+  Index -= Native ? 2 : 1;
+  size_t Optional = 0;
+  while (mxfp_kernels_optional(Optional))
+    ++Optional;
+  if (Index < Optional)
+    return mxfp_kernels_optional(Index);
+  return Index == Optional ? &ReferenceTilesKernels : NULL;
+}
+
+const char *mxfp_kernel_available(size_t Index) {
+  const mxfp_kernels *K = available(Index);
+  return K ? K->name : NULL;
+}
+
+int mxfp_select_kernel(const char *Name) {
+  const mxfp_kernels *K = NULL;
+  if (!Name) {
+    K = mxfp_kernels_native();
+    if (!K)
+      K = &mxfp_kernels_reference;
+  } else {
+    for (size_t I = 0; !K && available(I); ++I)
+      if (!strcmp(Name, available(I)->name))
+        K = available(I);
+    if (!K)
+      return MXFP_ERR_ARGUMENT;
+  }
   __atomic_store_n(&Selected, K, __ATOMIC_RELAXED);
   return MXFP_OK;
 }
@@ -952,6 +1003,84 @@ static Operand row_of(const mxfp_tensor *T, const mxfp_format_info *I,
   return O;
 }
 
+// c = a * transpose(b) for 4-bit elements with a kernel set that multiplies
+// matrices: groups of rows of the two operands are decoded to bytes and
+// handed over a block at a time.  The block sums are integers, and they are
+// scaled and added in block order as in dot_rows, so the bits are the same.
+static int gemm_fp4_tiles(const mxfp_tensor *A, const mxfp_tensor *B, float *C,
+                          const double *FB, size_t NBlk, size_t Block) {
+  const mxfp_kernels *K = kernels();
+  size_t T = K->fp4_tile_rows();
+  if (T > 16)
+    T = 16;
+  size_t Cols = A->cols, Full = Cols / Block;
+  size_t ARowBytes = mxfp_data_bytes(A->format, Cols);
+  size_t BRowBytes = mxfp_data_bytes(B->format, Cols);
+  size_t ARowScales = mxfp_scale_count(A->format, Cols);
+  const mxfp_format_info *IA = mxfp_get_format_info(A->format);
+
+  int8_t *D = malloc(2 * T * (Cols + 1));
+  double *FA = malloc(T * (NBlk + 1) * sizeof(double));
+  double *Acc = malloc(T * B->rows * sizeof(double));
+  if (!D || !FA || !Acc) {
+    free(D);
+    free(FA);
+    free(Acc);
+    return MXFP_ERR_MEMORY;
+  }
+  int8_t *DA = D, *DB = D + T * (Cols + 1);
+  int32_t Sums[16 * 16];
+
+  for (size_t I0 = 0; I0 < A->rows; I0 += T) {
+    size_t IN = A->rows - I0 < T ? A->rows - I0 : T;
+    for (size_t I = 0; I < IN; ++I) {
+      const uint8_t *Row = A->data + (I0 + I) * ARowBytes;
+      Operand OA = {IA, Row, A->scales + (I0 + I) * ARowScales, A->global};
+      row_factors(&OA, NBlk, Block, FA + I * NBlk);
+      for (size_t X = 0; X < Cols; ++X)
+        DA[I * Cols + X] = mxfp_e2m1_x2[(Row[X / 2] >> ((X & 1) * 4)) & 0xf];
+    }
+    for (size_t X = 0; X < IN * B->rows; ++X)
+      Acc[X] = 0.0;
+
+    for (size_t J0 = 0; J0 < B->rows; J0 += T) {
+      size_t JN = B->rows - J0 < T ? B->rows - J0 : T;
+      for (size_t J = 0; J < JN; ++J) {
+        const uint8_t *Row = B->data + (J0 + J) * BRowBytes;
+        for (size_t X = 0; X < Cols; ++X)
+          DB[J * Cols + X] = mxfp_e2m1_x2[(Row[X / 2] >> ((X & 1) * 4)) & 0xf];
+      }
+      for (size_t Blk = 0; Blk <= Full; ++Blk) {
+        if (Blk < Full) {
+          K->fp4_tile_sums(DA + Blk * Block, Cols, IN, DB + Blk * Block, Cols,
+                           JN, Block, Sums);
+        } else if (Full * Block < Cols) { // a short last block
+          for (size_t I = 0; I < IN; ++I)
+            for (size_t J = 0; J < JN; ++J) {
+              int32_t S = 0;
+              for (size_t X = Full * Block; X < Cols; ++X)
+                S += DA[I * Cols + X] * DB[J * Cols + X];
+              Sums[I * JN + J] = S;
+            }
+        } else {
+          break;
+        }
+        for (size_t I = 0; I < IN; ++I)
+          for (size_t J = 0; J < JN; ++J)
+            Acc[I * B->rows + J0 + J] += Sums[I * JN + J] * 0.25 *
+                                         FA[I * NBlk + Blk] *
+                                         FB[(J0 + J) * NBlk + Blk];
+      }
+    }
+    for (size_t X = 0; X < IN * B->rows; ++X)
+      C[I0 * B->rows + X] = (float)Acc[X];
+  }
+  free(D);
+  free(FA);
+  free(Acc);
+  return MXFP_OK;
+}
+
 int mxfp_dot(const mxfp_tensor *A, size_t ARow, const mxfp_tensor *B,
              size_t BRow, float *Result) {
   if (!A || !B || !Result)
@@ -996,6 +1125,12 @@ int mxfp_gemm_f32(const mxfp_tensor *A, const mxfp_tensor *B, float *C) {
   }
 
   size_t Cols = A->cols;
+  if (IA->element == MXFP_ELEM_E2M1 && IB->element == MXFP_ELEM_E2M1 &&
+      kernels()->fp4_tile_sums && Cols && A->rows && B->rows) {
+    int Result = gemm_fp4_tiles(A, B, C, F, NBlk, Block);
+    free(F);
+    return Result;
+  }
   if (IA->element_bits == 8 && IB->element_bits == 8 && Cols && A->rows &&
       B->rows) {
     int Result = gemm_fp8(A, B, C, F, NBlk);

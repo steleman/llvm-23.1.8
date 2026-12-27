@@ -86,6 +86,19 @@ typedef struct mxfp_kernels {
   // the same result as a multiplication followed by an addition.
   void (*f64_block_sums)(const double *A, const double *B, size_t NBlocks,
                          double *Out);
+
+  // E2M1 x E2M1 for several rows of each operand at once, for hardware that
+  // multiplies matrices (AMX tiles, the SME ZA array); NULL in the other
+  // sets.  A and B hold ARows and BRows rows of Block (16 or 32) values,
+  // which are E2M1 values times two as signed bytes, the rows AStride and
+  // BStride bytes apart.  Out[i * BRows + j] is the dot product of row i of
+  // A and row j of B: four times the block sum, as for fp4_block_sums.
+  // Neither ARows nor BRows exceeds what fp4_tile_rows() returns, which is
+  // at most 16.
+  size_t (*fp4_tile_rows)(void);
+  void (*fp4_tile_sums)(const int8_t *A, size_t AStride, size_t ARows,
+                        const int8_t *B, size_t BStride, size_t BRows,
+                        size_t Block, int32_t *Out);
 } mxfp_kernels;
 
 extern const mxfp_kernels mxfp_kernels_reference;
@@ -93,6 +106,12 @@ extern const mxfp_kernels mxfp_kernels_reference;
 // The kernel set for this processor, or NULL if it has none that this
 // build supports.  Defined once, by the file for the target architecture.
 const mxfp_kernels *mxfp_kernels_native(void);
+
+// Further sets that this processor can run but that are only used on
+// request (mxfp_select_kernel): the ones for which no measurement shows
+// that they are faster, or that could not be run where they were written.
+// Index 0, 1, ... until NULL.  Defined next to mxfp_kernels_native().
+const mxfp_kernels *mxfp_kernels_optional(size_t Index);
 
 // The combination of the eight partial sums of a block.
 static inline double mxfp_combine8(const double L[8]) {

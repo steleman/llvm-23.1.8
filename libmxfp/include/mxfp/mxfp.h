@@ -261,6 +261,16 @@ MXFP_API float mxfp_rt_dot(int32_t afmt, const uint8_t *adata,
    that this processor or this build does not have.  It is meant for testing
    and must not run while another thread is using the library. */
 MXFP_API const char *mxfp_kernel_name(void);
+/* The names that mxfp_select_kernel() accepts on this processor, for index
+   0, 1, ... until NULL: "reference", the default set, and then the sets that
+   are only used when selected.  Those are "amx" on x86-64 with AMX (tiles
+   and 8-bit integers) and "sme" on AArch64 with SME, both for matrix
+   products of 4-bit formats.  They are not defaults because nothing
+   measured shows them to be faster; "amx" has not even been run, for want
+   of a processor or an emulator with AMX where it was written.  The last
+   is "reference-tiles", the portable code going through the path that those
+   two take. */
+MXFP_API const char *mxfp_kernel_available(size_t index);
 MXFP_API int mxfp_select_kernel(const char *name);
 
 #ifdef __cplusplus

@@ -258,7 +258,9 @@ static const mxfp_kernels RvvKernels = {"rvv",
                                         rvv_decode_f32,
                                         rvv_fp4_block_sums,
                                         rvv_e4m3_block_sums,
-                                        rvv_f64_block_sums};
+                                        rvv_f64_block_sums,
+                                        NULL,
+                                        NULL};
 
 const mxfp_kernels *mxfp_kernels_native(void) {
   // Bit 'V' of the ISA extension word: the vector extension, version 1.0.
@@ -272,5 +274,10 @@ const mxfp_kernels *mxfp_kernels_native(void) {
 const mxfp_kernels *mxfp_kernels_native(void) { return NULL; }
 
 #endif
+
+const mxfp_kernels *mxfp_kernels_optional(size_t Index) {
+  (void)Index;
+  return NULL;
+}
 
 #endif // __riscv
