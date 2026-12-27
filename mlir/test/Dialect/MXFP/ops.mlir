@@ -133,3 +133,21 @@ func.func @options(%src: memref<32x64xf32>, %data: memref<?xi8>,
       : !mxfp.device_values<32x64> to !mxfp.device_matrix<nvfp4, 32x64>
   return
 }
+
+// CHECK-LABEL: func @ordinary_products(
+func.func @ordinary_products(%a: memref<8x64xbf16>, %bt: memref<4x64xbf16>,
+                             %b: memref<64x4xbf16>, %c: memref<8x4xf32>,
+                             %f: memref<64x4xf32>, %data: memref<?xi8>,
+                             %scales: memref<?xi8>) {
+  // CHECK: mxfp.bf16_matmul_transposed %{{.*}}, %{{.*}} into %{{.*}} : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  mxfp.bf16_matmul_transposed %a, %bt into %c
+      : memref<8x64xbf16>, memref<4x64xbf16>, memref<8x4xf32>
+  // CHECK: mxfp.bf16_matmul %{{.*}}, %{{.*}} into %{{.*}} : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  mxfp.bf16_matmul %a, %b into %c
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  // CHECK: mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} transposed : memref<64x4xf32>, memref<?xi8>, memref<?xi8> to !mxfp.matrix<nvfp4, 4x64>
+  %m = mxfp.quantize %f into %data, %scales transposed
+      : memref<64x4xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 4x64>
+  return
+}

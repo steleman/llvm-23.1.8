@@ -256,3 +256,45 @@ func.func @tile_rows(%src: memref<4x64xf32>, %data: memref<?xi8>,
         to !mxfp.matrix<nvfp4, 4x64>
   return
 }
+
+// -----
+
+func.func @bf16_inner(%a: memref<8x64xbf16>, %b: memref<4x32xbf16>,
+                      %c: memref<8x4xf32>) {
+  // expected-error @+1 {{operands do not fit: the first has 64 columns and the second 32 columns}}
+  mxfp.bf16_matmul_transposed %a, %b into %c
+      : memref<8x64xbf16>, memref<4x32xbf16>, memref<8x4xf32>
+  return
+}
+
+// -----
+
+func.func @bf16_matmul_inner(%a: memref<8x64xbf16>, %b: memref<32x4xbf16>,
+                             %c: memref<8x4xf32>) {
+  // expected-error @+1 {{operands do not fit: the first has 64 columns and the second 32 rows}}
+  mxfp.bf16_matmul %a, %b into %c
+      : memref<8x64xbf16>, memref<32x4xbf16>, memref<8x4xf32>
+  return
+}
+
+// -----
+
+func.func @bf16_matmul_result(%a: memref<8x64xbf16>, %b: memref<64x4xbf16>,
+                              %c: memref<8x8xf32>) {
+  // expected-error @+1 {{destination must be 8x4 but is 8x8}}
+  mxfp.bf16_matmul %a, %b into %c
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @quantize_transposed_shape(%src: memref<64x4xf32>,
+                                     %data: memref<?xi8>,
+                                     %scales: memref<?xi8>) {
+  // expected-error @+1 {{shape of the source (64x4), transposed, does not match the matrix type '!mxfp.matrix<nvfp4, 64x4>'}}
+  %m = mxfp.quantize %src into %data, %scales transposed
+      : memref<64x4xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, 64x4>
+  return
+}

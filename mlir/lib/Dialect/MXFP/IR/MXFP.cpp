@@ -269,9 +269,20 @@ LogicalResult QuantizeOp::verify() {
   MatrixType matrix = getResult().getType();
   if (failed(verifyTileRows(*this, getTileRows())))
     return failure();
-  if (failed(verifyContiguous(*this, getSrc(), "the source")) ||
-      failed(verifySameShape(*this, matrix, getSrc(), "the source")))
+  if (failed(verifyContiguous(*this, getSrc(), "the source")))
     return failure();
+  if (getTransposed()) {
+    // The matrix has the columns of the source as its rows.
+    ArrayRef<int64_t> shape = getSrc().getType().getShape();
+    if (!compatible(matrix.getRows(), shape[1]) ||
+        !compatible(matrix.getCols(), shape[0]))
+      return emitOpError() << "shape of the source (" << shape[0] << "x"
+                           << shape[1]
+                           << "), transposed, does not match the matrix type "
+                           << matrix;
+  } else if (failed(verifySameShape(*this, matrix, getSrc(), "the source"))) {
+    return failure();
+  }
   return verifyBufferSizes(*this, matrix, getData(), getScales());
 }
 
@@ -383,6 +394,37 @@ LogicalResult DeviceMatmulTransposedOp::verify() {
                          << lhs.getRows() << "x" << rhs.getRows()
                          << ") but has " << shape[0] << "x" << shape[1];
   return success();
+}
+
+/// The three memrefs of a bfloat16 product: contiguous, and with shapes that
+/// fit, the inner dimension being the columns of the first operand and
+/// dimension `rhsInner` of the second.
+static LogicalResult verifyBF16Product(Operation *op, Value lhs, Value rhs,
+                                       Value dst, unsigned rhsInner) {
+  if (failed(verifyContiguous(op, lhs, "the first operand")) ||
+      failed(verifyContiguous(op, rhs, "the second operand")) ||
+      failed(verifyContiguous(op, dst, "the destination")))
+    return failure();
+  ArrayRef<int64_t> a = cast<MemRefType>(lhs.getType()).getShape();
+  ArrayRef<int64_t> b = cast<MemRefType>(rhs.getType()).getShape();
+  ArrayRef<int64_t> c = cast<MemRefType>(dst.getType()).getShape();
+  if (!compatible(a[1], b[rhsInner]))
+    return op->emitOpError() << "operands do not fit: the first has " << a[1]
+                             << " columns and the second " << b[rhsInner]
+                             << (rhsInner ? " columns" : " rows");
+  int64_t outCols = b[1 - rhsInner];
+  if (!compatible(a[0], c[0]) || !compatible(outCols, c[1]))
+    return op->emitOpError() << "destination must be " << a[0] << "x" << outCols
+                             << " but is " << c[0] << "x" << c[1];
+  return success();
+}
+
+LogicalResult BF16MatmulTransposedOp::verify() {
+  return verifyBF16Product(*this, getLhs(), getRhs(), getDst(), 1);
+}
+
+LogicalResult BF16MatmulOp::verify() {
+  return verifyBF16Product(*this, getLhs(), getRhs(), getDst(), 0);
 }
 
 LogicalResult DotOp::verify() {

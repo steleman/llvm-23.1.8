@@ -249,21 +249,31 @@ def MXFP_QuantizeOp : MXFP_Op<"quantize"> {
     `nvfp4`, which gives the same scales for a matrix and its transpose.
     The matrix is stored as usual, with the scale repeated in each row.
 
+    With `transposed` the result is the transpose of the source, a matrix of
+    as many rows as the source has columns, with its blocks running down
+    the columns of the source. That is the second operand that the ordinary
+    product `a * b` needs: `mxfp.matmul_transposed` of `a` and of `b`
+    quantized this way computes `a * b`.
+
     ```mlir
     %m = mxfp.quantize %src into %data, %scales
         : memref<128x4096xf32>, memref<?xi8>, memref<?xi8>
           to !mxfp.matrix<nvfp4, 128x4096>
     %g = mxfp.quantize %grad into %data, %scales stochastic(%seed) : ...
     %w = mxfp.quantize %weights into %data, %scales tile_rows(16) : ...
+    %b = mxfp.quantize %kxn into %data, %scales transposed
+        : memref<4096x64xf32>, memref<?xi8>, memref<?xi8>
+          to !mxfp.matrix<nvfp4, 64x4096>
     ```
   }];
   let arguments = (ins MXFP_Values:$src, MXFP_Bytes:$data, MXFP_Bytes:$scales,
                        Optional<I64>:$seed,
-                       OptionalAttr<I64Attr>:$tileRows);
+                       OptionalAttr<I64Attr>:$tileRows,
+                       UnitAttr:$transposed);
   let results = (outs MXFP_Matrix:$result);
   let assemblyFormat = [{
     $src `into` $data `,` $scales (`stochastic` `(` $seed^ `)`)?
-    (`tile_rows` `(` $tileRows^ `)`)? attr-dict
+    (`tile_rows` `(` $tileRows^ `)`)? (`transposed` $transposed^)? attr-dict
     `:` type($src) `,` type($data) `,` type($scales) `to` qualified(type($result))
   }];
   let hasVerifier = 1;
@@ -465,6 +475,57 @@ def MXFP_FromDeviceOp : MXFP_Op<"from_device"> {
                        MemRefRankOf<[F32], [2]>:$dst);
   let assemblyFormat = [{
     $values `into` $dst attr-dict `:` qualified(type($values)) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_BF16Values : MemRefRankOf<[BF16], [2]>;
+
+def MXFP_BF16MatmulTransposedOp : MXFP_Op<"bf16_matmul_transposed"> {
+  let summary = "Product of a bfloat16 matrix and the transpose of another";
+  let description = [{
+    `c = a * transpose(b)` for two matrices of `bf16`, written to a `memref`
+    of `f32`: `c[i][j]` is the dot product of row `i` of `a` and row `j` of
+    `b`. bfloat16 is an ordinary element type with no scales, so the
+    operands are plain `memref`s.
+
+    Each product of two elements is exact, and the sum is rounded to `f32`
+    once; on a processor the result is the same on every target. The runtime
+    may compute a large product on a GPU instead, where the sum is taken in
+    `f32` and the result agrees to rounding.
+
+    ```mlir
+    mxfp.bf16_matmul_transposed %a, %b into %c
+        : memref<128x4096xbf16>, memref<64x4096xbf16>, memref<128x64xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_BF16Values:$lhs, MXFP_BF16Values:$rhs,
+                       MemRefRankOf<[F32], [2]>:$dst);
+  let assemblyFormat = [{
+    $lhs `,` $rhs `into` $dst attr-dict
+    `:` type($lhs) `,` type($rhs) `,` type($dst)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_BF16MatmulOp : MXFP_Op<"bf16_matmul"> {
+  let summary = "Product of two bfloat16 matrices";
+  let description = [{
+    The ordinary product `c = a * b` of two matrices of `bf16`, `a` of
+    `m x k` and `b` of `k x n`, written to a `memref` of `m x n` `f32`. It is
+    `mxfp.bf16_matmul_transposed` applied to the transpose of `b`, which the
+    runtime forms.
+
+    ```mlir
+    mxfp.bf16_matmul %a, %b into %c
+        : memref<128x4096xbf16>, memref<4096x64xbf16>, memref<128x64xf32>
+    ```
+  }];
+  let arguments = (ins MXFP_BF16Values:$lhs, MXFP_BF16Values:$rhs,
+                       MemRefRankOf<[F32], [2]>:$dst);
+  let assemblyFormat = [{
+    $lhs `,` $rhs `into` $dst attr-dict
+    `:` type($lhs) `,` type($rhs) `,` type($dst)
   }];
   let hasVerifier = 1;
 }

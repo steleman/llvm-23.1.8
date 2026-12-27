@@ -263,3 +263,46 @@ func.func @options(%src: memref<32x64xf32>, %data: memref<?xi8>,
       : !mxfp.device_values<32x64> to !mxfp.device_matrix<nvfp4, 32x64>
   return %q : !mxfp.device_matrix<nvfp4, 32x64>
 }
+
+// bfloat16 products: plain pointers and sizes.  The ordinary product gives
+// the rows of a, the inner size, and the columns of b.
+
+// CHECK-LABEL: func.func @bf16(
+// CHECK-SAME:    %[[A:.*]]: memref<8x64xbf16>, %[[BT:.*]]: memref<?x64xbf16>, %[[B:.*]]: memref<64x4xbf16>, %{{.*}}: memref<8x?xf32>, %{{.*}}: memref<8x4xf32>)
+// CHECK-DAG:   %[[C8:.*]] = arith.constant 8 : i64
+// CHECK-DAG:   %[[C64:.*]] = arith.constant 64 : i64
+// CHECK-DAG:   %[[DIM:.*]] = memref.dim %[[BT]], %{{.*}}
+// CHECK-DAG:   %[[N:.*]] = arith.index_cast %[[DIM]] : index to i64
+// CHECK:       call @mxfp_rt_bf16_gemm_f32(%{{.*}}, %[[C8]], %{{.*}}, %[[N]], %[[C64]], %{{.*}}) : (!llvm.ptr, i64, !llvm.ptr, i64, i64, !llvm.ptr) -> ()
+// CHECK-DAG:   %[[R:.*]] = arith.constant 8 : i64
+// CHECK-DAG:   %[[K:.*]] = arith.constant 64 : i64
+// CHECK-DAG:   %[[C4:.*]] = arith.constant 4 : i64
+// CHECK:       call @mxfp_rt_bf16_matmul_f32(%{{.*}}, %[[R]], %[[K]], %{{.*}}, %[[C4]], %{{.*}}) : (!llvm.ptr, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> ()
+func.func @bf16(%a: memref<8x64xbf16>, %bt: memref<?x64xbf16>,
+                %b: memref<64x4xbf16>, %c: memref<8x?xf32>,
+                %d: memref<8x4xf32>) {
+  mxfp.bf16_matmul_transposed %a, %bt into %c
+      : memref<8x64xbf16>, memref<?x64xbf16>, memref<8x?xf32>
+  mxfp.bf16_matmul %a, %b into %d
+      : memref<8x64xbf16>, memref<64x4xbf16>, memref<8x4xf32>
+  return
+}
+
+// The transpose: the runtime gets the rows and columns of the source, the
+// matrix has them the other way round.
+
+// CHECK-LABEL: func.func @transposed(
+// CHECK-SAME:    %[[SRC:.*]]: memref<64x?xf32>,
+// CHECK-DAG:   %[[SROWS:.*]] = arith.constant 64 : i64
+// CHECK-DAG:   %[[DIM:.*]] = memref.dim %[[SRC]], %{{.*}}
+// CHECK-DAG:   %[[SCOLS:.*]] = arith.index_cast %[[DIM]] : index to i64
+// CHECK:       %[[G:.*]] = call @mxfp_rt_quantize_transposed_f32(%{{.*}}, %{{.*}}, %[[SROWS]], %[[SCOLS]], %[[D:.*]], %[[S:.*]], %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK:       call @mxfp_rt_dequantize_f32(%{{.*}}, %[[D]], %[[S]], %[[G]], %[[SCOLS]], %[[SROWS]], %{{.*}})
+func.func @transposed(%src: memref<64x?xf32>, %data: memref<?xi8>,
+                      %scales: memref<?xi8>, %dst: memref<?x64xf32>) {
+  %m = mxfp.quantize %src into %data, %scales transposed
+      : memref<64x?xf32>, memref<?xi8>, memref<?xi8>
+        to !mxfp.matrix<nvfp4, ?x64>
+  mxfp.dequantize %m into %dst : !mxfp.matrix<nvfp4, ?x64>, memref<?x64xf32>
+  return
+}

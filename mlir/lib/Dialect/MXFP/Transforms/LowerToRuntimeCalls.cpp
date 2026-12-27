@@ -171,6 +171,8 @@ private:
   void lower(ReleaseOp op);
   void lower(DeviceMatmulTransposedOp op);
   void lower(FromDeviceOp op);
+  void lower(BF16MatmulTransposedOp op);
+  void lower(BF16MatmulOp op);
   void lower(func::ReturnOp op);
   void lower(cf::BranchOp op);
   void lower(cf::CondBranchOp op);
@@ -277,11 +279,13 @@ void Lowering::define(QuantizeOp op) {
   MatrixType type = op.getResult().getType();
   bool isBF16 =
       cast<MemRefType>(op.getSrc().getType()).getElementType().isBF16();
-  // The static extent if the matrix type has one, else that of the source.
+  bool transposed = op.getTransposed();
+  // The static extent if the matrix type has one, else that of the source,
+  // whose dimensions are the other way round if it is transposed.
   auto size = [&](int64_t extent, unsigned dim) {
     if (!ShapedType::isDynamic(extent))
       return constI64(b, loc, extent);
-    return dimOf(b, loc, op.getSrc(), dim);
+    return dimOf(b, loc, op.getSrc(), transposed ? 1 - dim : dim);
   };
   MatrixParts p;
   p.data = toPointer(b, loc, op.getData());
@@ -289,11 +293,16 @@ void Lowering::define(QuantizeOp op) {
   p.rows = size(type.getRows(), 0);
   p.cols = size(type.getCols(), 1);
   Value seed = op.getSeed() ? op.getSeed() : constI64(b, loc, 0);
+  StringRef name =
+      transposed ? (isBF16 ? "mxfp_rt_quantize_transposed_bf16"
+                           : "mxfp_rt_quantize_transposed_f32")
+                 : (isBF16 ? "mxfp_rt_quantize_bf16" : "mxfp_rt_quantize_f32");
+  // The runtime takes the rows and columns of the source.
   p.global = callRuntime(
-      b, loc, isBF16 ? "mxfp_rt_quantize_bf16" : "mxfp_rt_quantize_f32",
-      b.getF32Type(),
-      {formatOf(b, loc, op.getResult()), toPointer(b, loc, op.getSrc()), p.rows,
-       p.cols, p.data, p.scales, constI32(b, loc, op.getSeed() ? 1 : 0), seed,
+      b, loc, name, b.getF32Type(),
+      {formatOf(b, loc, op.getResult()), toPointer(b, loc, op.getSrc()),
+       transposed ? p.cols : p.rows, transposed ? p.rows : p.cols, p.data,
+       p.scales, constI32(b, loc, op.getSeed() ? 1 : 0), seed,
        constI64(b, loc, op.getTileRows().value_or(0))});
   parts[op.getResult()] = p;
   replaced.push_back(op);
@@ -365,6 +374,27 @@ void Lowering::define(DeviceQuantizeOp op) {
        constI32(b, loc, op.getSeed() ? 1 : 0), seed,
        constI64(b, loc, op.getTileRows().value_or(0))});
   replaced.push_back(op);
+}
+
+void Lowering::lower(BF16MatmulTransposedOp op) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  callRuntime(b, loc, "mxfp_rt_bf16_gemm_f32", Type(),
+              {toPointer(b, loc, op.getLhs()), dimOf(b, loc, op.getLhs(), 0),
+               toPointer(b, loc, op.getRhs()), dimOf(b, loc, op.getRhs(), 0),
+               dimOf(b, loc, op.getLhs(), 1), toPointer(b, loc, op.getDst())});
+  op.erase();
+}
+
+void Lowering::lower(BF16MatmulOp op) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  // a: rows x inner, b: inner x cols.
+  callRuntime(b, loc, "mxfp_rt_bf16_matmul_f32", Type(),
+              {toPointer(b, loc, op.getLhs()), dimOf(b, loc, op.getLhs(), 0),
+               dimOf(b, loc, op.getLhs(), 1), toPointer(b, loc, op.getRhs()),
+               dimOf(b, loc, op.getRhs(), 1), toPointer(b, loc, op.getDst())});
+  op.erase();
 }
 
 void Lowering::lower(FromDeviceOp op) {
@@ -518,6 +548,10 @@ LogicalResult Lowering::run() {
       define(deviceQuantize);
     else if (auto fromDevice = dyn_cast<FromDeviceOp>(op))
       lower(fromDevice);
+    else if (auto bf16T = dyn_cast<BF16MatmulTransposedOp>(op))
+      lower(bf16T);
+    else if (auto bf16 = dyn_cast<BF16MatmulOp>(op))
+      lower(bf16);
     else if (auto release = dyn_cast<ReleaseOp>(op))
       lower(release);
     else if (auto deviceMatmul = dyn_cast<DeviceMatmulTransposedOp>(op))
