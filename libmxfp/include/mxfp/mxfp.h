@@ -1,0 +1,183 @@
+/*===-- mxfp/mxfp.h - Block-scaled low-precision floating point ----*- C -*-===*\
+|*
+|* Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+|* See https://llvm.org/LICENSE.txt for license information.
+|* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+|*
+|*===----------------------------------------------------------------------===*|
+|*
+|* libmxfp: quantization, dequantization and arithmetic for block-scaled
+|* low-precision floating-point tensors (MXFP8, MXFP4, NVFP4, FP8 with one
+|* scale per tensor), plus bfloat16 conversions.
+|*
+|* None of these formats has scalar values: an element only has a meaning
+|* together with the scale factor that its block shares.  A tensor is
+|* therefore always described by three things, kept in separate buffers:
+|*
+|*   data    the elements; one byte each for the 8-bit formats, two per byte
+|*           for the 4-bit ones (element 2i in the low nibble of byte i,
+|*           element 2i+1 in the high nibble)
+|*   scales  one byte per block of elements
+|*   global  one float per tensor (NVFP4 and the per-tensor FP8 formats);
+|*           it is the factor that decoding multiplies by
+|*
+|* A matrix is stored row by row.  Every row starts on a byte boundary and
+|* has its own blocks, so a row of `cols` elements takes
+|* mxfp_data_bytes(fmt, cols) bytes and mxfp_scale_count(fmt, cols) scales.
+|*
+|* The library depends on the C library only.
+|*
+\*===----------------------------------------------------------------------===*/
+
+#ifndef MXFP_MXFP_H
+#define MXFP_MXFP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define MXFP_VERSION_MAJOR 0
+#define MXFP_VERSION_MINOR 1
+
+#if defined(_WIN32)
+#define MXFP_API
+#else
+#define MXFP_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Element encodings.  ExMy: one sign bit, x exponent bits, y mantissa bits. */
+typedef enum mxfp_element {
+  MXFP_ELEM_E2M1 = 0, /* 4 bits, magnitudes 0 0.5 1 1.5 2 3 4 6, no Inf/NaN */
+  MXFP_ELEM_E4M3 = 1, /* 8 bits, largest 448, NaN, no Inf */
+  MXFP_ELEM_E5M2 = 2  /* 8 bits, largest 57344, Inf and NaN */
+} mxfp_element;
+
+/* Block scale encodings. */
+typedef enum mxfp_scale {
+  MXFP_SCALE_NONE = 0, /* no block scales: one global scale only */
+  MXFP_SCALE_E8M0 = 1, /* power of two: 2^(code - 127); code 255 is NaN */
+  MXFP_SCALE_E4M3 = 2  /* an E4M3 value */
+} mxfp_scale;
+
+typedef enum mxfp_format {
+  MXFP_FMT_MXFP8_E4M3 = 0, /* blocks of 32 E4M3, E8M0 scale */
+  MXFP_FMT_MXFP8_E5M2 = 1, /* blocks of 32 E5M2, E8M0 scale */
+  MXFP_FMT_MXFP4 = 2,      /* blocks of 32 E2M1, E8M0 scale */
+  MXFP_FMT_NVFP4 = 3,      /* blocks of 16 E2M1, E4M3 scale, global scale */
+  MXFP_FMT_FP8_E4M3 = 4,   /* E4M3, global scale only */
+  MXFP_FMT_FP8_E5M2 = 5    /* E5M2, global scale only */
+} mxfp_format;
+
+typedef struct mxfp_format_info {
+  const char *name;
+  mxfp_element element;
+  mxfp_scale scale;
+  unsigned element_bits; /* 4 or 8 */
+  unsigned block_size;   /* elements per block scale; 0 if there are none */
+  int has_global_scale;  /* nonzero if the format uses the global scale */
+  float element_max;     /* largest finite element magnitude */
+} mxfp_format_info;
+
+typedef enum mxfp_rounding {
+  MXFP_ROUND_NEAREST_EVEN = 0,
+  MXFP_ROUND_STOCHASTIC = 1 /* up with probability equal to the fraction */
+} mxfp_rounding;
+
+/* Options for quantization; pass NULL for the defaults (round to nearest
+   even).  Stochastic rounding draws from a generator seeded with `seed`. */
+typedef struct mxfp_quantize_options {
+  mxfp_rounding rounding;
+  uint64_t seed;
+} mxfp_quantize_options;
+
+enum {
+  MXFP_OK = 0,
+  MXFP_ERR_FORMAT = -1,  /* unknown format */
+  MXFP_ERR_ARGUMENT = -2 /* null pointer or unsupported option */
+};
+
+/* Returns NULL for an unknown format. */
+MXFP_API const mxfp_format_info *mxfp_get_format_info(mxfp_format fmt);
+
+/* Bytes of element data, and number of block scales, for a row of `n`
+   elements.  Both are 0 for an unknown format. */
+MXFP_API size_t mxfp_data_bytes(mxfp_format fmt, size_t n);
+MXFP_API size_t mxfp_scale_count(mxfp_format fmt, size_t n);
+
+/*--- Single elements (building blocks; a tensor needs its scales too) ------*/
+
+/* Encode with saturation to the largest finite magnitude.  A NaN becomes
+   +6 in E2M1, which has no NaN, and stays a NaN in E4M3 and E5M2.  `rbits`
+   is used only for stochastic rounding: eight random bits. */
+MXFP_API uint8_t mxfp_encode_element(mxfp_element e, float x,
+                                     mxfp_rounding rounding, uint8_t rbits);
+MXFP_API float mxfp_decode_element(mxfp_element e, uint8_t code);
+
+/* E8M0 scale: the smallest power of two that is not below `x`, limited to
+   2^-127 .. 2^127.  A NaN gives 255. */
+MXFP_API uint8_t mxfp_e8m0_from_f32(float x);
+MXFP_API float mxfp_e8m0_to_f32(uint8_t code);
+
+/*--- bfloat16 (stored as uint16_t so that no compiler support is needed) ---*/
+
+MXFP_API uint16_t mxfp_bf16_from_f32(float x); /* round to nearest even */
+MXFP_API float mxfp_bf16_to_f32(uint16_t x);
+MXFP_API void mxfp_bf16_from_f32_n(const float *src, size_t n, uint16_t *dst);
+MXFP_API void mxfp_bf16_to_f32_n(const uint16_t *src, size_t n, float *dst);
+
+/*--- Quantization -----------------------------------------------------------*/
+
+/* Quantize the matrix `src` (rows x cols, row-major) into `data`, `scales`
+   and `*global`.  Blocks run along each row.  `scales` may be NULL for a
+   format without block scales and `global` may be NULL for a format without
+   a global scale.  Returns MXFP_OK or a negative MXFP_ERR_ value. */
+MXFP_API int mxfp_quantize_f32(mxfp_format fmt, const float *src, size_t rows,
+                               size_t cols, uint8_t *data, uint8_t *scales,
+                               float *global,
+                               const mxfp_quantize_options *options);
+MXFP_API int mxfp_quantize_bf16(mxfp_format fmt, const uint16_t *src,
+                                size_t rows, size_t cols, uint8_t *data,
+                                uint8_t *scales, float *global,
+                                const mxfp_quantize_options *options);
+
+/* The reverse.  `global` is ignored by formats that do not use it. */
+MXFP_API int mxfp_dequantize_f32(mxfp_format fmt, const uint8_t *data,
+                                 const uint8_t *scales, float global,
+                                 size_t rows, size_t cols, float *dst);
+MXFP_API int mxfp_dequantize_bf16(mxfp_format fmt, const uint8_t *data,
+                                  const uint8_t *scales, float global,
+                                  size_t rows, size_t cols, uint16_t *dst);
+
+/*--- Arithmetic on quantized data ------------------------------------------*/
+
+/* One operand of a product: `rows` x `cols`, blocks along the rows. */
+typedef struct mxfp_tensor {
+  mxfp_format format;
+  const uint8_t *data;
+  const uint8_t *scales; /* NULL if the format has no block scales */
+  float global;          /* ignored if the format has no global scale */
+  size_t rows;
+  size_t cols;
+} mxfp_tensor;
+
+/* Dot product of row `arow` of `a` and row `brow` of `b`, which must have
+   the same number of columns and the same block size (the element formats
+   may differ).  The products of each block are summed first and that sum
+   is multiplied by the two block scales, as hardware for these formats
+   does.  Returns MXFP_OK or a negative MXFP_ERR_ value. */
+MXFP_API int mxfp_dot(const mxfp_tensor *a, size_t arow, const mxfp_tensor *b,
+                      size_t brow, float *result);
+
+/* c = a * transpose(b): `c` is a->rows x b->rows floats, row-major, and
+   c[i][j] is the dot product of row i of `a` and row j of `b`. */
+MXFP_API int mxfp_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
+                           float *c);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MXFP_MXFP_H */

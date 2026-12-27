@@ -1,0 +1,542 @@
+//===-- mxfp_test.c - Tests for libmxfp -----------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// A self-checking program: prints one line per failed check and exits with a
+// nonzero status if there was any.
+//
+//===----------------------------------------------------------------------===//
+
+#include "mxfp/mxfp.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int Failures;
+static int Checks;
+
+#define CHECK(Cond, ...)                                                       \
+  do {                                                                         \
+    ++Checks;                                                                  \
+    if (!(Cond)) {                                                             \
+      if (++Failures <= 15) {                                                  \
+        printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #Cond);                 \
+        printf(__VA_ARGS__);                                                   \
+        printf("\n");                                                          \
+      }                                                                        \
+    }                                                                          \
+  } while (0)
+
+static uint64_t RngState = 0x243f6a8885a308d3ull;
+static uint32_t rnd(void) {
+  RngState = RngState * 6364136223846793005ull + 1442695040888963407ull;
+  return (uint32_t)(RngState >> 32);
+}
+// Roughly normal, then scaled: the shape of real weights and activations.
+static float rnd_normal(void) {
+  double S = 0;
+  for (int I = 0; I < 12; ++I)
+    S += rnd() / 4294967296.0;
+  return (float)(S - 6.0);
+}
+
+static uint32_t bits_of(float F) {
+  uint32_t U;
+  memcpy(&U, &F, 4);
+  return U;
+}
+static float float_of(uint32_t U) {
+  float F;
+  memcpy(&F, &U, 4);
+  return F;
+}
+
+//===----------------------------------------------------------------------===//
+// Element encodings, against a table built independently with ldexp
+//===----------------------------------------------------------------------===//
+
+typedef struct Desc {
+  mxfp_element Elem;
+  const char *Name;
+  int ExpBits, MantBits, Bias;
+  int MaxCode; // largest finite magnitude code
+} Desc;
+
+static const Desc Descs[] = {
+    {MXFP_ELEM_E2M1, "e2m1", 2, 1, 1, 0x7},
+    {MXFP_ELEM_E4M3, "e4m3", 4, 3, 7, 0x7e},
+    {MXFP_ELEM_E5M2, "e5m2", 5, 2, 15, 0x7b},
+};
+
+static double code_value(const Desc *D, int Mag) {
+  int E = Mag >> D->MantBits, M = Mag & ((1 << D->MantBits) - 1);
+  if (E == 0)
+    return ldexp(M, 1 - D->Bias - D->MantBits);
+  return ldexp(M + (1 << D->MantBits), E - D->Bias - D->MantBits);
+}
+
+// Nearest finite code to |X|, ties to the even code, by exhaustive search.
+static int nearest_code(const Desc *D, double X) {
+  if (X >= code_value(D, D->MaxCode))
+    return D->MaxCode; // saturates
+  int Best = 0;
+  double BestErr = fabs(X - code_value(D, 0));
+  for (int C = 1; C <= D->MaxCode; ++C) {
+    double Err = fabs(X - code_value(D, C));
+    if (Err < BestErr || (Err == BestErr && !(C & 1))) {
+      Best = C;
+      BestErr = Err;
+    }
+  }
+  return Best;
+}
+
+static void check_encode(const Desc *D, float X) {
+  int SignBit = 1 << (D->ExpBits + D->MantBits);
+  int Want = nearest_code(D, fabs((double)X)) | (signbit(X) ? SignBit : 0);
+  int Got = mxfp_encode_element(D->Elem, X, MXFP_ROUND_NEAREST_EVEN, 0);
+  CHECK(Got == Want, "%s: encode(%a) = 0x%x, want 0x%x", D->Name, X, Got,
+        Want);
+}
+
+static void test_elements(void) {
+  for (size_t DI = 0; DI < sizeof(Descs) / sizeof(Descs[0]); ++DI) {
+    const Desc *D = &Descs[DI];
+    int SignBit = 1 << (D->ExpBits + D->MantBits);
+
+    // Decoding, and encoding of every representable value and its
+    // neighbours in float (which straddle each rounding boundary).
+    for (int C = 0; C <= D->MaxCode; ++C) {
+      float V = (float)code_value(D, C);
+      CHECK(mxfp_decode_element(D->Elem, (uint8_t)C) == V, "%s: decode(0x%x)",
+            D->Name, C);
+      CHECK(mxfp_decode_element(D->Elem, (uint8_t)(C | SignBit)) == -V,
+            "%s: decode(-0x%x)", D->Name, C);
+      check_encode(D, V);
+      check_encode(D, -V);
+      if (C < D->MaxCode) {
+        float Mid = (float)((code_value(D, C) + code_value(D, C + 1)) / 2);
+        check_encode(D, Mid);
+        check_encode(D, -Mid);
+        check_encode(D, nextafterf(Mid, 0));
+        check_encode(D, nextafterf(Mid, INFINITY));
+      }
+    }
+    // Random bit patterns over the whole float range.
+    for (int I = 0; I < 200000; ++I) {
+      float X = float_of(rnd());
+      if (!isnan(X))
+        check_encode(D, X);
+    }
+    // Saturation and special values.
+    float Max = (float)code_value(D, D->MaxCode);
+    CHECK(mxfp_encode_element(D->Elem, INFINITY, 0, 0) == D->MaxCode, "%s inf",
+          D->Name);
+    CHECK(mxfp_encode_element(D->Elem, -INFINITY, 0, 0) ==
+              (D->MaxCode | SignBit),
+          "%s -inf", D->Name);
+    CHECK(mxfp_encode_element(D->Elem, Max * 4, 0, 0) == D->MaxCode, "%s big",
+          D->Name);
+    CHECK(mxfp_encode_element(D->Elem, -0.0f, 0, 0) == SignBit, "%s -0",
+          D->Name);
+    CHECK(mxfp_encode_element(D->Elem, 1e-30f, 0, 0) == 0, "%s tiny", D->Name);
+  }
+
+  // The eight E2M1 magnitudes, as the format defines them.
+  static const float E2M1[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+  for (int C = 0; C < 8; ++C)
+    CHECK(mxfp_decode_element(MXFP_ELEM_E2M1, (uint8_t)C) == E2M1[C],
+          "e2m1 value %d", C);
+
+  // NaN: +6 in E2M1 (no NaN there), a NaN in the 8-bit formats.
+  CHECK(mxfp_encode_element(MXFP_ELEM_E2M1, NAN, 0, 0) == 0x7, "e2m1 nan");
+  CHECK(mxfp_encode_element(MXFP_ELEM_E4M3, NAN, 0, 0) == 0x7f, "e4m3 nan");
+  CHECK(isnan(mxfp_decode_element(MXFP_ELEM_E4M3, 0x7f)), "e4m3 nan decode");
+  CHECK(isnan(mxfp_decode_element(
+            MXFP_ELEM_E5M2, mxfp_encode_element(MXFP_ELEM_E5M2, NAN, 0, 0))),
+        "e5m2 nan");
+  CHECK(mxfp_decode_element(MXFP_ELEM_E5M2, 0x7c) == INFINITY, "e5m2 inf");
+  CHECK(mxfp_decode_element(MXFP_ELEM_E4M3, 0x7e) == 448.0f, "e4m3 max");
+  CHECK(mxfp_decode_element(MXFP_ELEM_E5M2, 0x7b) == 57344.0f, "e5m2 max");
+}
+
+static void test_stochastic(void) {
+  // 1.125 lies a quarter of the way from 1 (code 2) to 1.5 (code 3).
+  int Up = 0;
+  for (int R = 0; R < 256; ++R) {
+    int C = mxfp_encode_element(MXFP_ELEM_E2M1, 1.125f, MXFP_ROUND_STOCHASTIC,
+                                (uint8_t)R);
+    CHECK(C == 2 || C == 3, "stochastic result 0x%x", C);
+    Up += C == 3;
+  }
+  CHECK(Up == 64, "1.125 rounded up %d times of 256", Up);
+  // Representable values never move, and nothing leaves the range.
+  for (int R = 0; R < 256; ++R) {
+    CHECK(mxfp_encode_element(MXFP_ELEM_E2M1, 3.0f, MXFP_ROUND_STOCHASTIC,
+                              (uint8_t)R) == 5,
+          "exact value moved");
+    CHECK(mxfp_encode_element(MXFP_ELEM_E2M1, 5.9f, MXFP_ROUND_STOCHASTIC,
+                              (uint8_t)R) <= 7,
+          "left the range");
+  }
+
+  // Over a tensor the mean error tends to zero, unlike round-to-nearest of
+  // a constant that sits off the grid.
+  enum { N = 16 * 4096 };
+  static float Src[N], Out[N];
+  static uint8_t Data[N / 2], Scales[N / 16];
+  for (int I = 0; I < N; ++I)
+    Src[I] = (I % 16 == 0) ? 6.0f : 1.2f;
+  float Global;
+  mxfp_quantize_options Opt = {MXFP_ROUND_STOCHASTIC, 42};
+  CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, Src, 1, N, Data, Scales, &Global,
+                          &Opt) == MXFP_OK,
+        "quantize");
+  mxfp_dequantize_f32(MXFP_FMT_NVFP4, Data, Scales, Global, 1, N, Out);
+  double Mean = 0;
+  for (int I = 0; I < N; ++I)
+    if (I % 16)
+      Mean += Out[I];
+  Mean /= N / 16 * 15;
+  CHECK(fabs(Mean - 1.2) < 0.01, "stochastic mean %f, want 1.2", Mean);
+}
+
+//===----------------------------------------------------------------------===//
+// Scales and bfloat16
+//===----------------------------------------------------------------------===//
+
+static void test_e8m0(void) {
+  CHECK(mxfp_e8m0_from_f32(1.0f) == 127, "1");
+  CHECK(mxfp_e8m0_from_f32(1.0000001f) == 128, "just above 1");
+  CHECK(mxfp_e8m0_from_f32(0.99999994f) == 127, "just below 1");
+  CHECK(mxfp_e8m0_from_f32(2.0f) == 128, "2");
+  CHECK(mxfp_e8m0_from_f32(0.0f) == 0, "0");
+  CHECK(mxfp_e8m0_from_f32(INFINITY) == 254, "inf");
+  CHECK(mxfp_e8m0_from_f32(3e38f) == 254, "huge");
+  CHECK(mxfp_e8m0_from_f32(NAN) == 255, "nan");
+  CHECK(mxfp_e8m0_from_f32(1e-45f) == 0, "smallest subnormal");
+  CHECK(mxfp_e8m0_from_f32(ldexpf(1.0f, -127)) == 0, "2^-127");
+  CHECK(mxfp_e8m0_from_f32(ldexpf(1.5f, -127)) == 1, "1.5 * 2^-127");
+  for (int C = 0; C < 255; ++C) {
+    float V = mxfp_e8m0_to_f32((uint8_t)C);
+    CHECK(V == ldexpf(1.0f, C - 127), "e8m0 decode %d", C);
+    CHECK(mxfp_e8m0_from_f32(V) == C, "e8m0 round trip %d", C);
+  }
+  CHECK(isnan(mxfp_e8m0_to_f32(255)), "e8m0 nan");
+}
+
+static void test_bf16(void) {
+  CHECK(mxfp_bf16_from_f32(1.0f) == 0x3f80, "1");
+  CHECK(mxfp_bf16_from_f32(-2.0f) == 0xc000, "-2");
+  CHECK(mxfp_bf16_from_f32(INFINITY) == 0x7f80, "inf");
+  CHECK(mxfp_bf16_from_f32(3.4e38f) == 0x7f80, "overflow rounds to inf");
+  CHECK((mxfp_bf16_from_f32(NAN) & 0x7fff) > 0x7f80, "nan");
+  // Ties to even: 1 + 2^-8 is halfway between 1 and 1 + 2^-7.
+  CHECK(mxfp_bf16_from_f32(1.0f + ldexpf(1.0f, -8)) == 0x3f80, "tie down");
+  CHECK(mxfp_bf16_from_f32(1.0f + 3 * ldexpf(1.0f, -8)) == 0x3f82, "tie up");
+  for (uint32_t X = 0; X < 0x10000; ++X) {
+    float F = mxfp_bf16_to_f32((uint16_t)X);
+    if (!isnan(F))
+      CHECK(mxfp_bf16_from_f32(F) == X, "bf16 round trip 0x%x", X);
+  }
+  // Against the nearest of the two neighbouring bfloat16 values.
+  for (int I = 0; I < 200000; ++I) {
+    float X = float_of(rnd());
+    if (isnan(X) || isinf(X))
+      continue;
+    uint32_t Lo = bits_of(X) & 0xffff0000u, Hi = Lo + 0x10000u;
+    double DL = fabs((double)X - float_of(Lo));
+    double DH = (Hi & 0x7fffffffu) >= 0x7f800000u
+                    ? fabs(ldexp(1.0, 128) - fabs((double)X))
+                    : fabs((double)X - float_of(Hi));
+    uint32_t Want = DL < DH ? Lo : DH < DL ? Hi : (Lo & 0x10000u) ? Hi : Lo;
+    CHECK(mxfp_bf16_from_f32(X) == (uint16_t)(Want >> 16), "bf16(%a)", X);
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Layout
+//===----------------------------------------------------------------------===//
+
+static void test_layout(void) {
+  CHECK(mxfp_data_bytes(MXFP_FMT_NVFP4, 16) == 8, "nvfp4 bytes");
+  CHECK(mxfp_data_bytes(MXFP_FMT_NVFP4, 17) == 9, "nvfp4 bytes, odd");
+  CHECK(mxfp_data_bytes(MXFP_FMT_MXFP8_E4M3, 33) == 33, "mxfp8 bytes");
+  CHECK(mxfp_scale_count(MXFP_FMT_NVFP4, 32) == 2, "nvfp4 scales");
+  CHECK(mxfp_scale_count(MXFP_FMT_NVFP4, 33) == 3, "nvfp4 scales, tail");
+  CHECK(mxfp_scale_count(MXFP_FMT_MXFP4, 64) == 2, "mxfp4 scales");
+  CHECK(mxfp_scale_count(MXFP_FMT_FP8_E4M3, 64) == 0, "fp8 scales");
+  CHECK(mxfp_get_format_info((mxfp_format)99) == NULL, "unknown format");
+  CHECK(mxfp_data_bytes((mxfp_format)99, 8) == 0, "unknown format bytes");
+
+  // MXFP4 with a block maximum of 6: the scale is 1, so the element codes
+  // are the E2M1 codes of the inputs.  Element 2i is in the low nibble.
+  float Src[32] = {6, -0.5f, 1, 1.5f, -2, 3, 4, 0};
+  uint8_t Data[16], Scale[1];
+  CHECK(mxfp_quantize_f32(MXFP_FMT_MXFP4, Src, 1, 32, Data, Scale, NULL,
+                          NULL) == MXFP_OK,
+        "quantize");
+  CHECK(Scale[0] == 127, "scale %d", Scale[0]);
+  CHECK(Data[0] == 0x97, "byte 0 = 0x%02x", Data[0]); // 6 low, -0.5 high
+  CHECK(Data[1] == 0x32, "byte 1 = 0x%02x", Data[1]); // 1 low, 1.5 high
+  CHECK(Data[2] == 0x5c, "byte 2 = 0x%02x", Data[2]); // -2 low, 3 high
+  CHECK(Data[3] == 0x06, "byte 3 = 0x%02x", Data[3]); // 4 low, 0 high
+
+  // An odd row leaves the last high nibble zero, and rows start on bytes.
+  float Odd[6] = {6, 6, 6, 3, 3, 3};
+  uint8_t OddData[4] = {0xff, 0xff, 0xff, 0xff}, OddScales[2];
+  mxfp_quantize_f32(MXFP_FMT_MXFP4, Odd, 2, 3, OddData, OddScales, NULL, NULL);
+  CHECK(OddData[0] == 0x77 && OddData[1] == 0x07, "row 0: %02x %02x",
+        OddData[0], OddData[1]);
+  CHECK(OddData[2] == 0x77 && OddData[3] == 0x07, "row 1: %02x %02x",
+        OddData[2], OddData[3]);
+  CHECK(OddScales[0] == 127 && OddScales[1] == 126, "row scales %d %d",
+        OddScales[0], OddScales[1]);
+
+  // Errors.
+  CHECK(mxfp_quantize_f32((mxfp_format)99, Src, 1, 32, Data, Scale, NULL,
+                          NULL) == MXFP_ERR_FORMAT,
+        "bad format");
+  CHECK(mxfp_quantize_f32(MXFP_FMT_MXFP4, Src, 1, 32, Data, NULL, NULL,
+                          NULL) == MXFP_ERR_ARGUMENT,
+        "missing scales");
+  CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, Src, 1, 32, Data, Scale, NULL,
+                          NULL) == MXFP_ERR_ARGUMENT,
+        "missing global");
+}
+
+//===----------------------------------------------------------------------===//
+// Quantization recipes
+//===----------------------------------------------------------------------===//
+
+// The NVFP4 procedure of the paper's appendix B, written out separately.
+static void test_nvfp4_recipe(void) {
+  enum { Rows = 3, Cols = 48 };
+  float Src[Rows * Cols], Out[Rows * Cols];
+  for (int I = 0; I < Rows * Cols; ++I)
+    Src[I] = rnd_normal() * (I < Cols ? 100.0f : 0.01f);
+  uint8_t Data[Rows * Cols / 2], Scales[Rows * Cols / 16];
+  float Global;
+  CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, Src, Rows, Cols, Data, Scales,
+                          &Global, NULL) == MXFP_OK,
+        "quantize");
+
+  float AMax = 0;
+  for (int I = 0; I < Rows * Cols; ++I)
+    AMax = fmaxf(AMax, fabsf(Src[I]));
+  float SEnc = 6.0f * 448.0f / AMax; // (1)
+  float SDec = (float)(1.0 / SEnc);
+  CHECK(Global == SDec, "global %a, want %a", Global, SDec);
+
+  int Largest = 0;
+  for (int B = 0; B < Rows * Cols / 16; ++B) {
+    float BMax = 0;
+    for (int K = 0; K < 16; ++K)
+      BMax = fmaxf(BMax, fabsf(Src[B * 16 + K]));
+    // (2), (3): the decode scale, in units of the global one, as E4M3.
+    uint8_t S = mxfp_encode_element(MXFP_ELEM_E4M3, BMax * (SEnc * (1.0f / 6)),
+                                    MXFP_ROUND_NEAREST_EVEN, 0);
+    CHECK(Scales[B] == S, "block %d scale 0x%x, want 0x%x", B, Scales[B], S);
+    if (S > Largest)
+      Largest = S;
+    float BEnc = 1.0f / (mxfp_decode_element(MXFP_ELEM_E4M3, S) * SDec);
+    for (int K = 0; K < 16; ++K) {
+      int I = B * 16 + K;
+      int Want = mxfp_encode_element(MXFP_ELEM_E2M1, Src[I] * BEnc, 0, 0); // (4)
+      int Got = (Data[I / 2] >> (I % 2 * 4)) & 0xf;
+      CHECK(Got == Want, "element %d: 0x%x, want 0x%x", I, Got, Want);
+    }
+  }
+  // The block holding the tensor maximum gets the largest E4M3 scale.
+  CHECK(Largest == 0x7e, "largest block scale 0x%x", Largest);
+
+  // Reconstruction error is bounded by the E2M1 step at each block's scale:
+  // at most 1 (between 4 and 6) times the block scale, plus the scale's own
+  // rounding.
+  mxfp_dequantize_f32(MXFP_FMT_NVFP4, Data, Scales, Global, Rows, Cols, Out);
+  for (int I = 0; I < Rows * Cols; ++I) {
+    float Step = mxfp_decode_element(MXFP_ELEM_E4M3, Scales[I / 16]) * Global;
+    CHECK(fabsf(Out[I] - Src[I]) <= 1.1f * Step, "element %d: %g vs %g", I,
+          Out[I], Src[I]);
+  }
+}
+
+static void test_zero_and_special(void) {
+  // All formats: an all-zero tensor quantizes to zeros and decodes to zeros.
+  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F) {
+    float Src[64] = {0}, Out[64];
+    uint8_t Data[64], Scales[8];
+    float Global = -1;
+    CHECK(mxfp_quantize_f32((mxfp_format)F, Src, 2, 32, Data, Scales, &Global,
+                            NULL) == MXFP_OK,
+          "format %d", F);
+    mxfp_dequantize_f32((mxfp_format)F, Data, Scales, Global, 2, 32, Out);
+    for (int I = 0; I < 64; ++I)
+      CHECK(Out[I] == 0.0f, "format %d element %d = %g", F, I, Out[I]);
+    if (mxfp_get_format_info((mxfp_format)F)->has_global_scale)
+      CHECK(Global == 1.0f, "format %d global %g", F, Global);
+  }
+  // Empty tensors are accepted.
+  uint8_t D[1], S[1];
+  float G;
+  CHECK(mxfp_quantize_f32(MXFP_FMT_NVFP4, NULL, 0, 0, D, S, &G, NULL) ==
+            MXFP_OK,
+        "empty");
+}
+
+// For every format: decode(quantize(x)) is close to x, the block maximum
+// never saturates, and bfloat16 input gives the same bytes as its float
+// equivalent.
+static void test_round_trip(void) {
+  enum { Rows = 5, Cols = 77, N = Rows * Cols };
+  static float Src[N], Out[N];
+  static uint16_t SrcBF[N], OutBF[N];
+  static uint8_t Data[N], Data2[N], Scales[N], Scales2[N];
+  for (int F = 0; F <= MXFP_FMT_FP8_E5M2; ++F) {
+    const mxfp_format_info *I = mxfp_get_format_info((mxfp_format)F);
+    for (int K = 0; K < N; ++K) {
+      SrcBF[K] = mxfp_bf16_from_f32(rnd_normal() * 3.0f);
+      Src[K] = mxfp_bf16_to_f32(SrcBF[K]);
+    }
+    float Global = 0, Global2 = 0;
+    CHECK(mxfp_quantize_f32((mxfp_format)F, Src, Rows, Cols, Data, Scales,
+                            &Global, NULL) == MXFP_OK,
+          "%s", I->name);
+    CHECK(mxfp_quantize_bf16((mxfp_format)F, SrcBF, Rows, Cols, Data2, Scales2,
+                             &Global2, NULL) == MXFP_OK,
+          "%s bf16", I->name);
+    size_t Bytes = Rows * mxfp_data_bytes((mxfp_format)F, Cols);
+    size_t NScales = Rows * mxfp_scale_count((mxfp_format)F, Cols);
+    CHECK(memcmp(Data, Data2, Bytes) == 0, "%s: bf16 data differs", I->name);
+    CHECK(memcmp(Scales, Scales2, NScales) == 0, "%s: bf16 scales differ",
+          I->name);
+    CHECK(Global == Global2, "%s: bf16 global differs", I->name);
+
+    CHECK(mxfp_dequantize_f32((mxfp_format)F, Data, Scales, Global, Rows, Cols,
+                              Out) == MXFP_OK,
+          "%s dequantize", I->name);
+    mxfp_dequantize_bf16((mxfp_format)F, Data, Scales, Global, Rows, Cols,
+                         OutBF);
+    // Relative to the largest magnitude of the block (or tensor): half the
+    // largest step of the element format, with a factor of two for
+    // power-of-two scales, which may leave the top binade unused, and 7%
+    // for the rounding of an E4M3 scale.  A value just below the maximum
+    // may round up past it by the same amount.
+    double Tol = I->element_bits == 4 ? 1.07 / 6 : 0.0625;
+    double Over = I->element_bits == 4 ? 1.21 : 1.0 + Tol; // 5.01 -> 6
+    if (I->scale == MXFP_SCALE_E8M0)
+      Tol *= 2;
+    size_t Block = I->block_size ? I->block_size : (size_t)N;
+    for (int R = 0; R < Rows; ++R)
+      for (int C = 0; C < Cols; ++C) {
+        int K = R * Cols + C;
+        float AMax = 0;
+        if (I->block_size) {
+          size_t B0 = C / Block * Block;
+          for (size_t J = B0; J < B0 + Block && J < Cols; ++J)
+            AMax = fmaxf(AMax, fabsf(Src[R * Cols + J]));
+        } else {
+          for (int J = 0; J < N; ++J)
+            AMax = fmaxf(AMax, fabsf(Src[J]));
+        }
+        CHECK(fabs((double)Out[K] - Src[K]) <= Tol * AMax * 1.01,
+              "%s: element %d: %g vs %g (amax %g)", I->name, K, Out[K], Src[K],
+              AMax);
+        CHECK(fabsf(Out[K]) <= AMax * Over, "%s: element %d overshoots",
+              I->name, K);
+        CHECK(OutBF[K] == mxfp_bf16_from_f32(Out[K]), "%s: bf16 output %d",
+              I->name, K);
+      }
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Products
+//===----------------------------------------------------------------------===//
+
+static void test_products(void) {
+  enum { M = 4, N = 3, K = 70 };
+  static float A[M * K], B[N * K], DA[M * K], DB[N * K], C[M * N];
+  static uint8_t AData[M * K], BData[N * K], AScales[M * K], BScales[N * K];
+  static const mxfp_format Pairs[][2] = {
+      {MXFP_FMT_NVFP4, MXFP_FMT_NVFP4},
+      {MXFP_FMT_MXFP4, MXFP_FMT_MXFP4},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E4M3},
+      {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2},
+      {MXFP_FMT_MXFP4, MXFP_FMT_MXFP8_E4M3},
+      {MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E5M2},
+  };
+  for (size_t P = 0; P < sizeof(Pairs) / sizeof(Pairs[0]); ++P) {
+    mxfp_format FA = Pairs[P][0], FB = Pairs[P][1];
+    for (int I = 0; I < M * K; ++I)
+      A[I] = rnd_normal();
+    for (int I = 0; I < N * K; ++I)
+      B[I] = rnd_normal() * 20.0f;
+    mxfp_tensor TA = {FA, AData, AScales, 0, M, K};
+    mxfp_tensor TB = {FB, BData, BScales, 0, N, K};
+    mxfp_quantize_f32(FA, A, M, K, AData, AScales, &TA.global, NULL);
+    mxfp_quantize_f32(FB, B, N, K, BData, BScales, &TB.global, NULL);
+    mxfp_dequantize_f32(FA, AData, AScales, TA.global, M, K, DA);
+    mxfp_dequantize_f32(FB, BData, BScales, TB.global, N, K, DB);
+
+    CHECK(mxfp_gemm_f32(&TA, &TB, C) == MXFP_OK, "gemm %zu", P);
+    for (int I = 0; I < M; ++I)
+      for (int J = 0; J < N; ++J) {
+        // The product of the decoded operands, in double.
+        double Want = 0, Mag = 0;
+        for (int X = 0; X < K; ++X) {
+          Want += (double)DA[I * K + X] * DB[J * K + X];
+          Mag += fabs((double)DA[I * K + X] * DB[J * K + X]);
+        }
+        CHECK(fabs(C[I * N + J] - Want) <= 1e-5 * Mag + 1e-30,
+              "pair %zu: c[%d][%d] = %g, want %g", P, I, J, C[I * N + J],
+              Want);
+        float Dot;
+        CHECK(mxfp_dot(&TA, I, &TB, J, &Dot) == MXFP_OK, "dot");
+        CHECK(Dot == C[I * N + J], "dot differs from gemm");
+      }
+  }
+
+  // Operands that cannot be multiplied.
+  mxfp_tensor TA = {MXFP_FMT_NVFP4, AData, AScales, 1, 1, 32};
+  mxfp_tensor TB = {MXFP_FMT_MXFP4, BData, BScales, 1, 1, 32};
+  float Dot;
+  CHECK(mxfp_dot(&TA, 0, &TB, 0, &Dot) == MXFP_ERR_ARGUMENT, "block sizes");
+  TB.format = MXFP_FMT_NVFP4;
+  TB.cols = 16;
+  CHECK(mxfp_dot(&TA, 0, &TB, 0, &Dot) == MXFP_ERR_ARGUMENT, "columns");
+  TB.cols = 32;
+  CHECK(mxfp_dot(&TA, 1, &TB, 0, &Dot) == MXFP_ERR_ARGUMENT, "row range");
+  TB.format = (mxfp_format)99;
+  CHECK(mxfp_dot(&TA, 0, &TB, 0, &Dot) == MXFP_ERR_FORMAT, "format");
+
+  // A hand-checked NVFP4 product: one block each, both with maximum 6.
+  float X[16] = {6, 1, -2, 0.5f}, Y[16] = {3, 4, 1.5f, -6};
+  uint8_t XD[8], YD[8], XS[1], YS[1];
+  mxfp_tensor TX = {MXFP_FMT_NVFP4, XD, XS, 0, 1, 16};
+  mxfp_tensor TY = {MXFP_FMT_NVFP4, YD, YS, 0, 1, 16};
+  mxfp_quantize_f32(MXFP_FMT_NVFP4, X, 1, 16, XD, XS, &TX.global, NULL);
+  mxfp_quantize_f32(MXFP_FMT_NVFP4, Y, 1, 16, YD, YS, &TY.global, NULL);
+  mxfp_dot(&TX, 0, &TY, 0, &Dot);
+  CHECK(fabsf(Dot - (18 + 4 - 3 - 3)) < 1e-4f, "dot = %g, want 16", Dot);
+}
+
+int main(void) {
+  test_elements();
+  test_stochastic();
+  test_e8m0();
+  test_bf16();
+  test_layout();
+  test_nvfp4_recipe();
+  test_zero_and_special();
+  test_round_trip();
+  test_products();
+  printf("%d checks, %d failed\n", Checks, Failures);
+  return Failures != 0;
+}
