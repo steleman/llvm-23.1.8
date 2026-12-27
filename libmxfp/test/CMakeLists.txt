@@ -17,9 +17,15 @@ target_include_directories(mxfp-kernel-test PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 target_compile_options(mxfp-kernel-test PRIVATE ${LIBMXFP_COMPILE_OPTIONS})
 
+# <mxfp/mxfp_vec.h>, with the vector registers of the default flags.
+add_executable(mxfp-vec-test EXCLUDE_FROM_ALL mxfp_vec_test.c)
+target_link_libraries(mxfp-vec-test PRIVATE ${LIBMXFP_TEST_LIBRARY})
+target_compile_options(mxfp-vec-test PRIVATE -Wall -Wextra)
+
 add_custom_target(check-mxfp
   COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:mxfp-test>
   COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:mxfp-kernel-test>
-  DEPENDS mxfp-test mxfp-kernel-test
+  COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:mxfp-vec-test>
+  DEPENDS mxfp-test mxfp-kernel-test mxfp-vec-test
   COMMENT "Running the libmxfp tests"
   USES_TERMINAL)

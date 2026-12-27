@@ -42,6 +42,40 @@ with the scale repeated in each row.
 - Blocks run along rows. Every row starts on a byte boundary and has its
   own blocks; a short final block is allowed.
 
+## A register's worth of elements: `<mxfp/mxfp_vec.h>`
+
+`mxfp_vec_t` holds as many elements as one vector register and is passed to
+and returned from functions in one, for small kernels that work on a piece
+of a row at a time. Its size follows the flags that the file is compiled
+with:
+
+| Target | Flags | Size |
+|---|---|---|
+| x86-64 | AVX-512 (F and BW) | 512 bits |
+| x86-64 | AVX2 | 256 bits |
+| x86-64 | neither | 128 bits (SSE2) |
+| AArch64 | `-msve-vector-bits=<n>` | n bits (SVE) |
+| AArch64 | otherwise, also SVE of unknown length | 128 bits (Advanced SIMD) |
+| RISC-V | `-mrvv-vector-bits=<n>` or `=zvl` | n bits |
+| RISC-V | otherwise | 128 bits, not in a vector register |
+
+SVE and the V extension are scalable, so they only give a type of fixed size
+when the length is on the command line. Advanced SIMD is part of every
+AArch64 processor, which is why it is the fallback there, while RISC-V has
+none.
+
+Only the elements are in the register. The block scales are passed next to
+them as a pointer and the global scale as a float: a structure that held a
+vector and its scales would be passed through memory by every calling
+convention involved. The header is `static inline` throughout, because the
+size is part of the calling convention; translation units that exchange
+these values must be compiled for the same size.
+
+It offers load, store, decoding to floats and the dot product of two
+registers, each giving the same bits as the library does for a row of that
+many columns. There is no quantization of a single register: a global scale
+belongs to the whole tensor.
+
 ## Compatibility with NVIDIA software
 
 | Aspect | Status |
@@ -70,7 +104,8 @@ cmake -S runtimes -B build -G Ninja -DLLVM_ENABLE_RUNTIMES=libmxfp
 ```
 
 When cross-compiling, `check-mxfp` runs the tests under
-`CMAKE_CROSSCOMPILING_EMULATOR`. There are two: `mxfp-test` uses the public
+`CMAKE_CROSSCOMPILING_EMULATOR`. `mxfp-vec-test` covers `<mxfp/mxfp_vec.h>`
+for the default flags. Of the other two, `mxfp-test` uses the public
 interface, and `mxfp-kernel-test` compares the kernels of this
 processor with the reference ones on their own outputs: the conversions over
 random bit patterns and special values, and the raw block sums, which is
