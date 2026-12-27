@@ -123,6 +123,11 @@ ELF Improvements
   at any distance, with a 64-bit PC-relative displacement instead of
   ``adrp``, for large code model layouts that place more than 4GiB between
   ``.plt`` and ``.got.plt``.
+* For AArch64, added the MOVZ/MOVK forms of TLSDESC
+  (``R_AARCH64_TLSDESC_OFF_G1``, ``_OFF_G0_NC``, ``_LDR``, ``_ADD``) and of
+  general-dynamic TLS (``R_AARCH64_TLSGD_MOVW_G1``, ``_G0_NC``), which the
+  large code model uses. The TLSDESC form is optimized to initial-exec and
+  local-exec in executables.
 * For AArch64, position-independent range extension thunks now reach a
   destination that is more than 4GiB away, which the large code model
   allows, with a 64-bit PC-relative displacement instead of ``adrp``.

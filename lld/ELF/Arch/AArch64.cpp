@@ -103,6 +103,10 @@ private:
   void relaxTlsGdToLe(uint8_t *loc, const Relocation &rel, uint64_t val) const;
   void relaxTlsGdToIe(uint8_t *loc, const Relocation &rel, uint64_t val) const;
   void relaxTlsIeToLe(uint8_t *loc, const Relocation &rel, uint64_t val) const;
+  void relaxLargeTlsDescToLe(uint8_t *loc, const Relocation &rel,
+                             uint64_t val) const;
+  void relaxLargeTlsDescToIe(uint8_t *loc, const Relocation &rel,
+                             uint64_t val) const;
 };
 
 struct AArch64Relaxer {
@@ -138,6 +142,8 @@ AArch64::AArch64(Ctx &ctx) : TargetInfo(ctx) {
   symbolicRel = R_AARCH64_ABS64;
   tlsDescRel = R_AARCH64_TLSDESC;
   tlsGotRel = R_AARCH64_TLS_TPREL64;
+  tlsModuleIndexRel = R_AARCH64_TLS_DTPMOD64;
+  tlsOffsetRel = R_AARCH64_TLS_DTPREL64;
   pltHeaderSize = 32;
   pltEntrySize = 16;
   ipltEntrySize = 16;
@@ -388,6 +394,45 @@ void AArch64::scanSectionImpl(InputSectionBase &sec, Relocs<RelTy> rels,
       sym.setFlags(NEEDS_TLSDESC_NONAUTH);
       if (!ctx.arg.shared)
         sec.addReloc({R_TPREL, type, offset, addend, &sym});
+      continue;
+
+    // The MOVZ/MOVK form of TLSDESC, used by the large code model, in which
+    // the descriptor is addressed by its offset from the GOT base rather than
+    // with ADRP:
+    //   movz x0, #:tlsdesc_off_g1:v     [R_AARCH64_TLSDESC_OFF_G1]
+    //   movk x0, #:tlsdesc_off_g0_nc:v  [R_AARCH64_TLSDESC_OFF_G0_NC]
+    //   .tlsdescldr v                   [R_AARCH64_TLSDESC_LDR]
+    //   ldr  x1, [gp, x0]
+    //   .tlsdescadd v                   [R_AARCH64_TLSDESC_ADD]
+    //   add  x0, gp, x0
+    //   .tlsdesccall v                  [R_AARCH64_TLSDESC_CALL]
+    //   blr  x1
+    // gp is the GOT base. Unlike the MOVZ/MOVK form of initial-exec, every
+    // instruction that would have to change is marked by a relocation, so the
+    // sequence can be optimized to IE and LE.
+    case R_AARCH64_TLSDESC_OFF_G1:
+    case R_AARCH64_TLSDESC_OFF_G0_NC:
+      rs.handleTlsDesc(R_TLSDESC, R_GOT_OFF, type, offset, addend, sym);
+      continue;
+    case R_AARCH64_TLSDESC_LDR:
+    case R_AARCH64_TLSDESC_ADD:
+      // Markers: they only matter when the sequence is optimized.
+      if (!ctx.arg.shared)
+        sec.addReloc({sym.isPreemptible ? R_GOT_OFF : R_TPREL, type, offset,
+                      addend, &sym});
+      continue;
+
+    // The MOVZ/MOVK form of general-dynamic, used by the large code model:
+    //   movz x0, #:tlsgd_g1:v           [R_AARCH64_TLSGD_MOVW_G1]
+    //   movk x0, #:tlsgd_g0_nc:v        [R_AARCH64_TLSGD_MOVW_G0_NC]
+    //   add  x0, gp, x0
+    //   bl   __tls_get_addr
+    // The relocations compute the offset of the symbol's tls_index GOT entry
+    // from the GOT base. The sequence is not optimized: the ADD has no
+    // relocation, and the call is an ordinary one.
+    case R_AARCH64_TLSGD_MOVW_G1:
+    case R_AARCH64_TLSGD_MOVW_G0_NC:
+      rs.handleTlsGd(R_TLSGD_GOT, R_NONE, R_NONE, type, offset, addend, sym);
       continue;
 
     // AUTH TLSDESC relocations. Do not optimize to LE/IE because PAUTHELF64
@@ -886,6 +931,8 @@ void AArch64::relocate(uint8_t *loc, const Relocation &rel,
     [[fallthrough]];
   case R_AARCH64_MOVW_PREL_G0_NC:
   case R_AARCH64_MOVW_GOTOFF_G0_NC:
+  case R_AARCH64_TLSGD_MOVW_G0_NC:
+  case R_AARCH64_TLSDESC_OFF_G0_NC:
   case R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC:
   case R_AARCH64_TLSLE_MOVW_TPREL_G0_NC:
     writeSMovWImm(loc, val);
@@ -893,6 +940,8 @@ void AArch64::relocate(uint8_t *loc, const Relocation &rel,
   case R_AARCH64_MOVW_PREL_G1:
   case R_AARCH64_MOVW_SABS_G1:
   case R_AARCH64_MOVW_GOTOFF_G1:
+  case R_AARCH64_TLSGD_MOVW_G1:
+  case R_AARCH64_TLSDESC_OFF_G1:
   case R_AARCH64_TLSIE_MOVW_GOTTPREL_G1:
   case R_AARCH64_TLSLE_MOVW_TPREL_G1:
     checkInt(ctx, loc, val, 33, rel);
@@ -1004,6 +1053,63 @@ void AArch64::relaxTlsGdToIe(uint8_t *loc, const Relocation &rel,
     write32le(loc, 0xf9400000); // ldr
     relocateNoSym(loc, R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC, val);
     break;
+  default:
+    llvm_unreachable("unsupported relocation for TLS GD to IE relaxation");
+  }
+}
+
+void AArch64::relaxLargeTlsDescToLe(uint8_t *loc, const Relocation &rel,
+                                    uint64_t val) const {
+  // The MOVZ/MOVK form of TLSDESC (see scanSectionImpl) is optimized to:
+  //   movz    x0, #:tprel_g2:v, lsl #32
+  //   movk    x0, #:tprel_g1_nc:v, lsl #16
+  //   movk    x0, #:tprel_g0_nc:v
+  //   nop
+  //   nop
+  // which is what GNU ld and gold generate.
+  checkUInt(ctx, loc, val, 48, rel);
+
+  switch (rel.type) {
+  case R_AARCH64_TLSDESC_OFF_G1:
+    write32le(loc, 0xd2c00000 | (((val >> 32) & 0xffff) << 5)); // movz
+    return;
+  case R_AARCH64_TLSDESC_OFF_G0_NC:
+    write32le(loc, 0xf2a00000 | (((val >> 16) & 0xffff) << 5)); // movk
+    return;
+  case R_AARCH64_TLSDESC_LDR:
+    write32le(loc, 0xf2800000 | ((val & 0xffff) << 5)); // movk
+    return;
+  case R_AARCH64_TLSDESC_ADD:
+    write32le(loc, 0xd503201f); // nop
+    return;
+  default:
+    llvm_unreachable("unsupported relocation for TLS GD to LE relaxation");
+  }
+}
+
+void AArch64::relaxLargeTlsDescToIe(uint8_t *loc, const Relocation &rel,
+                                    uint64_t val) const {
+  // The MOVZ/MOVK form of TLSDESC (see scanSectionImpl) is optimized to the
+  // MOVZ/MOVK form of initial-exec:
+  //   movz    x0, #:gottprel_g1:v
+  //   movk    x0, #:gottprel_g0_nc:v
+  //   ldr     x0, [gp, x0]
+  //   nop
+  //   nop
+  switch (rel.type) {
+  case R_AARCH64_TLSDESC_OFF_G1:
+    relocateNoSym(loc, R_AARCH64_TLSIE_MOVW_GOTTPREL_G1, val);
+    return;
+  case R_AARCH64_TLSDESC_OFF_G0_NC:
+    relocateNoSym(loc, R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC, val);
+    return;
+  case R_AARCH64_TLSDESC_LDR:
+    // ldr x1, [gp, x0] => ldr x0, [gp, x0]
+    write32le(loc, read32le(loc) & ~0x1fu);
+    return;
+  case R_AARCH64_TLSDESC_ADD:
+    write32le(loc, 0xd503201f); // nop
+    return;
   default:
     llvm_unreachable("unsupported relocation for TLS GD to IE relaxation");
   }
@@ -1240,6 +1346,18 @@ void AArch64::relocateAlloc(InputSection &sec, uint8_t *buf) const {
         relaxTlsGdToIe(loc, rel, val);
       else
         relocate(loc, rel, val);
+      continue;
+    case R_AARCH64_TLSDESC_OFF_G1:
+    case R_AARCH64_TLSDESC_OFF_G0_NC:
+    case R_AARCH64_TLSDESC_LDR:
+    case R_AARCH64_TLSDESC_ADD:
+      if (rel.expr == R_TPREL)
+        relaxLargeTlsDescToLe(loc, rel, val);
+      else if (rel.expr == R_GOT_OFF)
+        relaxLargeTlsDescToIe(loc, rel, val);
+      else
+        // G(GTLSDESC(S+A)) - GOT. _GLOBAL_OFFSET_TABLE_ is the start of .got.
+        relocate(loc, rel, val - ctx.in.got->getVA());
       continue;
     case R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21:
     case R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC:
