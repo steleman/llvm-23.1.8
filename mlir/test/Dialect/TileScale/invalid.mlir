@@ -1,0 +1,93 @@
+// RUN: mlir-opt %s --split-input-file --verify-diagnostics
+
+func.func @tile_rank(%x: memref<8x64xf32>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{expected a tile of two extents, [rows, cols], but got 1}}
+  tilescale.amax %x into %t tile [32] : memref<8x64xf32>, memref<8x2xf32>
+  return
+}
+
+// -----
+
+func.func @tile_negative(%x: memref<8x64xf32>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{invalid tile extent -1}}
+  tilescale.amax %x into %t tile [1, -1] : memref<8x64xf32>, memref<8x2xf32>
+  return
+}
+
+// -----
+
+func.func @amax_shape(%x: memref<8x70xf32>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{the destination must have one entry per tile, 8x3, but has 8x2}}
+  tilescale.amax %x into %t tile [1, 32] : memref<8x70xf32>, memref<8x2xf32>
+  return
+}
+
+// -----
+
+func.func @amax_whole(%x: memref<8x70xf32>, %t: memref<8x1xf32>) {
+  // expected-error @+1 {{the destination must have one entry per tile, 1x1, but has 8x1}}
+  tilescale.amax %x into %t tile [0, 0] : memref<8x70xf32>, memref<8x1xf32>
+  return
+}
+
+// -----
+
+func.func @broadcast_shape(%t: memref<3x3xf32>, %r: memref<8x3xf32>) {
+  // expected-error @+1 {{the source must have one entry per tile, 2x3, but has 3x3}}
+  tilescale.broadcast %t into %r tile [4, 1] : memref<3x3xf32>, memref<8x3xf32>
+  return
+}
+
+// -----
+
+func.func @broadcast_type(%t: memref<2x3xf32>, %r: memref<8x3xi8>) {
+  // expected-error @+1 {{source and destination must have the same element type}}
+  tilescale.broadcast %t into %r tile [4, 1] : memref<2x3xf32>, memref<8x3xi8>
+  return
+}
+
+// -----
+
+func.func @encode_shape(%a: memref<8x3xf32>, %s: memref<8x2xi8>) {
+  // expected-error @+1 {{source and destination must have the same shape, but have 8x3 and 8x2}}
+  tilescale.encode_scales %a into %s as e8m0 : memref<8x3xf32>, memref<8x2xi8>
+  return
+}
+
+// -----
+
+func.func @quantize_factors(%x: memref<8x64xf32>, %f: memref<8x4xf32>,
+                            %d: memref<8x32xi8>) {
+  // expected-error @+1 {{the factors must have one entry per tile, 8x2, but has 8x4}}
+  tilescale.quantize %x, %f into %d as e2m1 tile [1, 32]
+      : memref<8x64xf32>, memref<8x4xf32>, memref<8x32xi8>
+  return
+}
+
+// -----
+
+func.func @quantize_data4(%x: memref<8x63xf32>, %f: memref<8x2xf32>,
+                          %d: memref<8x63xi8>) {
+  // expected-error @+1 {{element data must have the rows of the matrix and a byte for two elements, 8x32, but has 8x63}}
+  tilescale.quantize %x, %f into %d as e2m1 tile [1, 32]
+      : memref<8x63xf32>, memref<8x2xf32>, memref<8x63xi8>
+  return
+}
+
+// -----
+
+func.func @dequantize_data8(%x: memref<8x64xf32>, %f: memref<8x2xf32>,
+                            %d: memref<8x32xi8>) {
+  // expected-error @+1 {{element data must have the rows of the matrix and a byte per element, 8x64, but has 8x32}}
+  tilescale.dequantize %d, %f into %x as e4m3 tile [1, 32]
+      : memref<8x32xi8>, memref<8x2xf32>, memref<8x64xf32>
+  return
+}
+
+// -----
+
+func.func @element_type(%x: memref<8x64xf64>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{must be 2D memref of 32-bit float or bfloat16 type values}}
+  tilescale.amax %x into %t tile [1, 32] : memref<8x64xf64>, memref<8x2xf32>
+  return
+}
