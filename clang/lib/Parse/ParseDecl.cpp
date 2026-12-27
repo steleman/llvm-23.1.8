@@ -3379,6 +3379,14 @@ Parser::DiagnoseMissingSemiAfterTagDefinition(DeclSpec &DS, AccessSpecifier AS,
   return false;
 }
 
+void Parser::DiagnoseBlockFormatKeyword() {
+  unsigned Format = Tok.is(tok::kw___mxfp8)   ? 0
+                    : Tok.is(tok::kw___mxfp4) ? 1
+                                              : 2;
+  Diag(Tok, diag::err_block_format_not_a_type)
+      << Tok.getIdentifierInfo() << Format;
+}
+
 void Parser::ParseDeclarationSpecifiers(
     DeclSpec &DS, ParsedTemplateInfo &TemplateInfo, AccessSpecifier AS,
     DeclSpecContext DSContext, LateParsedAttrList *LateAttrs,
@@ -4369,6 +4377,13 @@ void Parser::ParseDeclarationSpecifiers(
     case tok::kw___bf16:
       isInvalid = DS.SetTypeSpecType(DeclSpec::TST_BFloat16, Loc, PrevSpec,
                                      DiagID, Policy);
+      break;
+    case tok::kw___mxfp8:
+    case tok::kw___mxfp4:
+    case tok::kw___nvfp4:
+      // Not types: explain, and go on as after any invalid type specifier.
+      DiagnoseBlockFormatKeyword();
+      DS.SetTypeSpecError();
       break;
     case tok::kw_float:
       isInvalid = DS.SetTypeSpecType(DeclSpec::TST_float, Loc, PrevSpec,
@@ -5603,6 +5618,9 @@ bool Parser::isKnownToBeTypeSpecifier(const Token &Tok) const {
   case tok::kw__ExtInt:
   case tok::kw__BitInt:
   case tok::kw___bf16:
+  case tok::kw___mxfp8:
+  case tok::kw___mxfp4:
+  case tok::kw___nvfp4:
   case tok::kw_half:
   case tok::kw_float:
   case tok::kw_double:
@@ -5694,6 +5712,9 @@ bool Parser::isTypeSpecifierQualifier(const Token &Tok) {
   case tok::kw__BitInt:
   case tok::kw_half:
   case tok::kw___bf16:
+  case tok::kw___mxfp8:
+  case tok::kw___mxfp4:
+  case tok::kw___nvfp4:
   case tok::kw_float:
   case tok::kw_double:
   case tok::kw__Accum:
@@ -5915,6 +5936,9 @@ bool Parser::isDeclarationSpecifier(
   case tok::kw__BitInt:
   case tok::kw_half:
   case tok::kw___bf16:
+  case tok::kw___mxfp8:
+  case tok::kw___mxfp4:
+  case tok::kw___nvfp4:
   case tok::kw_float:
   case tok::kw_double:
   case tok::kw__Accum:

@@ -2108,6 +2108,13 @@ void Parser::ParseCXXSimpleTypeSpecifier(DeclSpec &DS) {
   case tok::kw___bf16:
     DS.SetTypeSpecType(DeclSpec::TST_BFloat16, Loc, PrevSpec, DiagID, Policy);
     break;
+  case tok::kw___mxfp8:
+  case tok::kw___mxfp4:
+  case tok::kw___nvfp4:
+    // Not types: explain, and go on as after any invalid type specifier.
+    DiagnoseBlockFormatKeyword();
+    DS.SetTypeSpecError();
+    break;
   case tok::kw_half:
     DS.SetTypeSpecType(DeclSpec::TST_half, Loc, PrevSpec, DiagID, Policy);
     break;

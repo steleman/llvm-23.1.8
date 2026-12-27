@@ -472,6 +472,11 @@ def ext_warn_gnu_final : ExtWarn<
   InGroup<GccCompat>;
 
 // Declarations.
+def err_block_format_not_a_type : Error<
+  "%0 cannot be used as a type: %select{MXFP8|MXFP4|NVFP4}1 is a block format "
+  "in which %select{32|32|16}1 elements share one scale factor, so it has no "
+  "single values; keep the data in byte buffers and use a block-level library "
+  "such as libmxfp">;
 def err_typename_requires_specqual : Error<
   "type name requires a specifier or qualifier">;
 def err_typename_invalid_storageclass : Error<

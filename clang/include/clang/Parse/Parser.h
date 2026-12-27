@@ -1882,6 +1882,12 @@ private:
   /// DeclaratorContext enumerator values.
   DeclSpecContext
   getDeclSpecContextFromDeclaratorContext(DeclaratorContext Context);
+  /// Diagnoses the current token, one of the keywords for block-scaled
+  /// floating-point formats (\c __mxfp8, \c __mxfp4, \c __nvfp4). They are
+  /// reserved so that using one as a type can be explained: these formats
+  /// have no single values.
+  void DiagnoseBlockFormatKeyword();
+
   void
   ParseDeclarationSpecifiers(DeclSpec &DS, ParsedTemplateInfo &TemplateInfo,
                              AccessSpecifier AS = AS_none,
