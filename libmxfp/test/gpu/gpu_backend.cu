@@ -84,6 +84,10 @@ int main() {
       {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E5M2},
       {MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2},
       {MXFP_FMT_MXFP8_E5M2, MXFP_FMT_MXFP8_E4M3},
+      {MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E4M3},
+      {MXFP_FMT_FP8_E5M2, MXFP_FMT_FP8_E4M3},
+      {MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E4M3},
+      {MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E5M2},
   };
   static const size_t shapes[][3] = {{128, 128, 128}, {256, 128, 512},
                                      {100, 60, 192},  {1, 1, 64},
@@ -232,9 +236,11 @@ int main() {
     float *dv;
     cudaMalloc(&dv, M * N * sizeof(float));
     cudaMemcpy(dv, v.data(), M * N * sizeof(float), cudaMemcpyHostToDevice);
-    static const mxfp_format fmts[] = {MXFP_FMT_NVFP4, MXFP_FMT_MXFP4,
-                                       MXFP_FMT_MXFP8_E4M3, MXFP_FMT_MXFP8_E5M2,
-                                       MXFP_FMT_FP8_B128_E4M3};
+    // 96 columns: the 128-element blocks are short ones.
+    static const mxfp_format fmts[] = {
+        MXFP_FMT_NVFP4,         MXFP_FMT_MXFP4,     MXFP_FMT_MXFP8_E4M3,
+        MXFP_FMT_MXFP8_E5M2,    MXFP_FMT_FP8_E4M3,  MXFP_FMT_FP8_E5M2,
+        MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E5M2};
     // To nearest; stochastic with two seeds; scales shared down 16 rows;
     // and both.
     static const mxfp_quantize_options options[] = {
@@ -257,18 +263,19 @@ int main() {
         int r = mxfp_cuda_quantize_f32_device(f, dv, M, N, &opt, &q);
         bool ok;
         size_t diff = 0;
-        if (f == MXFP_FMT_FP8_B128_E4M3) { // 96 columns are not whole blocks
-          ok = r == MXFP_ERR_UNSUPPORTED && q == nullptr;
-        } else {
+        {
+          bool blocks = mxfp_get_format_info(f)->block_size != 0;
           ok = r == MXFP_OK &&
                mxfp_cuda_matrix_download(q, gd.data(), gs.data(), &gg) ==
                    MXFP_OK &&
-               gd == wd && gs == ws &&
+               gd == wd && (!blocks || gs == ws) &&
                (!mxfp_get_format_info(f)->has_global_scale || gg == wg);
           for (size_t i = 0; i < bytes; ++i)
             diff += gd[i] != wd[i];
-          // The options must have had an effect to be tested at all.
-          if (opt.rounding == MXFP_ROUND_STOCHASTIC || opt.tile_rows > 1)
+          // The options must have had an effect to be tested at all; the
+          // rows only share scales in a format that has block scales.
+          if (opt.rounding == MXFP_ROUND_STOCHASTIC ||
+              (opt.tile_rows > 1 && blocks))
             ok = ok && (wd != nd || ws != nsc);
         }
         mxfp_cuda_matrix_destroy(q);
@@ -325,9 +332,9 @@ int main() {
     size_t K;
   } declined[] = {
       {"nvfp4 with mxfp8", MXFP_FMT_NVFP4, MXFP_FMT_MXFP8_E4M3, 64},
-      {"fp8 in blocks of 128", MXFP_FMT_FP8_B128_E4M3, MXFP_FMT_FP8_B128_E4M3,
+      {"fp8 with fp8 in blocks", MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_B128_E4M3,
        128},
-      {"per-tensor fp8", MXFP_FMT_FP8_E4M3, MXFP_FMT_FP8_E4M3, 64},
+      {"mxfp8 with per-tensor", MXFP_FMT_MXFP8_E4M3, MXFP_FMT_FP8_E4M3, 64},
       {"a short last block", MXFP_FMT_NVFP4, MXFP_FMT_NVFP4, 40},
       {"columns not in 32s", MXFP_FMT_NVFP4, MXFP_FMT_NVFP4, 48},
   };

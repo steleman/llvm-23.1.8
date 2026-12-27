@@ -44,9 +44,11 @@ MXFP_API const char *mxfp_cuda_device_name(void);
      MXFP_ERR_DEVICE       the GPU reported an error
      MXFP_ERR_FORMAT, MXFP_ERR_ARGUMENT, MXFP_ERR_MEMORY  as mxfp_gemm_f32
 
-   Supported pairs of formats: NVFP4 with NVFP4, MXFP4 with MXFP4, and MXFP8
-   with MXFP8, each of the two with E4M3 or E5M2 elements.  The number of
-   columns must be a multiple of 32; the numbers of rows are free. */
+   Supported pairs of formats: NVFP4 with NVFP4, MXFP4 with MXFP4, and the
+   8-bit formats with one another when they have the same blocks (MXFP8 with
+   MXFP8, FP8 with one scale per tensor with the same, FP8 in blocks of 128
+   with the same), each of the two with E4M3 or E5M2 elements.  The number
+   of columns must be a multiple of 32; the numbers of rows are free. */
 MXFP_API int mxfp_cuda_gemm_f32(const mxfp_tensor *a, const mxfp_tensor *b,
                                 float *c);
 
@@ -66,7 +68,8 @@ MXFP_API int mxfp_cuda_matrix_create(const mxfp_tensor *host,
    them and without taking ownership: `data` holds rows x cols elements in
    the layout of libmxfp, and `scales` the block scales in the tiled layout
    of mxfp_swizzle_scales(), mxfp_swizzled_scale_bytes() of them, aligned to
-   16 bytes.  The buffers must outlive the matrix. */
+   16 bytes.  The buffers must outlive the matrix.  Only for the formats with
+   blocks of 16 or 32, whose scales the kernels read as they are. */
 MXFP_API int mxfp_cuda_matrix_wrap(mxfp_format format, const void *data,
                                    const void *scales, float global,
                                    size_t rows, size_t cols,
@@ -91,7 +94,7 @@ MXFP_API int mxfp_cuda_gemm_f32_device(const mxfp_cuda_matrix *a,
    bytes that mxfp_quantize_f32 produces from the same floats and options,
    stochastic rounding included: the random bits of an element depend only
    on the seed and its position.  The number of columns must be a multiple
-   of 32 and the format one with block scales. */
+   of 32. */
 MXFP_API int mxfp_cuda_quantize_f32_device(mxfp_format format,
                                            const float *values, size_t rows,
                                            size_t cols,
@@ -99,7 +102,8 @@ MXFP_API int mxfp_cuda_quantize_f32_device(mxfp_format format,
                                            mxfp_cuda_matrix **matrix);
 
 /* Copies a matrix back: its element data, its block scales in the row-major
-   order of libmxfp, and its global scale (`global` may be NULL). */
+   order of libmxfp (`scales` may be NULL for a format without them), and its
+   global scale (`global` may be NULL). */
 MXFP_API int mxfp_cuda_matrix_download(const mxfp_cuda_matrix *matrix,
                                        uint8_t *data, uint8_t *scales,
                                        float *global);

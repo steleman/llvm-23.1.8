@@ -49,8 +49,11 @@ on 2026-12-27:
   The device interface gives the same bits as the host interface, also for
   wrapped buffers. The operands that it does not support are declined
   without touching the result.
+- FP8 with one scale per tensor and FP8 in blocks of 128, which run on the
+  MXFP8 kernels, agree with `mxfp_gemm_f32` in the same way (largest error
+  1.4e-06), also with blocks of 128 that are short.
 - Quantization on the device gives the bytes of `mxfp_quantize_f32` for
-  NVFP4, MXFP4 and MXFP8 with E4M3 and with E5M2, on data with zeros,
+  all eight formats, on data with zeros,
   infinities, NaNs of both signs and a block of zeros: to nearest even, with
   stochastic rounding for two seeds, with scales shared down 16 rows, and
   with both.

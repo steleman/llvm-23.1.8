@@ -125,7 +125,8 @@ rounding gives the same bytes as on the processor, because the random bits
 of an element depend only on the seed and the element's position and can be
 computed for any element on its own; and scales shared down the rows
 (`tile_rows`) cost nothing more, as the largest magnitudes pass through the
-host anyway. It is for whole blocks only.
+host anyway. It covers every format; the number of columns must be a
+multiple of 32.
 
 Both return `MXFP_ERR_UNSUPPORTED` when there is no suitable GPU or no
 kernel for the operands, without computing anything, so that the caller can
@@ -135,6 +136,11 @@ use `mxfp_gemm_f32` instead.
   `LIBMXFP_CUDA_ARCH` changes it): NVFP4 with NVFP4, MXFP4 with MXFP4, and
   MXFP8 with MXFP8 where each operand has E4M3 or E5M2 elements. The number
   of columns must be a multiple of 32.
+- FP8 with one scale per tensor and FP8 in blocks of 128 use the MXFP8
+  kernels: the first is MXFP8 with every block scale one and the tensor's
+  scale applied to the whole product, the second MXFP8 with each scale
+  repeated for the four blocks of 32 that it covers. As on the processor,
+  the two operands must have the same blocks.
 - CUTLASS 4.x must be among the CUDA toolkit's headers, or at
   `LIBMXFP_CUTLASS_INCLUDE_DIR`.
 - The results agree with `mxfp_gemm_f32` to float rounding, not to the last

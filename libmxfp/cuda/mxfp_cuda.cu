@@ -162,11 +162,57 @@ const KernelEntry Kernels[] = {
                      16, 16>::run},
 };
 
+/// The format whose kernel multiplies a format.  FP8 with one scale per
+/// tensor is MXFP8 with every block scale one, the tensor's scale applying
+/// to the whole product; FP8 in blocks of 128 is MXFP8 with each scale
+/// repeated for the four blocks of 32 that it covers.
+mxfp_format kernelFormat(mxfp_format Format) {
+  switch (Format) {
+  case MXFP_FMT_FP8_E4M3:
+  case MXFP_FMT_FP8_B128_E4M3:
+    return MXFP_FMT_MXFP8_E4M3;
+  case MXFP_FMT_FP8_E5M2:
+  case MXFP_FMT_FP8_B128_E5M2:
+    return MXFP_FMT_MXFP8_E5M2;
+  default:
+    return Format;
+  }
+}
+
+/// The kernel for two operands, which must have the same block size, as in
+/// libmxfp.
 RunFn kernelFor(mxfp_format A, mxfp_format B) {
+  const mxfp_format_info *IA = mxfp_get_format_info(A);
+  const mxfp_format_info *IB = mxfp_get_format_info(B);
+  if (!IA || !IB || IA->block_size != IB->block_size)
+    return nullptr;
   for (const KernelEntry &E : Kernels)
-    if (E.A == A && E.B == B)
+    if (E.A == kernelFormat(A) && E.B == kernelFormat(B))
       return E.Run;
   return nullptr;
+}
+
+/// The number of scales that the kernels read for a row.
+size_t kernelRowScales(mxfp_format Format, size_t Cols) {
+  return Cols / (mxfp_get_format_info(Format)->block_size == 16 ? 16 : 32);
+}
+
+/// The scales of a matrix, given as libmxfp keeps them, as the kernels read
+/// them: one for each of their blocks, in the tiled layout.
+std::vector<uint8_t> kernelScales(mxfp_format Format, const uint8_t *Scales,
+                                  size_t Rows, size_t Cols) {
+  size_t Block = mxfp_get_format_info(Format)->block_size;
+  size_t Per = kernelRowScales(Format, Cols);
+  size_t HostPer = mxfp_scale_count(Format, Cols);
+  std::vector<uint8_t> Flat(Rows * Per);
+  for (size_t R = 0; R < Rows; ++R)
+    for (size_t J = 0; J < Per; ++J)
+      Flat[R * Per + J] = Block == 0     ? 127 // E8M0 for one
+                          : Block == 128 ? Scales[R * HostPer + J / 4]
+                                         : Scales[R * HostPer + J];
+  std::vector<uint8_t> Tiled(mxfp_swizzled_scale_bytes(Rows, Per));
+  mxfp_swizzle_scales(Flat.data(), Rows, Per, Tiled.data());
+  return Tiled;
 }
 
 /// The first GPU, if it has block-scaled products.
@@ -229,7 +275,7 @@ int checkShape(mxfp_format Format, size_t Rows, size_t Cols) {
   const mxfp_format_info *I = mxfp_get_format_info(Format);
   if (!I)
     return MXFP_ERR_FORMAT;
-  if (!device().Usable || !I->block_size || !Rows || !Cols || Cols % 32 != 0 ||
+  if (!device().Usable || !Rows || !Cols || Cols % 32 != 0 ||
       Rows > INT32_MAX - 4 || Cols > INT32_MAX)
     return MXFP_ERR_UNSUPPORTED;
   return MXFP_OK;
@@ -298,15 +344,17 @@ int gemmOnDevice(const mxfp_cuda_matrix &A, const mxfp_cuda_matrix &B,
 // does not accept for kernels when that namespace is opened more than once.
 
 /// Out[b] = the largest magnitude in block b, ignoring NaNs.
-static __global__ void blockAmaxKernel(const float *X, size_t Cols, int Block,
+static __global__ void blockAmaxKernel(const float *X, size_t Cols, size_t Block,
                                 size_t BlocksPerRow, size_t NBlocks,
                                 float *Out) {
   size_t B = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (B >= NBlocks)
     return;
-  const float *P = X + (B / BlocksPerRow) * Cols + (B % BlocksPerRow) * Block;
+  size_t First = (B % BlocksPerRow) * Block;
+  const float *P = X + (B / BlocksPerRow) * Cols + First;
+  size_t N = Cols - First < (size_t)Block ? Cols - First : (size_t)Block;
   float Max = 0.0f;
-  for (int I = 0; I < Block; ++I) {
+  for (size_t I = 0; I < N; ++I) {
     float A = fabsf(P[I]);
     if (A > Max)
       Max = A;
@@ -402,7 +450,7 @@ static __device__ inline uint32_t randomBits(uint64_t Seed, size_t Index) {
 
 static __device__ inline uint8_t encodeAt(const float *XRow,
                                           const float *FRow, size_t Row,
-                                          size_t Col, size_t Cols, int Block,
+                                          size_t Col, size_t Cols, size_t Block,
                                           int Element, int Stochastic,
                                           uint64_t Seed) {
   float X = XRow[Col], Factor = FRow[Col / Block];
@@ -415,7 +463,7 @@ static __device__ inline uint8_t encodeAt(const float *XRow,
 /// One byte of element data per thread: an 8-bit element, or two 4-bit ones
 /// with the first in the low four bits.
 static __global__ void encodeKernel(const float *X, const float *Factors,
-                                    size_t Cols, int Block,
+                                    size_t Cols, size_t Block,
                                     size_t BlocksPerRow, size_t RowBytes,
                                     size_t NBytes, int Element,
                                     int Stochastic, uint64_t Seed,
@@ -456,9 +504,10 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
   if (int Status = checkShape(Format, Rows, Cols))
     return Status;
   const mxfp_format_info *I = mxfp_get_format_info(Format);
-  size_t Block = I->block_size, BlocksPerRow = Cols / Block;
-  if (Cols % Block != 0) // only whole blocks
-    return MXFP_ERR_UNSUPPORTED;
+  // A format without block scales is handled as one block per row, which
+  // gives the largest magnitude of the tensor and one factor for all.
+  size_t Block = I->block_size ? I->block_size : Cols;
+  size_t BlocksPerRow = (Cols + Block - 1) / Block;
   size_t NBlocks = Rows * BlocksPerRow;
   size_t RowBytes = mxfp_data_bytes(Format, Cols), Padded = padRows(Rows);
 
@@ -467,7 +516,7 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
   if (!DAMax.alloc(NBlocks * sizeof(float)))
     return MXFP_ERR_MEMORY;
   blockAmaxKernel<<<gridFor(NBlocks), 256>>>(
-      Values, Cols, (int)Block, BlocksPerRow, NBlocks,
+      Values, Cols, Block, BlocksPerRow, NBlocks,
       static_cast<float *>(DAMax.Ptr));
   std::vector<float> AMax(NBlocks), Factors(NBlocks);
   if (cudaMemcpy(AMax.data(), DAMax.Ptr, NBlocks * sizeof(float),
@@ -479,7 +528,7 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
       TensorAMax = A;
   // Scales shared down the rows: every block takes the largest magnitude of
   // its group of rows.  The magnitudes are here anyway.
-  if (Tile > 1)
+  if (Tile > 1 && I->block_size)
     for (size_t R0 = 0; R0 < Rows; R0 += Tile) {
       size_t RN = Rows - R0 < Tile ? Rows - R0 : Tile;
       for (size_t B = 0; B < BlocksPerRow; ++B) {
@@ -496,8 +545,10 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
           mxfp_scales_from_amax(Format, AMax.data(), NBlocks, TensorAMax,
                                 Scales.data(), Factors.data(), &Global))
     return Status;
-  std::vector<uint8_t> Tiled(mxfp_swizzled_scale_bytes(Rows, BlocksPerRow));
-  mxfp_swizzle_scales(Scales.data(), Rows, BlocksPerRow, Tiled.data());
+  if (!I->block_size) // one factor: the same for every row
+    for (float &F : Factors)
+      F = Factors[0];
+  std::vector<uint8_t> Tiled = kernelScales(Format, Scales.data(), Rows, Cols);
 
   if (!DFactors.upload(Factors.data(), NBlocks * sizeof(float)) ||
       !DScales.upload(Tiled.data(), Tiled.size()) ||
@@ -506,7 +557,7 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
   if (cudaMemset(DData.Ptr, 0, Padded * RowBytes) != cudaSuccess)
     return MXFP_ERR_DEVICE;
   encodeKernel<<<gridFor(Rows * RowBytes), 256>>>(
-      Values, static_cast<const float *>(DFactors.Ptr), Cols, (int)Block,
+      Values, static_cast<const float *>(DFactors.Ptr), Cols, Block,
       BlocksPerRow, RowBytes, Rows * RowBytes, (int)I->element,
       Rounding == MXFP_ROUND_STOCHASTIC, Options ? Options->seed : 0,
       static_cast<uint8_t *>(DData.Ptr));
@@ -526,17 +577,25 @@ mxfp_cuda_quantize_f32_device(mxfp_format Format, const float *Values,
 extern "C" int mxfp_cuda_matrix_download(const mxfp_cuda_matrix *Matrix,
                                          uint8_t *Data, uint8_t *Scales,
                                          float *Global) {
-  if (!Matrix || !Data || !Scales)
+  if (!Matrix || !Data)
     return MXFP_ERR_ARGUMENT;
   size_t RowBytes = mxfp_data_bytes(Matrix->Format, Matrix->Cols);
   size_t RowScales = mxfp_scale_count(Matrix->Format, Matrix->Cols);
-  std::vector<uint8_t> Tiled(Matrix->ScaleBytes);
+  if (RowScales && !Scales)
+    return MXFP_ERR_ARGUMENT;
+  size_t Per = kernelRowScales(Matrix->Format, Matrix->Cols);
+  std::vector<uint8_t> Tiled(Matrix->ScaleBytes), Flat(Matrix->Rows * Per);
   if (cudaMemcpy(Data, Matrix->Data, Matrix->Rows * RowBytes,
                  cudaMemcpyDeviceToHost) != cudaSuccess ||
       cudaMemcpy(Tiled.data(), Matrix->Scales, Tiled.size(),
                  cudaMemcpyDeviceToHost) != cudaSuccess)
     return MXFP_ERR_DEVICE;
-  mxfp_unswizzle_scales(Tiled.data(), Matrix->Rows, RowScales, Scales);
+  mxfp_unswizzle_scales(Tiled.data(), Matrix->Rows, Per, Flat.data());
+  // Back to one scale per block of the format (none if it has no blocks).
+  size_t Every = RowScales ? (Per + RowScales - 1) / RowScales : 1;
+  for (size_t R = 0; R < Matrix->Rows; ++R)
+    for (size_t B = 0; B < RowScales; ++B)
+      Scales[R * RowScales + B] = Flat[R * Per + B * Every];
   if (Global)
     *Global = Matrix->Global;
   return MXFP_OK;
@@ -676,15 +735,16 @@ extern "C" const char *mxfp_cuda_device_name(void) {
 
 extern "C" int mxfp_cuda_matrix_create(const mxfp_tensor *Host,
                                        mxfp_cuda_matrix **Out) {
-  if (!Host || !Out || !Host->data || !Host->scales)
+  if (!Host || !Out || !Host->data)
     return MXFP_ERR_ARGUMENT;
   if (int Status = checkShape(Host->format, Host->rows, Host->cols))
     return Status;
+  if (mxfp_get_format_info(Host->format)->block_size && !Host->scales)
+    return MXFP_ERR_ARGUMENT;
   size_t Rows = Host->rows, Padded = padRows(Rows);
   size_t RowBytes = mxfp_data_bytes(Host->format, Host->cols);
-  size_t RowScales = mxfp_scale_count(Host->format, Host->cols);
-  std::vector<uint8_t> Scales(mxfp_swizzled_scale_bytes(Rows, RowScales));
-  mxfp_swizzle_scales(Host->scales, Rows, RowScales, Scales.data());
+  std::vector<uint8_t> Scales =
+      kernelScales(Host->format, Host->scales, Rows, Host->cols);
 
   DeviceBuffer Data, DeviceScales;
   if (!Data.alloc(Padded * RowBytes) ||
@@ -712,6 +772,10 @@ extern "C" int mxfp_cuda_matrix_wrap(mxfp_format Format, const void *Data,
     return MXFP_ERR_ARGUMENT;
   if (int Status = checkShape(Format, Rows, Cols))
     return Status;
+  // Only where the caller's scales are the kernels' scales.
+  size_t Block = mxfp_get_format_info(Format)->block_size;
+  if (Block != 16 && Block != 32)
+    return MXFP_ERR_UNSUPPORTED;
   mxfp_cuda_matrix *Matrix = new (std::nothrow) mxfp_cuda_matrix{
       Format,
       Rows,
