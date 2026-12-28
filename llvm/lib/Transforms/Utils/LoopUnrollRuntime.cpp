@@ -28,6 +28,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ProfDataUtils.h"
@@ -59,6 +60,13 @@ static cl::opt<bool> UnrollRemainderBinary(
              "bits of its trip count: blocks of count/2, count/4, ... 1 "
              "iterations, each behind one test, in place of count-1 "
              "iterations with a test after each"));
+
+static cl::opt<bool> UnrollRemainderTable(
+    "unroll-remainder-table", cl::init(false), cl::Hidden,
+    cl::desc("When the remainder of a runtime unrolled loop is unrolled, "
+             "enter a row of count-1 iterations at the one from which as "
+             "many are left as the remainder has, with one switch, in place "
+             "of leaving the row with a test after each iteration"));
 
 static cl::opt<bool> UnrollRuntimeOtherExitPredictable(
     "unroll-runtime-other-exit-predictable", cl::init(false), cl::Hidden,
@@ -609,6 +617,164 @@ static bool canProfitablyRuntimeUnrollMultiExitLoop(
   // know of kinds of multiexit loops that would benefit from unrolling.
 }
 
+/// Unrolls the remainder loop \p R, which runs \p ModVal iterations, from 1
+/// to Count - 1, into a row of Count - 1 copies of its body that is entered
+/// at the copy from which ModVal copies are left:
+///
+///   switch (ModVal) {            // one branch, through a table
+///   case Count - 1: body
+///   ...
+///   case 2:         body
+///   case 1:         body
+///   }
+///
+/// The values that the loop carries from one iteration to the next meet at
+/// the top of each copy: what the previous copy made, or, if the row is
+/// entered here, what the loop would have started with.  Returns false,
+/// with nothing changed, if the loop is not of the simple shape this takes.
+static bool unrollRemainderAsTable(Loop *R, unsigned Count, Value *ModVal,
+                                   LoopInfo *LI, ScalarEvolution *SE,
+                                   DominatorTree *DT, AssumptionCache *AC) {
+  BasicBlock *Preheader = R->getLoopPreheader();
+  BasicBlock *Header = R->getHeader();
+  BasicBlock *Latch = R->getLoopLatch();
+  BasicBlock *Exit = R->getUniqueExitBlock();
+  // One way in, one way out, at the bottom, and no loop inside.
+  if (Count < 3 || !Preheader || !Latch || !Exit || !R->isInnermost() ||
+      R->getExitingBlock() != Latch ||
+      !isa<UncondBrInst>(Preheader->getTerminator()))
+    return false;
+  auto *LatchBr = dyn_cast<CondBrInst>(Latch->getTerminator());
+  if (!LatchBr)
+    return false;
+  Function *F = Header->getParent();
+  Loop *Parent = R->getParentLoop();
+  std::vector<BasicBlock *> Body = R->getBlocks();
+
+  // Counters: integers that go up or down by a constant every iteration.
+  // The row always ends at the same iteration, so in each copy such a value
+  // is a constant away from the one it ends with, and needs neither an
+  // addition per copy nor a place where the ways into the copy meet.
+  struct Counter {
+    PHINode *PN;
+    Value *Start;
+    ConstantInt *Step;
+  };
+  SmallVector<Counter, 4> Counters;
+  if (SE)
+    for (PHINode &PN : Header->phis()) {
+      if (!PN.getType()->isIntegerTy() || !SE->isSCEVable(PN.getType()))
+        continue;
+      auto *AR = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(&PN));
+      if (!AR || AR->getLoop() != R || !AR->isAffine())
+        continue;
+      auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*SE));
+      if (Step)
+        Counters.push_back(
+            {&PN, PN.getIncomingValueForBlock(Preheader), Step->getValue()});
+    }
+
+  // Count - 2 copies in front of the loop's own blocks, which are the last.
+  unsigned Copies = Count - 2;
+  std::unique_ptr<ValueToValueMapTy[]> Maps(new ValueToValueMapTy[Copies]);
+  SmallVector<BasicBlock *, 8> Headers, Latches;
+  for (unsigned J = 0; J < Copies; ++J) {
+    ValueToValueMapTy &VMap = Maps[J];
+    SmallVector<BasicBlock *, 8> NewBlocks;
+    for (BasicBlock *BB : Body) {
+      BasicBlock *NewBB =
+          CloneBasicBlock(BB, VMap, "." + Twine("tbl") + Twine(J), F);
+      NewBB->moveBefore(Header);
+      VMap[BB] = NewBB;
+      NewBlocks.push_back(NewBB);
+      if (Parent)
+        Parent->addBasicBlockToLoop(NewBB, *LI);
+    }
+    remapInstructionsInBlocks(NewBlocks, VMap);
+    for (BasicBlock *NewBB : NewBlocks)
+      for (Instruction &I : *NewBB)
+        if (auto *Assume = dyn_cast<AssumeInst>(&I))
+          AC->registerAssumption(Assume);
+    Headers.push_back(cast<BasicBlock>(VMap[Header]));
+    Latches.push_back(cast<BasicBlock>(VMap[Latch]));
+  }
+  Headers.push_back(Header);
+  Latches.push_back(Latch);
+
+  // What a copy starts with: what the copy before it made, or, entered from
+  // the switch, what the loop started with.
+  for (PHINode &PN : Header->phis()) {
+    Value *Next = PN.getIncomingValueForBlock(Latch);
+    auto Made = [&](unsigned J) -> Value * {
+      auto It = Maps[J].find(Next);
+      return It != Maps[J].end() ? static_cast<Value *>(It->second) : Next;
+    };
+    for (unsigned J = 0; J < Copies; ++J) {
+      auto *NewPN = cast<PHINode>(Maps[J][&PN]);
+      NewPN->removeIncomingValue(Latches[J], /*DeletePHIIfEmpty=*/false);
+      if (J > 0)
+        NewPN->addIncoming(Made(J - 1), Latches[J - 1]);
+    }
+    PN.setIncomingBlock(PN.getBasicBlockIndex(Latch), Latches[Copies - 1]);
+    PN.setIncomingValueForBlock(Latches[Copies - 1], Made(Copies - 1));
+  }
+
+  // Every copy goes on to the next, and the last one leaves.
+  for (unsigned J = 0; J <= Copies; ++J) {
+    Instruction *Term = Latches[J]->getTerminator();
+    BasicBlock *Dest = J < Copies ? Headers[J + 1] : Exit;
+    UncondBrInst::Create(Dest, Term->getIterator());
+    Term->eraseFromParent();
+  }
+
+  // A counter in the copy from which K copies are left, itself included, is
+  // Start + Step * (ModVal - K): what it ends with, less a constant.
+  Instruction *Enter = Preheader->getTerminator();
+  for (const Counter &C : Counters) {
+    IRBuilder<> B(Enter);
+    Type *Ty = C.PN->getType();
+    Value *Trips = B.CreateZExtOrTrunc(ModVal, Ty);
+    Value *End = B.CreateAdd(C.Start, B.CreateMul(Trips, C.Step),
+                             C.PN->getName() + ".end");
+    for (unsigned J = 0; J <= Copies; ++J) {
+      auto *PN = J < Copies ? cast<PHINode>(Maps[J][C.PN]) : C.PN;
+      APInt Back = C.Step->getValue() * (Count - 1 - J);
+      IRBuilder<> BJ(Headers[J], Headers[J]->getFirstNonPHIIt());
+      Value *Here = BJ.CreateSub(End, ConstantInt::get(Ty, Back));
+      Here->takeName(PN);
+      PN->replaceAllUsesWith(Here);
+    }
+  }
+
+  // Enter at the copy from which ModVal copies are left; the first one is
+  // also where a value that cannot occur would go.
+  SwitchInst *Switch =
+      SwitchInst::Create(ModVal, Headers[0], Copies, Enter->getIterator());
+  auto *Ty = cast<IntegerType>(ModVal->getType());
+  for (unsigned J = 1; J <= Copies; ++J)
+    Switch->addCase(ConstantInt::get(Ty, Count - 1 - J), Headers[J]);
+  Enter->eraseFromParent();
+
+  // It is not a loop any more.
+  if (SE) {
+    SE->forgetLoop(R);
+    SE->forgetBlockAndLoopDispositions();
+  }
+  LI->erase(R);
+  DT->recalculate(*F);
+
+  // The counter of the loop and its test have no use left.
+  for (unsigned J = 0; J <= Copies; ++J) {
+    SmallVector<WeakTrackingVH, 8> Dead;
+    for (PHINode &PN : Headers[J]->phis())
+      Dead.push_back(&PN);
+    for (WeakTrackingVH &VH : Dead)
+      if (auto *PN = dyn_cast_or_null<PHINode>(VH))
+        RecursivelyDeleteDeadPHINode(PN);
+  }
+  return true;
+}
+
 /// Calculate ModVal = (BECount + 1) % Count on the abstract integer domain
 /// accounting for the possibility of unsigned overflow in the 2s complement
 /// domain. Preconditions:
@@ -1145,6 +1311,12 @@ bool llvm::UnrollRuntimeLoopRemainder(
   // iterations, which is taken the same way.  That is log2(Count) tests and
   // no loop, where the unrolling below makes a test after every iteration.
   bool SplitByBits = false;
+  if (remainderLoop && UnrollRemainder && UnrollRemainderTable &&
+      unrollRemainderAsTable(remainderLoop, Count, ModVal, LI, SE, DT, AC)) {
+    LLVM_DEBUG(dbgs() << "Unrolled remainder loop behind a switch\n");
+    remainderLoop = nullptr;
+    UnrollResult = LoopUnrollResult::FullyUnrolled;
+  }
   if (remainderLoop && UnrollRemainder && UnrollRemainderBinary &&
       isPowerOf2_32(Count) && Count >= 4) {
     LLVM_DEBUG(dbgs() << "Splitting remainder loop by " << Count / 2 << "\n");

@@ -1,5 +1,6 @@
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-remainder -unroll-remainder-binary | FileCheck %s --check-prefixes=CHECK,BINARY
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-remainder | FileCheck %s --check-prefixes=CHECK,LINEAR
+; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-remainder -unroll-remainder-table | FileCheck %s --check-prefixes=CHECK,TABLE
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-remainder -unroll-remainder-binary -unroll-runtime-epilog=false | FileCheck %s --check-prefix=PROLOG
 
 ; With -unroll-remainder-binary the remainder of a loop that is unrolled at
@@ -7,6 +8,11 @@
 ; and 1 iterations in a row, each behind one test, with no loop.  Without
 ; it the remainder is 7 iterations with a test after each.  Either way
 ; there are 8 + 7 copies of the body.
+;
+; With -unroll-remainder-table the seven iterations are in a row that is
+; entered through a switch at the one from which as many are left as the
+; remainder has, and has no test in it.  The counter of the loop is not
+; carried from copy to copy: it is a constant away from where it ends.
 
 define i64 @hash(ptr %p, i64 %n, i64 %h) {
 ; CHECK-LABEL: define i64 @hash(
@@ -43,6 +49,23 @@ define i64 @hash(ptr %p, i64 %n, i64 %h) {
 ; LINEAR:      for.body.epil.6:
 ; LINEAR:        %mul.epil.6 = mul i64
 ; LINEAR-NOT:    mul i64
+;
+; TABLE:         %i.epil.end = add i64 %i.epil.init, %{{.*}}
+; TABLE:         switch i64 %xtraiter, label %for.body.epil.tbl0 [
+; TABLE-NEXT:      i64 6, label %for.body.epil.tbl1
+; TABLE:           i64 1, label %for.body.epil
+; TABLE-NEXT:    ]
+; TABLE:       for.body.epil.tbl0:
+; TABLE-NEXT:    %acc.epil.tbl0 = phi i64 [ %acc.epil.init, %for.body.epil.preheader ]
+; TABLE:         %i.epil.tbl0 = sub i64 %i.epil.end, 7
+; TABLE:         br label %for.body.epil.tbl1
+; TABLE:       for.body.epil.tbl1:
+; TABLE-NEXT:    %acc.epil.tbl1 = phi i64 [ %acc.epil.init, %for.body.epil.preheader ], [ %mul.epil.tbl0, %for.body.epil.tbl0 ]
+; TABLE:         %i.epil.tbl1 = sub i64 %i.epil.end, 6
+; TABLE:       for.body.epil:
+; TABLE:         %i.epil = sub i64 %i.epil.end, 1
+; TABLE:         %mul.epil = mul i64
+; TABLE-NOT:     br i1
 ;
 ; The same in front of the loop: fifteen copies of the body.
 ; PROLOG-LABEL: define i64 @hash(
