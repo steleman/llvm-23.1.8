@@ -80,6 +80,12 @@ struct UnrollLoopOptions {
   unsigned SCEVExpansionBudget;
   bool RuntimeUnrollMultiExit = false;
   bool AddAdditionalAccumulators = false;
+  /// With Runtime: if the loop cannot run for as many as twice Count
+  /// iterations, its unrolled body runs at most once, behind the guard that
+  /// runtime unrolling puts in front of it.  Remove its backedge then, so
+  /// that what is left is Count copies of the body in a row.  Used for the
+  /// levels of a remainder that is split by the bits of its trip count.
+  bool FoldSingleTrip = false;
 };
 
 LLVM_ABI LoopUnrollResult UnrollLoop(Loop *L, UnrollLoopOptions ULO,

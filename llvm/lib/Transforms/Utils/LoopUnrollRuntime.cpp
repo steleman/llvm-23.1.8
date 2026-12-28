@@ -52,6 +52,14 @@ static cl::opt<bool> UnrollRuntimeMultiExit(
     "unroll-runtime-multi-exit", cl::init(false), cl::Hidden,
     cl::desc("Allow runtime unrolling for loops with multiple exits, when "
              "epilog is generated"));
+static cl::opt<bool> UnrollRemainderBinary(
+    "unroll-remainder-binary", cl::init(false), cl::Hidden,
+    cl::desc("When the remainder of a runtime unrolled loop is unrolled and "
+             "the unroll count is a power of two, split the remainder by the "
+             "bits of its trip count: blocks of count/2, count/4, ... 1 "
+             "iterations, each behind one test, in place of count-1 "
+             "iterations with a test after each"));
+
 static cl::opt<bool> UnrollRuntimeOtherExitPredictable(
     "unroll-runtime-other-exit-predictable", cl::init(false), cl::Hidden,
     cl::desc("Assume the non latch exit block to be predictable"));
@@ -1130,7 +1138,34 @@ bool llvm::UnrollRuntimeLoopRemainder(
   }
 
   auto UnrollResult = LoopUnrollResult::Unmodified;
-  if (remainderLoop && UnrollRemainder) {
+  // The remainder runs fewer than Count iterations.  For a power of two it
+  // can be taken by the bits of its trip count r: unroll it at run time by
+  // Count / 2, which leaves a body of Count / 2 iterations that runs if
+  // r >= Count / 2, at most once, and a remainder of fewer than Count / 2
+  // iterations, which is taken the same way.  That is log2(Count) tests and
+  // no loop, where the unrolling below makes a test after every iteration.
+  bool SplitByBits = false;
+  if (remainderLoop && UnrollRemainder && UnrollRemainderBinary &&
+      isPowerOf2_32(Count) && Count >= 4) {
+    LLVM_DEBUG(dbgs() << "Splitting remainder loop by " << Count / 2 << "\n");
+    UnrollLoopOptions ULO;
+    ULO.Count = Count / 2;
+    ULO.Force = false;
+    ULO.Runtime = true;
+    ULO.FoldSingleTrip = true;
+    ULO.AllowExpensiveTripCount = false;
+    ULO.UnrollRemainder = true;
+    ULO.ForgetAllSCEV = ForgetAllSCEV;
+    ULO.SCEVExpansionBudget = SCEVExpansionBudget;
+    ULO.RuntimeUnrollMultiExit = RuntimeUnrollMultiExit;
+    assert(!getLoopConvergenceHeart(L) &&
+           "A loop with a convergence heart does not allow runtime unrolling.");
+    UnrollResult = UnrollLoop(remainderLoop, ULO, LI, SE, DT, AC, TTI,
+                              /*ORE*/ nullptr, PreserveLCSSA);
+    // If it could not be split, it is unrolled as usual below.
+    SplitByBits = UnrollResult != LoopUnrollResult::Unmodified;
+  }
+  if (remainderLoop && UnrollRemainder && !SplitByBits) {
     LLVM_DEBUG(dbgs() << "Unrolling remainder loop\n");
     UnrollLoopOptions ULO;
     ULO.Count = Count - 1;

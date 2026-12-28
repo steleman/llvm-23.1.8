@@ -928,7 +928,7 @@ llvm::UnrollLoop(Loop *L, UnrollLoopOptions ULO, LoopInfo *LI,
   // Are we eliminating the loop control altogether?  Note that we can know
   // we're eliminating the backedge without knowing exactly which iteration
   // of the unrolled body exits.
-  const bool CompletelyUnroll = ULO.Count == MaxTripCount;
+  bool CompletelyUnroll = ULO.Count == MaxTripCount;
 
   const bool PreserveOnlyFirst = CompletelyUnroll && MaxOrZero;
 
@@ -983,6 +983,25 @@ llvm::UnrollLoop(Loop *L, UnrollLoopOptions ULO, LoopInfo *LI,
                            "generated when assuming runtime trip count\n");
       return LoopUnrollResult::Unmodified;
     }
+  }
+
+  // A loop that is unrolled at run time by Count and cannot run for 2 * Count
+  // iterations runs its unrolled body at most once: the remainder takes what
+  // is left, and the guard in front of the unrolled loop skips it if there
+  // are fewer than Count iterations.  Its backedge is never taken, and the
+  // loop is unrolled completely: Count copies of the body in a row.
+  const bool RunsOnce = ULO.Runtime && ULO.FoldSingleTrip && MaxTripCount &&
+                        MaxTripCount < 2 * ULO.Count;
+  if (RunsOnce) {
+    CompletelyUnroll = true;
+    // Making the remainder gave the loop another preheader and other exits.
+    Preheader = L->getLoopPreheader();
+    ExitBlocks.clear();
+    L->getExitBlocks(ExitBlocks);
+    NeedToFixLCSSA =
+        PreserveLCSSA && any_of(ExitBlocks, [](const BasicBlock *BB) {
+          return isa<PHINode>(BB->begin());
+        });
   }
 
   using namespace ore;
@@ -1365,6 +1384,13 @@ llvm::UnrollLoop(Loop *L, UnrollLoopOptions ULO, LoopInfo *LI,
 
   auto WillExit = [&](const ExitInfo &Info, unsigned i, unsigned j,
                       bool IsLatch) -> std::optional<bool> {
+    if (RunsOnce) {
+      // The latch of the last copy leaves, those of the others go on.
+      // Nothing is known about the other exits, as for any runtime unroll.
+      if (IsLatch)
+        return j == 0;
+      return std::nullopt;
+    }
     if (CompletelyUnroll) {
       if (PreserveOnlyFirst) {
         if (i == 0)
