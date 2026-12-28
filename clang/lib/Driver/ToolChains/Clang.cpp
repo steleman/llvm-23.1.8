@@ -8010,6 +8010,15 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   handleVectorizeLoopsArgs(Args, CmdArgs);
   handleVectorizeSLPArgs(Args, CmdArgs);
+  if (Args.hasFlag(options::OPT_farray_remapping,
+                   options::OPT_fno_array_remapping, false)) {
+    const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
+                                     options::OPT_fno_lto);
+    if (!LTO || LTO->getOption().matches(options::OPT_fno_lto) ||
+        (LTO->getOption().matches(options::OPT_flto_EQ) &&
+         StringRef(LTO->getValue()) != "full"))
+      D.Diag(diag::warn_drv_array_remapping_needs_full_lto);
+  }
 
   StringRef VecWidth = parseMPreferVectorWidthOption(D.getDiags(), Args);
   if (!VecWidth.empty())

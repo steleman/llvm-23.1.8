@@ -1151,6 +1151,15 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
   else if (IsThinLTO && IsOSAIX)
     CmdArgs.push_back(Args.MakeArgString(Twine("-bdbg:thinlto")));
 
+  // Laying arrays of records out again needs the whole program in one
+  // module: full link-time optimization.  Without it the option is ignored,
+  // which the compilation has a warning for.
+  if (Args.hasFlag(options::OPT_farray_remapping,
+                   options::OPT_fno_array_remapping, false) &&
+      !IsThinLTO)
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine(PluginOptPrefix) + "-array-remapping"));
+
   // Matrix intrinsic lowering happens at link time with ThinLTO. Enable
   // LowerMatrixIntrinsicsPass, which is transitively called by
   // buildThinLTODefaultPipeline under EnableMatrix.
@@ -3516,9 +3525,24 @@ bool tools::shouldEnableVectorizerAtOLevel(const ArgList &Args, bool isSlpVec) {
   return false;
 }
 
+/// With -farray-remapping and full link-time optimization, loops are
+/// vectorized at link time, when the arrays have their new layout: code
+/// that is vectorized for the old one stands in the way of both.
+static bool vectorizesAtLinkTime(const ArgList &Args) {
+  if (!Args.hasFlag(options::OPT_farray_remapping,
+                    options::OPT_fno_array_remapping, false))
+    return false;
+  const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
+                                   options::OPT_fno_lto);
+  return LTO && (LTO->getOption().matches(options::OPT_flto) ||
+                 (LTO->getOption().matches(options::OPT_flto_EQ) &&
+                  StringRef(LTO->getValue()) == "full"));
+}
+
 void tools::handleVectorizeLoopsArgs(const ArgList &Args,
                                      ArgStringList &CmdArgs) {
-  bool EnableVec = shouldEnableVectorizerAtOLevel(Args, false);
+  bool EnableVec = shouldEnableVectorizerAtOLevel(Args, false) &&
+                   !vectorizesAtLinkTime(Args);
   if (Args.hasFlag(options::OPT_fvectorize, options::OPT_fno_vectorize,
                    EnableVec))
     CmdArgs.push_back("-vectorize-loops");
@@ -3526,7 +3550,8 @@ void tools::handleVectorizeLoopsArgs(const ArgList &Args,
 
 void tools::handleVectorizeSLPArgs(const ArgList &Args,
                                    ArgStringList &CmdArgs) {
-  bool EnableSLPVec = shouldEnableVectorizerAtOLevel(Args, true);
+  bool EnableSLPVec = shouldEnableVectorizerAtOLevel(Args, true) &&
+                      !vectorizesAtLinkTime(Args);
   if (Args.hasFlag(options::OPT_fslp_vectorize, options::OPT_fno_slp_vectorize,
                    EnableSLPVec))
     CmdArgs.push_back("-vectorize-slp");
