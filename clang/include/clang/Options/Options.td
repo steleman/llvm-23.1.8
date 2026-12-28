@@ -4729,6 +4729,56 @@ def funroll_loops : Flag<["-"], "funroll-loops">, Group<f_Group>,
   HelpText<"Turn on loop unroller">, Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>;
 def fno_unroll_loops : Flag<["-"], "fno-unroll-loops">, Group<f_Group>,
   HelpText<"Turn off loop unroller">, Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>;
+def funroll_remainder : Flag<["-"], "funroll-remainder">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Unroll the remainder of a loop that is unrolled at run time: "
+           "the same as -funroll-remainder=chain">;
+def funroll_remainder_EQ : Joined<["-"], "funroll-remainder=">, Group<f_Group>,
+  Visibility<[ClangOption]>, Values<"chain,binary,table">,
+  HelpText<"Unroll the remainder of a loop that is unrolled at run time, "
+           "as a row of iterations with a test after each (chain), as "
+           "blocks of half, a quarter, ... of the unroll count behind one "
+           "test each (binary), or as a row that is entered through a "
+           "switch (table)">,
+  DocBrief<[{Unroll the remainder of a loop that is unrolled at run time.
+A loop unrolled by N leaves fewer than N iterations, which are run by a
+remainder loop unless this option asks for one of:
+
+chain: N - 1 iterations in a row with a test after each. This is what
+LLVM does where a target asks for the remainder to be unrolled.
+
+binary: blocks of N/2, N/4, ... 1 iterations, each behind one test, for N
+a power of two.
+
+table: N - 1 iterations in a row that is entered through a switch.
+
+binary and table are experimental. In measurements they execute fewer
+branches and instructions than chain but are not faster in general, and
+binary mispredicts more for trip counts that vary. Use them for a loop
+only where a profile shows that they help.
+
+The option reaches the compiler's optimizer and not a link-time
+optimizer.}]>;
+def fno_unroll_remainder : Flag<["-"], "fno-unroll-remainder">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Leave the remainder of a loop that is unrolled at run time as a "
+           "loop, also where the target asks for it to be unrolled">;
+def funroll_runtime_min_trip_EQ : Joined<["-"], "funroll-runtime-min-trip=">,
+  Group<f_Group>, Visibility<[ClangOption]>, MetaVarName<"<n>">,
+  HelpText<"Run the unrolled copy of a loop that is unrolled at run time "
+           "only if the loop has at least <n> iterations">,
+  DocBrief<[{Run the unrolled copy of a loop that is unrolled at run time
+only if the loop has at least <n> iterations; a shorter loop runs as it
+was written. Without the option the unrolled copy runs from as many
+iterations as the unroll count. The remainder then stays a loop,
+whatever -funroll-remainder asks for.
+
+This removes one mispredicted branch from short loops whose trip count
+varies and makes short loops of a fixed trip count slower. Use it where
+a profile shows the former.
+
+The option reaches the compiler's optimizer and not a link-time
+optimizer.}]>;
 def ffinite_loops: Flag<["-"],  "ffinite-loops">, Group<f_Group>,
   HelpText<"Assume all non-trivial loops are finite.">, Visibility<[ClangOption, CC1Option]>;
 def fno_finite_loops: Flag<["-"], "fno-finite-loops">, Group<f_Group>,
