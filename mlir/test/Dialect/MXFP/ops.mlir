@@ -172,3 +172,45 @@ func.func @device_bf16(%a: memref<8x64xbf16>, %b: memref<?x64xbf16>)
   mxfp.release %r : !mxfp.device_values<8x?>
   return %h : !mxfp.device_bf16<8x?>
 }
+
+// The tensor forms: values, element data and scales are tensors, and an
+// operation with a destination returns its result.
+
+// CHECK-LABEL: func @tensors(
+func.func @tensors(%x: tensor<8x64xf32>, %h: tensor<8x64xbf16>,
+                   %ht: tensor<64x8xbf16>, %seed: i64, %g: f32, %i: index)
+    -> (tensor<256xi8>, tensor<32xi8>, tensor<8x64xf32>, tensor<8x8xf32>, f32) {
+  %d0 = tensor.empty() : tensor<256xi8>
+  %s0 = tensor.empty() : tensor<32xi8>
+  // CHECK: %[[M:.*]] = mxfp.quantize %{{.*}} into %{{.*}}, %{{.*}} stochastic(%{{.*}}) tile_rows(2) : tensor<8x64xf32>, tensor<256xi8>, tensor<32xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %m = mxfp.quantize %x into %d0, %s0 stochastic(%seed) tile_rows(2)
+      : tensor<8x64xf32>, tensor<256xi8>, tensor<32xi8>
+        to !mxfp.matrix<nvfp4, 8x64>
+  // CHECK: %[[D:.*]] = mxfp.data %[[M]] : !mxfp.matrix<nvfp4, 8x64> -> tensor<256xi8>
+  %d = mxfp.data %m : !mxfp.matrix<nvfp4, 8x64> -> tensor<256xi8>
+  // CHECK: %[[S:.*]] = mxfp.scales %[[M]] : !mxfp.matrix<nvfp4, 8x64> -> tensor<32xi8>
+  %s = mxfp.scales %m : !mxfp.matrix<nvfp4, 8x64> -> tensor<32xi8>
+  // CHECK: %[[P:.*]] = mxfp.pack %[[D]], %[[S]], %{{.*}} : tensor<256xi8>, tensor<32xi8> to !mxfp.matrix<nvfp4, 8x64>
+  %p = mxfp.pack %d, %s, %g
+      : tensor<256xi8>, tensor<32xi8> to !mxfp.matrix<nvfp4, 8x64>
+  // CHECK: mxfp.dequantize %[[P]] into %{{.*}} : !mxfp.matrix<nvfp4, 8x64>, tensor<8x64xf32> -> tensor<8x64xf32>
+  %v = mxfp.dequantize %p into %x
+      : !mxfp.matrix<nvfp4, 8x64>, tensor<8x64xf32> -> tensor<8x64xf32>
+  %c0 = tensor.empty() : tensor<8x8xf32>
+  // CHECK: mxfp.matmul_transposed %[[M]], %[[P]] into %{{.*}} : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 8x64>, tensor<8x8xf32> -> tensor<8x8xf32>
+  %c = mxfp.matmul_transposed %m, %p into %c0
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 8x64>,
+        tensor<8x8xf32> -> tensor<8x8xf32>
+  // CHECK: mxfp.bf16_matmul_transposed %{{.*}}, %{{.*}} into %{{.*}} : tensor<8x64xbf16>, tensor<8x64xbf16>, tensor<8x8xf32> -> tensor<8x8xf32>
+  %e = mxfp.bf16_matmul_transposed %h, %h into %c0
+      : tensor<8x64xbf16>, tensor<8x64xbf16>, tensor<8x8xf32>
+        -> tensor<8x8xf32>
+  // CHECK: mxfp.bf16_matmul %{{.*}}, %{{.*}} into %{{.*}} : tensor<8x64xbf16>, tensor<64x8xbf16>, tensor<8x8xf32> -> tensor<8x8xf32>
+  %f = mxfp.bf16_matmul %h, %ht into %c0
+      : tensor<8x64xbf16>, tensor<64x8xbf16>, tensor<8x8xf32>
+        -> tensor<8x8xf32>
+  %dot = mxfp.dot %m[%i], %p[%i]
+      : !mxfp.matrix<nvfp4, 8x64>, !mxfp.matrix<nvfp4, 8x64>
+  return %d, %s, %v, %c, %dot
+      : tensor<256xi8>, tensor<32xi8>, tensor<8x64xf32>, tensor<8x8xf32>, f32
+}

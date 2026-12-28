@@ -109,6 +109,15 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
     returned, or is passed to a call, and every `mxfp.to_device` takes an
     `mxfp.pack`. `products=false` leaves all of this alone too.
 
+    An operation in its tensor form becomes operations of the `tilescale`
+    dialect in their tensor form, with the same values. The element data
+    and the scales, tensors in one dimension, are reshaped to rows by
+    `tensor.expand_shape` and back by `tensor.collapse_shape`, and the
+    destination tensors of `mxfp.quantize` give sizes only. After this
+    pass `--canonicalize` folds what is constant, and `one-shot-bufferize`
+    and `convert-tilescale-to-loops` lower the rest. This is the only
+    lowering of the tensor forms: the runtime library takes buffers.
+
     Left as they are: an operation on a
     matrix that is not the result of an `mxfp.pack` in the same function
     (after this pass, that of a quantization is); and functions through
@@ -120,7 +129,7 @@ def DecomposeToTileScalePass : Pass<"mxfp-decompose-to-tilescale"> {
   ];
   let dependentDialects = [
     "arith::ArithDialect", "func::FuncDialect", "memref::MemRefDialect",
-    "tilescale::TileScaleDialect"
+    "tensor::TensorDialect", "tilescale::TileScaleDialect"
   ];
 }
 

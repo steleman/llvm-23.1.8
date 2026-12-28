@@ -342,3 +342,47 @@ func.func @device_to_bf16_shape(%r: !mxfp.device_values<8x64>) {
 
 // expected-error @+1 {{expected two dimensions, rows x columns, but got 1}}
 func.func private @device_bf16_rank(!mxfp.device_bf16<8>)
+
+// -----
+
+func.func @mixed(%x: tensor<8x64xf32>, %d: memref<256xi8>, %s: memref<16xi8>) {
+  // expected-error @+1 {{operands must be all memrefs or all tensors, not a mix}}
+  %m = mxfp.quantize %x into %d, %s
+      : tensor<8x64xf32>, memref<256xi8>, memref<16xi8>
+        to !mxfp.matrix<mxfp4, 8x64>
+  return
+}
+
+// -----
+
+func.func @no_result(%m: !mxfp.matrix<mxfp4, 8x64>, %x: tensor<8x64xf32>) {
+  // expected-error @+1 {{with a tensor destination must have one result, of the type of the destination}}
+  mxfp.dequantize %m into %x : !mxfp.matrix<mxfp4, 8x64>, tensor<8x64xf32>
+  return
+}
+
+// -----
+
+func.func @memref_result(%m: !mxfp.matrix<mxfp4, 8x64>, %c: memref<8x8xf32>) {
+  // expected-error @+1 {{with a memref destination must not have a result}}
+  %r = mxfp.matmul_transposed %m, %m into %c
+      : !mxfp.matrix<mxfp4, 8x64>, !mxfp.matrix<mxfp4, 8x64>, memref<8x8xf32>
+        -> tensor<8x8xf32>
+  return
+}
+
+// -----
+
+func.func @data_size(%m: !mxfp.matrix<mxfp4, 8x64>) {
+  // expected-error @+1 {{result must hold the 256 bytes of element data of '!mxfp.matrix<mxfp4, 8x64>' but has 512 elements}}
+  %d = mxfp.data %m : !mxfp.matrix<mxfp4, 8x64> -> tensor<512xi8>
+  return
+}
+
+// -----
+
+func.func @scales_size(%m: !mxfp.matrix<mxfp4, 8x64>) {
+  // expected-error @+1 {{result must hold the 16 block scales of '!mxfp.matrix<mxfp4, 8x64>' but has 8 elements}}
+  %s = mxfp.scales %m : !mxfp.matrix<mxfp4, 8x64> -> tensor<8xi8>
+  return
+}

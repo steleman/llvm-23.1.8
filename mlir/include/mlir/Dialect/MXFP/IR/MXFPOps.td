@@ -46,6 +46,16 @@ def MXFP_Dialect : Dialect {
     * scales: for each row, one byte per block, `ceil(cols / block)` of
       them; unused by the formats without block scales.
 
+    The conversions and the products also have a tensor form: the values
+    are tensors, the element data and the scales are tensors of `i8` in one
+    dimension, and an operation with a destination returns its result, as
+    in destination-passing style. A matrix made from tensors holds their
+    values. The tensor forms are not lowered to the runtime library: the
+    `mxfp-decompose-to-tilescale` pass writes them in the `tilescale`
+    dialect, where they fold on constants (a matrix of constant weights is
+    quantized when the program is compiled) and are bufferized otherwise.
+    Matrices that are kept on a device have no tensor form.
+
     Blocks run along the rows. This is the layout of the `libmxfp` runtime
     library, to which the `mxfp-lower-to-runtime-calls` pass lowers the
     operations, and of NVIDIA's software for these formats.
@@ -227,8 +237,13 @@ def MXFP_AnyDevice
 class MXFP_Op<string mnemonic, list<Trait> traits = []> :
     Op<MXFP_Dialect, mnemonic, traits>;
 
-def MXFP_Bytes : MemRefRankOf<[I8], [1]>;
-def MXFP_Values : MemRefRankOf<[F32, BF16], [2]>;
+// Operands that can be memrefs or, for the tensor forms, tensors.
+class MXFP_Shaped<list<Type> elements, int rank>
+    : AnyTypeOf<[MemRefRankOf<elements, [rank]>,
+                 TensorRankOf<elements, [rank]>]>;
+def MXFP_Bytes : MXFP_Shaped<[I8], 1>;
+def MXFP_Values : MXFP_Shaped<[F32, BF16], 2>;
+def MXFP_Floats : MXFP_Shaped<[F32], 2>;
 
 def MXFP_PackOp : MXFP_Op<"pack", [Pure]> {
   let summary = "Form a matrix from its buffers";
@@ -317,8 +332,10 @@ def MXFP_DequantizeOp : MXFP_Op<"dequantize"> {
     ```
   }];
   let arguments = (ins MXFP_Matrix:$matrix, MXFP_Values:$dst);
+  let results = (outs Variadic<AnyRankedTensor>:$result);
   let assemblyFormat = [{
     $matrix `into` $dst attr-dict `:` qualified(type($matrix)) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
@@ -337,6 +354,51 @@ def MXFP_GlobalScaleOp : MXFP_Op<"global_scale", [Pure]> {
   let arguments = (ins MXFP_Matrix:$matrix);
   let results = (outs F32:$result);
   let assemblyFormat = "$matrix attr-dict `:` qualified(type($matrix))";
+}
+
+def MXFP_DataOp : MXFP_Op<"data", [Pure]> {
+  let summary = "The element data of a matrix made from tensors";
+  let description = [{
+    The element data of a matrix as a tensor of `i8` in one dimension: for
+    each row the bytes that the row takes, as the dialect lays them out. It
+    is for matrices in the tensor form, whose bytes are values of the
+    matrix; the bytes of a matrix on `memref`s are in the buffer that the
+    program gave.
+
+    `mxfp-decompose-to-tilescale` replaces the operation by the tensor
+    that the matrix was made from, which has to be at hand: the matrix is
+    the result of an `mxfp.quantize` or an `mxfp.pack` on tensors in the
+    same function.
+
+    ```mlir
+    %bytes = mxfp.data %m : !mxfp.matrix<nvfp4, 128x4096> -> tensor<262144xi8>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$matrix);
+  let results = (outs TensorRankOf<[I8], [1]>:$result);
+  let assemblyFormat = [{
+    $matrix attr-dict `:` qualified(type($matrix)) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+def MXFP_ScalesOp : MXFP_Op<"scales", [Pure]> {
+  let summary = "The block scales of a matrix made from tensors";
+  let description = [{
+    The block scales of a matrix as a tensor of `i8` in one dimension, one
+    byte per block for each row; empty for a format without block scales.
+    As `mxfp.data`, it is for matrices in the tensor form.
+
+    ```mlir
+    %s = mxfp.scales %m : !mxfp.matrix<nvfp4, 128x4096> -> tensor<32768xi8>
+    ```
+  }];
+  let arguments = (ins MXFP_Matrix:$matrix);
+  let results = (outs TensorRankOf<[I8], [1]>:$result);
+  let assemblyFormat = [{
+    $matrix attr-dict `:` qualified(type($matrix)) `->` type($result)
+  }];
+  let hasVerifier = 1;
 }
 
 def MXFP_MatmulTransposedOp : MXFP_Op<"matmul_transposed"> {
@@ -362,10 +424,12 @@ def MXFP_MatmulTransposedOp : MXFP_Op<"matmul_transposed"> {
     ```
   }];
   let arguments = (ins MXFP_Matrix:$lhs, MXFP_Matrix:$rhs,
-                       MemRefRankOf<[F32], [2]>:$dst);
+                       MXFP_Floats:$dst);
+  let results = (outs Variadic<AnyRankedTensor>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict
     `:` qualified(type($lhs)) `,` qualified(type($rhs)) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
@@ -507,7 +571,7 @@ def MXFP_FromDeviceOp : MXFP_Op<"from_device"> {
   let hasVerifier = 1;
 }
 
-def MXFP_BF16Values : MemRefRankOf<[BF16], [2]>;
+def MXFP_BF16Values : MXFP_Shaped<[BF16], 2>;
 
 def MXFP_BF16MatmulTransposedOp : MXFP_Op<"bf16_matmul_transposed"> {
   let summary = "Product of a bfloat16 matrix and the transpose of another";
@@ -528,10 +592,12 @@ def MXFP_BF16MatmulTransposedOp : MXFP_Op<"bf16_matmul_transposed"> {
     ```
   }];
   let arguments = (ins MXFP_BF16Values:$lhs, MXFP_BF16Values:$rhs,
-                       MemRefRankOf<[F32], [2]>:$dst);
+                       MXFP_Floats:$dst);
+  let results = (outs Variadic<AnyRankedTensor>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict
     `:` type($lhs) `,` type($rhs) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
@@ -550,10 +616,12 @@ def MXFP_BF16MatmulOp : MXFP_Op<"bf16_matmul"> {
     ```
   }];
   let arguments = (ins MXFP_BF16Values:$lhs, MXFP_BF16Values:$rhs,
-                       MemRefRankOf<[F32], [2]>:$dst);
+                       MXFP_Floats:$dst);
+  let results = (outs Variadic<AnyRankedTensor>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `into` $dst attr-dict
     `:` type($lhs) `,` type($rhs) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
@@ -571,7 +639,7 @@ def MXFP_BF16ToDeviceOp : MXFP_Op<"bf16_to_device"> {
         : memref<4096x4096xbf16> to !mxfp.device_bf16<4096x4096>
     ```
   }];
-  let arguments = (ins MXFP_BF16Values:$src);
+  let arguments = (ins MemRefRankOf<[BF16], [2]>:$src);
   let results = (outs MXFP_DeviceBF16:$result);
   let assemblyFormat = [{
     $src attr-dict `:` type($src) `to` qualified(type($result))

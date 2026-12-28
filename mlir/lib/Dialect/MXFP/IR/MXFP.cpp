@@ -178,10 +178,40 @@ void DeviceMatrixType::print(AsmPrinter &printer) const {
 /// The runtime takes plain pointers: the buffers must be contiguous.
 static LogicalResult verifyContiguous(Operation *op, Value buffer,
                                       StringRef name) {
-  if (!cast<MemRefType>(buffer.getType()).getLayout().isIdentity())
+  auto memref = dyn_cast<MemRefType>(buffer.getType());
+  if (memref && !memref.getLayout().isIdentity())
     return op->emitOpError()
            << "expects " << name
            << " to be a memref with the identity layout (contiguous)";
+  return success();
+}
+
+static ArrayRef<int64_t> shapeOf(Value shaped) {
+  return cast<ShapedType>(shaped.getType()).getShape();
+}
+
+/// The operands that are memrefs or tensors are all of one kind, and an
+/// operation with a destination has a result exactly if that is a tensor,
+/// of its type.
+static LogicalResult verifyForm(Operation *op, Value dst = Value()) {
+  bool tensors = false, memrefs = false;
+  for (Type type : op->getOperandTypes()) {
+    tensors |= isa<TensorType>(type);
+    memrefs |= isa<MemRefType>(type);
+  }
+  if (tensors && memrefs)
+    return op->emitOpError()
+           << "operands must be all memrefs or all tensors, not a mix";
+  if (!dst)
+    return success();
+  if (isa<TensorType>(dst.getType())) {
+    if (op->getNumResults() != 1 || op->getResult(0).getType() != dst.getType())
+      return op->emitOpError() << "with a tensor destination must have one "
+                                  "result, of the type of the destination";
+  } else if (op->getNumResults() != 0) {
+    return op->emitOpError()
+           << "with a memref destination must not have a result";
+  }
   return success();
 }
 
@@ -193,7 +223,7 @@ static bool compatible(int64_t lhs, int64_t rhs) {
 /// A matrix and a memref of its values must have the same shape.
 static LogicalResult verifySameShape(Operation *op, MatrixType matrix,
                                      Value values, StringRef name) {
-  ArrayRef<int64_t> shape = cast<MemRefType>(values.getType()).getShape();
+  ArrayRef<int64_t> shape = shapeOf(values);
   if (!compatible(matrix.getRows(), shape[0]) ||
       !compatible(matrix.getCols(), shape[1]))
     return op->emitOpError()
@@ -211,13 +241,13 @@ static LogicalResult verifyBufferSizes(Operation *op, MatrixType matrix,
   int64_t rows = matrix.getRows();
   if (ShapedType::isDynamic(rows) || ShapedType::isDynamic(matrix.getCols()))
     return success();
-  int64_t dataSize = cast<MemRefType>(data.getType()).getDimSize(0);
+  int64_t dataSize = cast<ShapedType>(data.getType()).getDimSize(0);
   int64_t dataNeeded = rows * matrix.getRowDataBytes();
   if (!ShapedType::isDynamic(dataSize) && dataSize < dataNeeded)
     return op->emitOpError()
            << "data buffer of " << dataSize << " bytes is too small: " << matrix
            << " needs " << dataNeeded;
-  int64_t scalesSize = cast<MemRefType>(scales.getType()).getDimSize(0);
+  int64_t scalesSize = cast<ShapedType>(scales.getType()).getDimSize(0);
   int64_t scalesNeeded = rows * matrix.getRowScales();
   if (!ShapedType::isDynamic(scalesSize) && scalesSize < scalesNeeded)
     return op->emitOpError()
@@ -247,6 +277,8 @@ static LogicalResult verifyOperands(Operation *op, MatrixType lhs,
 //===----------------------------------------------------------------------===//
 
 LogicalResult PackOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   MatrixType matrix = getResult().getType();
   if (getDynamicSizes().size() != matrix.getNumDynamicDims())
     return emitOpError() << "expected " << matrix.getNumDynamicDims()
@@ -265,7 +297,33 @@ static LogicalResult verifyTileRows(Operation *op,
   return success();
 }
 
+/// A tensor of the bytes of a matrix holds `perRow` bytes for each row.
+static LogicalResult verifyBytes(Operation *op, MatrixType matrix,
+                                 int64_t perRow, Type result, StringRef what) {
+  int64_t size = cast<ShapedType>(result).getDimSize(0);
+  if (ShapedType::isDynamic(size) || ShapedType::isDynamic(matrix.getRows()) ||
+      ShapedType::isDynamic(perRow) || size == matrix.getRows() * perRow)
+    return success();
+  return op->emitOpError() << "result must hold the "
+                           << matrix.getRows() * perRow << " " << what << " of "
+                           << matrix << " but has " << size << " elements";
+}
+
+LogicalResult DataOp::verify() {
+  MatrixType matrix = getMatrix().getType();
+  return verifyBytes(*this, matrix, matrix.getRowDataBytes(),
+                     getResult().getType(), "bytes of element data");
+}
+
+LogicalResult ScalesOp::verify() {
+  MatrixType matrix = getMatrix().getType();
+  return verifyBytes(*this, matrix, matrix.getRowScales(),
+                     getResult().getType(), "block scales");
+}
+
 LogicalResult QuantizeOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   MatrixType matrix = getResult().getType();
   if (failed(verifyTileRows(*this, getTileRows())))
     return failure();
@@ -273,7 +331,7 @@ LogicalResult QuantizeOp::verify() {
     return failure();
   if (getTransposed()) {
     // The matrix has the columns of the source as its rows.
-    ArrayRef<int64_t> shape = getSrc().getType().getShape();
+    ArrayRef<int64_t> shape = shapeOf(getSrc());
     if (!compatible(matrix.getRows(), shape[1]) ||
         !compatible(matrix.getCols(), shape[0]))
       return emitOpError() << "shape of the source (" << shape[0] << "x"
@@ -287,6 +345,8 @@ LogicalResult QuantizeOp::verify() {
 }
 
 LogicalResult DequantizeOp::verify() {
+  if (failed(verifyForm(*this, getDst())))
+    return failure();
   if (failed(verifyContiguous(*this, getDst(), "the destination")))
     return failure();
   return verifySameShape(*this, getMatrix().getType(), getDst(),
@@ -294,11 +354,13 @@ LogicalResult DequantizeOp::verify() {
 }
 
 LogicalResult MatmulTransposedOp::verify() {
+  if (failed(verifyForm(*this, getDst())))
+    return failure();
   MatrixType lhs = getLhs().getType(), rhs = getRhs().getType();
   if (failed(verifyOperands(*this, lhs, rhs)) ||
       failed(verifyContiguous(*this, getDst(), "the destination")))
     return failure();
-  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  ArrayRef<int64_t> shape = shapeOf(getDst());
   if (!compatible(lhs.getRows(), shape[0]) ||
       !compatible(rhs.getRows(), shape[1]))
     return emitOpError() << "destination must have the rows of the first "
@@ -363,7 +425,7 @@ LogicalResult FromDeviceOp::verify() {
   if (failed(verifyContiguous(*this, getDst(), "the destination")))
     return failure();
   DeviceValuesType values = getValues().getType();
-  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  ArrayRef<int64_t> shape = shapeOf(getDst());
   if (!compatible(values.getRows(), shape[0]) ||
       !compatible(values.getCols(), shape[1]))
     return emitOpError() << "shape of the destination (" << shape[0] << "x"
@@ -386,7 +448,7 @@ LogicalResult DeviceMatmulTransposedOp::verify() {
   if (failed(verifyOperands(*this, lhs, rhs)) ||
       failed(verifyContiguous(*this, getDst(), "the destination")))
     return failure();
-  ArrayRef<int64_t> shape = getDst().getType().getShape();
+  ArrayRef<int64_t> shape = shapeOf(getDst());
   if (!compatible(lhs.getRows(), shape[0]) ||
       !compatible(rhs.getRows(), shape[1]))
     return emitOpError() << "destination must have the rows of the first "
@@ -405,9 +467,9 @@ static LogicalResult verifyBF16Product(Operation *op, Value lhs, Value rhs,
       failed(verifyContiguous(op, rhs, "the second operand")) ||
       failed(verifyContiguous(op, dst, "the destination")))
     return failure();
-  ArrayRef<int64_t> a = cast<MemRefType>(lhs.getType()).getShape();
-  ArrayRef<int64_t> b = cast<MemRefType>(rhs.getType()).getShape();
-  ArrayRef<int64_t> c = cast<MemRefType>(dst.getType()).getShape();
+  ArrayRef<int64_t> a = shapeOf(lhs);
+  ArrayRef<int64_t> b = shapeOf(rhs);
+  ArrayRef<int64_t> c = shapeOf(dst);
   if (!compatible(a[1], b[rhsInner]))
     return op->emitOpError() << "operands do not fit: the first has " << a[1]
                              << " columns and the second " << b[rhsInner]
@@ -420,10 +482,14 @@ static LogicalResult verifyBF16Product(Operation *op, Value lhs, Value rhs,
 }
 
 LogicalResult BF16MatmulTransposedOp::verify() {
+  if (failed(verifyForm(*this, getDst())))
+    return failure();
   return verifyBF16Product(*this, getLhs(), getRhs(), getDst(), 1);
 }
 
 LogicalResult BF16MatmulOp::verify() {
+  if (failed(verifyForm(*this, getDst())))
+    return failure();
   return verifyBF16Product(*this, getLhs(), getRhs(), getDst(), 0);
 }
 
@@ -454,7 +520,7 @@ void DeviceBF16Type::print(AsmPrinter &printer) const {
 LogicalResult BF16ToDeviceOp::verify() {
   if (failed(verifyContiguous(*this, getSrc(), "the source")))
     return failure();
-  ArrayRef<int64_t> shape = getSrc().getType().getShape();
+  ArrayRef<int64_t> shape = shapeOf(getSrc());
   DeviceBF16Type result = getResult().getType();
   if (!compatible(result.getRows(), shape[0]) ||
       !compatible(result.getCols(), shape[1]))

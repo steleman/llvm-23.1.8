@@ -562,6 +562,16 @@ LogicalResult Lowering::run() {
                 << "' is not supported by this lowering";
             failed = true;
           }
+    // The runtime works on buffers.
+    if (isa<MXFPDialect>(op->getDialect()) &&
+        (llvm::any_of(op->getOperandTypes(), llvm::IsaPred<TensorType>) ||
+         llvm::any_of(op->getResultTypes(), llvm::IsaPred<TensorType>))) {
+      op->emitError() << "is in its tensor form, which the runtime library "
+                         "does not take: run mxfp-decompose-to-tilescale "
+                         "first";
+      failed = true;
+      return;
+    }
     bool touchesMatrix = llvm::any_of(op->getOperandTypes(), isOurs) ||
                          llvm::any_of(op->getResultTypes(), isOurs);
     if (isa<MXFPDialect>(op->getDialect()) ||

@@ -18,6 +18,7 @@
 #include "mlir/Dialect/MXFP/IR/MXFP.h"
 #include "mlir/Dialect/MXFP/Transforms/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/TileScale/IR/TileScale.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
@@ -68,9 +69,16 @@ Recipe recipeOf(Format format) {
   llvm_unreachable("unknown format");
 }
 
+/// Builds either form of the operations: on memrefs, where a destination
+/// is written and temporaries are freed, or on tensors, where an operation
+/// returns its result and there is nothing to free.
 struct Builder {
   OpBuilder &b;
   Location loc;
+  bool tensors = false;
+  Type resultType;
+
+  Builder(OpBuilder &b, Location loc) : b(b), loc(loc) {}
 
   Value index(int64_t v) { return arith::ConstantIndexOp::create(b, loc, v); }
   Value cf32(float v) {
@@ -82,12 +90,26 @@ struct Builder {
   Value select(Value c, Value x, Value y) {
     return arith::SelectOp::create(b, loc, c, x, y);
   }
+  OpFoldResult fold(Value extent) {
+    if (std::optional<int64_t> known = getConstantIntValue(extent))
+      return b.getIndexAttr(*known);
+    return extent;
+  }
+  Value mul(Value x, Value y) {
+    std::optional<int64_t> kx = getConstantIntValue(x);
+    std::optional<int64_t> ky = getConstantIntValue(y);
+    if (kx && ky)
+      return index(*kx * *ky);
+    return arith::MulIOp::create(b, loc, x, y);
+  }
 
-  Value dim(Value memref, unsigned d) {
-    int64_t size = cast<MemRefType>(memref.getType()).getDimSize(d);
+  Value dim(Value matrix, unsigned d) {
+    int64_t size = cast<ShapedType>(matrix.getType()).getDimSize(d);
     if (!ShapedType::isDynamic(size))
       return index(size);
-    return memref::DimOp::create(b, loc, memref, d);
+    if (isa<TensorType>(matrix.getType()))
+      return tensor::DimOp::create(b, loc, matrix, d);
+    return memref::DimOp::create(b, loc, matrix, d);
   }
 
   /// ceil(extent / tile).
@@ -100,7 +122,8 @@ struct Builder {
     return arith::DivUIOp::create(b, loc, sum, index(tile));
   }
 
-  /// A new matrix of rows x cols values of `element`, to be freed.
+  /// A new matrix of rows x cols values of `element`: a buffer to be freed,
+  /// or a tensor to be the destination of an operation.
   Value alloc(Type element, Value rows, Value cols) {
     // Extents that are known go into the type.
     SmallVector<int64_t, 2> shape;
@@ -111,42 +134,135 @@ struct Builder {
       if (!known)
         dynamic.push_back(extent);
     }
+    if (tensors)
+      return tensor::EmptyOp::create(b, loc, shape, element, dynamic);
     return memref::AllocOp::create(b, loc, MemRefType::get(shape, element),
                                    dynamic);
   }
-  void free(Value memref) { memref::DeallocOp::create(b, loc, memref); }
+  void free(Value matrix) {
+    if (!tensors)
+      memref::DeallocOp::create(b, loc, matrix);
+  }
 
-  /// The contiguous bytes of `buffer` as rows x cols, from byte `offset`
-  /// if one is given.
+  /// The bytes of `buffer` as rows x cols, from byte `offset` if one is
+  /// given.  A buffer is viewed; of a tensor, the part that is needed is
+  /// taken and reshaped.
   Value view(Value buffer, Value rows, Value cols, Value offset = Value()) {
-    auto fold = [&](Value extent) -> OpFoldResult {
-      if (std::optional<int64_t> known = getConstantIntValue(extent))
-        return b.getIndexAttr(*known);
-      return extent;
-    };
-    return memref::ReinterpretCastOp::create(
-        b, loc, buffer,
-        offset ? OpFoldResult(offset) : OpFoldResult(b.getIndexAttr(0)),
-        ArrayRef<OpFoldResult>{fold(rows), fold(cols)},
-        ArrayRef<OpFoldResult>{fold(cols), OpFoldResult(b.getIndexAttr(1))});
+    if (!tensors)
+      return memref::ReinterpretCastOp::create(
+          b, loc, buffer,
+          offset ? OpFoldResult(offset) : OpFoldResult(b.getIndexAttr(0)),
+          ArrayRef<OpFoldResult>{fold(rows), fold(cols)},
+          ArrayRef<OpFoldResult>{fold(cols), OpFoldResult(b.getIndexAttr(1))});
+    auto type = cast<RankedTensorType>(buffer.getType());
+    Value needed = mul(rows, cols);
+    std::optional<int64_t> known = getConstantIntValue(needed);
+    if (offset || !known || type.getDimSize(0) != *known)
+      buffer = tensor::ExtractSliceOp::create(
+          b, loc, buffer,
+          ArrayRef<OpFoldResult>{offset ? OpFoldResult(offset)
+                                        : OpFoldResult(b.getIndexAttr(0))},
+          ArrayRef<OpFoldResult>{fold(needed)},
+          ArrayRef<OpFoldResult>{OpFoldResult(b.getIndexAttr(1))});
+    std::optional<int64_t> r = getConstantIntValue(rows);
+    std::optional<int64_t> c = getConstantIntValue(cols);
+    RankedTensorType shaped = RankedTensorType::get(
+        {r ? *r : ShapedType::kDynamic, c ? *c : ShapedType::kDynamic},
+        type.getElementType());
+    return tensor::ExpandShapeOp::create(
+        b, loc, shaped, buffer, ArrayRef<ReassociationIndices>{{0, 1}},
+        ArrayRef<OpFoldResult>{fold(rows), fold(cols)});
+  }
+
+  /// Where the bytes of a matrix that is being made go: the buffer that
+  /// the program gave, viewed as rows x cols, or a new tensor.
+  Value destination(Value given, Value rows, Value cols) {
+    if (tensors)
+      return alloc(b.getI8Type(), rows, cols);
+    return view(given, rows, cols);
+  }
+  /// What a matrix refers to once `made`, rows x cols, holds its bytes: the
+  /// buffer that the program gave, or the tensor in one dimension.
+  Value flat(Value given, Value made) {
+    if (!tensors)
+      return given;
+    return tensor::CollapseShapeOp::create(
+        b, loc, made, ArrayRef<ReassociationIndices>{{0, 1}});
   }
 
   /// A 1 x 1 matrix holding `value`.
   Value single(Value value) {
+    if (tensors)
+      return tensor::FromElementsOp::create(
+          b, loc, RankedTensorType::get({1, 1}, b.getF32Type()),
+          ValueRange{value});
     Value m = alloc(b.getF32Type(), index(1), index(1));
     memref::StoreOp::create(b, loc, value, m, ValueRange{index(0), index(0)});
     return m;
+  }
+  /// The value of a 1 x 1 matrix.
+  Value only(Value matrix) {
+    SmallVector<Value, 2> indices = {index(0), index(0)};
+    if (tensors)
+      return tensor::ExtractOp::create(b, loc, matrix, indices);
+    return memref::LoadOp::create(b, loc, matrix, indices);
   }
 
   Value bytesPerRow(const Recipe &r, Value cols) {
     return tilescale::getElementLayout(r.element).bits() == 4 ? tiles(cols, 2)
                                                               : cols;
   }
+
+  /// The result types of an operation whose destination is `dst`, and what
+  /// holds its result once it is made.
+  TypeRange results(Value dst) {
+    resultType = dst.getType();
+    return tensors ? TypeRange(resultType) : TypeRange();
+  }
+  template <typename OpT>
+  Value done(OpT op, Value dst) {
+    return tensors ? op->getResult(0) : dst;
+  }
+
+  // The operations of the tilescale dialect, in the form of this builder.
+  Value amax(Value src, Value dst, ArrayRef<int64_t> tile, bool transposed) {
+    return done(tilescale::AMaxOp::create(b, loc, results(dst), src, dst, tile,
+                                          transposed),
+                dst);
+  }
+  Value broadcast(Value src, Value dst, ArrayRef<int64_t> tile) {
+    return done(
+        tilescale::BroadcastOp::create(b, loc, results(dst), src, dst, tile),
+        dst);
+  }
+  Value encodeScales(Value src, Value dst, tilescale::ScaleFormat format,
+                     Value times) {
+    return done(tilescale::EncodeScalesOp::create(b, loc, results(dst), src,
+                                                  dst, format, times),
+                dst);
+  }
+  Value decodeScales(Value src, Value dst, tilescale::ScaleFormat format,
+                     Value times, bool reciprocal) {
+    return done(tilescale::DecodeScalesOp::create(
+                    b, loc, results(dst), src, dst, format, times, reciprocal),
+                dst);
+  }
 };
 
-/// Whether the buffers can be viewed as matrices: no layout to carry over.
+bool isTensor(Value value) { return isa<TensorType>(value.getType()); }
+
+/// Whether the bytes can be viewed as matrices: a tensor, or a buffer with
+/// no layout to carry over.
 bool isPlain(Value buffer) {
+  if (isTensor(buffer))
+    return true;
   return cast<MemRefType>(buffer.getType()).getLayout().isIdentity();
+}
+
+/// Whether the two buffers of a matrix can be used, and in one form.
+bool isPlain(PackOp pack) {
+  return isPlain(pack.getData()) && isPlain(pack.getScales()) &&
+         isTensor(pack.getData()) == isTensor(pack.getScales());
 }
 
 /// Returns the mxfp.pack that takes the place of the result, or a null
@@ -156,6 +272,7 @@ Value decompose(QuantizeOp op) {
     return Value();
   OpBuilder ob(op);
   Builder b{ob, op.getLoc()};
+  b.tensors = isTensor(op.getSrc());
   Location loc = op.getLoc();
   MatrixType type = op.getResult().getType();
   Recipe r = recipeOf(type.getFormat());
@@ -171,18 +288,15 @@ Value decompose(QuantizeOp op) {
     temporaries.push_back(b.alloc(element, nRows, nCols));
     return temporaries.back();
   };
-  DenseI64ArrayAttr whole = ob.getDenseI64ArrayAttr({0, 0});
 
   // The global scale maps the largest magnitude of the matrix to the largest
   // value a block can hold.  Encoding multiplies by `enc`; `dec`, its
   // reciprocal, is the scale that the matrix carries.
   Value enc = b.cf32(1.0f), dec = enc;
   if (r.hasGlobalScale) {
-    Value all = fresh(f32, b.index(1), b.index(1));
-    tilescale::AMaxOp::create(ob, loc, TypeRange(), src, all,
-                              whole.asArrayRef(), transposed);
-    Value amax = memref::LoadOp::create(ob, loc, all,
-                                        ValueRange{b.index(0), b.index(0)});
+    Value all =
+        b.amax(src, fresh(f32, b.index(1), b.index(1)), {0, 0}, transposed);
+    Value amax = b.only(all);
     float range = r.scale ? 448.0f * r.elementMax : r.elementMax;
     Value largest = b.cf32(std::numeric_limits<float>::max());
     Value zero = b.cf32(0.0f);
@@ -193,54 +307,48 @@ Value decompose(QuantizeOp op) {
         ob, loc, b.cmp(arith::CmpFPredicate::OEQ, amax, zero),
         b.cmp(arith::CmpFPredicate::OEQ, enc, zero));
     enc = b.select(degenerate, b.cf32(1.0f), enc);
-    // The reciprocal is taken in double and rounded once.
-    Type f64 = ob.getF64Type();
-    Value one = arith::ConstantOp::create(ob, loc, ob.getF64FloatAttr(1.0));
-    Value wide = arith::ExtFOp::create(ob, loc, f64, enc);
-    dec = arith::TruncFOp::create(
-        ob, loc, f32, arith::DivFOp::create(ob, loc, one, wide).getResult());
+    // The runtime library takes the reciprocal in double and rounds it to
+    // single precision.  That is the single-precision quotient: with 53
+    // bits against 24 the second rounding cannot change the result.  The
+    // division is written in single precision, which folds on a constant.
+    dec = arith::DivFOp::create(ob, loc, b.cf32(1.0f), enc);
   }
 
-  Value data = b.view(op.getData(), rows, b.bytesPerRow(r, cols));
-  Value factors;
-  DenseI64ArrayAttr tile = whole;
+  Value data = b.destination(op.getData(), rows, b.bytesPerRow(r, cols));
+  Value scales = op.getScales(), factors;
+  SmallVector<int64_t, 2> tile = {0, 0};
   if (r.scale) {
     // The largest magnitude of each block, shared down the rows if asked,
     // then given to each row: the scales are stored per row.
     int64_t tileRows = std::max<int64_t>(op.getTileRows().value_or(1), 1);
     Value rowScales = b.tiles(cols, r.block);
-    Value amax = fresh(f32, b.tiles(rows, tileRows), rowScales);
-    tilescale::AMaxOp::create(ob, loc, TypeRange(), src, amax,
-                              ArrayRef<int64_t>{tileRows, r.block}, transposed);
-    if (tileRows > 1) {
-      Value perRow = fresh(f32, rows, rowScales);
-      tilescale::BroadcastOp::create(ob, loc, TypeRange(), amax, perRow,
-                                     ob.getDenseI64ArrayAttr({tileRows, 1}));
-      amax = perRow;
-    }
+    Value amax = b.amax(src, fresh(f32, b.tiles(rows, tileRows), rowScales),
+                        {tileRows, r.block}, transposed);
+    if (tileRows > 1)
+      amax = b.broadcast(amax, fresh(f32, rows, rowScales), {tileRows, 1});
     // The scale of a block brings its largest magnitude within the largest
     // element; with a global scale it is taken after that one.
     float maxRcp = 1.0f / r.elementMax;
     Value multiplier = b.cf32(maxRcp);
     if (r.hasGlobalScale)
       multiplier = arith::MulFOp::create(ob, loc, enc, multiplier);
-    Value scales = b.view(op.getScales(), rows, rowScales);
-    tilescale::EncodeScalesOp::create(ob, loc, TypeRange(), amax, scales,
-                                      *r.scale, multiplier);
+    Value stored =
+        b.encodeScales(amax, b.destination(op.getScales(), rows, rowScales),
+                       *r.scale, multiplier);
     // Elements are encoded against the scale as it was stored.
-    factors = fresh(f32, rows, rowScales);
-    tilescale::DecodeScalesOp::create(ob, loc, TypeRange(), scales, factors,
-                                      *r.scale,
-                                      r.hasGlobalScale ? dec : Value(),
-                                      /*reciprocal=*/true);
-    tile = ob.getDenseI64ArrayAttr({1, r.block});
+    factors = b.decodeScales(stored, fresh(f32, rows, rowScales), *r.scale,
+                             r.hasGlobalScale ? dec : Value(),
+                             /*reciprocal=*/true);
+    scales = b.flat(op.getScales(), stored);
+    tile = {1, r.block};
   } else {
     factors = b.single(enc);
     temporaries.push_back(factors);
   }
-  tilescale::QuantizeOp::create(ob, loc, TypeRange(), src, factors, data,
-                                r.element, tile.asArrayRef(), op.getSeed(),
-                                transposed);
+  data = b.done(tilescale::QuantizeOp::create(ob, loc, b.results(data), src,
+                                              factors, data, r.element, tile,
+                                              op.getSeed(), transposed),
+                data);
   for (Value temporary : temporaries)
     b.free(temporary);
 
@@ -249,50 +357,18 @@ Value decompose(QuantizeOp op) {
     dynamicSizes.push_back(rows);
   if (ShapedType::isDynamic(type.getCols()))
     dynamicSizes.push_back(cols);
-  Value matrix = PackOp::create(ob, loc, type, op.getData(), op.getScales(),
-                                dec, dynamicSizes);
+  Value matrix = PackOp::create(ob, loc, type, b.flat(op.getData(), data),
+                                scales, dec, dynamicSizes);
   op.getResult().replaceAllUsesWith(matrix);
   op.erase();
   return matrix;
 }
 
-bool decompose(DequantizeOp op) {
-  // The buffers of the matrix have to be at hand.
-  auto pack = op.getMatrix().getDefiningOp<PackOp>();
-  if (!pack || !isPlain(pack.getData()) || !isPlain(pack.getScales()))
-    return false;
-  OpBuilder ob(op);
-  Builder b{ob, op.getLoc()};
-  Location loc = op.getLoc();
-  Recipe r = recipeOf(op.getMatrix().getType().getFormat());
-  Value dst = op.getDst();
-  Value rows = b.dim(dst, 0), cols = b.dim(dst, 1);
-  Value data = b.view(pack.getData(), rows, b.bytesPerRow(r, cols));
-  Value factors;
-  DenseI64ArrayAttr tile = ob.getDenseI64ArrayAttr({0, 0});
-  if (r.scale) {
-    Value rowScales = b.tiles(cols, r.block);
-    Value scales = b.view(pack.getScales(), rows, rowScales);
-    factors = b.alloc(ob.getF32Type(), rows, rowScales);
-    tilescale::DecodeScalesOp::create(
-        ob, loc, TypeRange(), scales, factors, *r.scale,
-        r.hasGlobalScale ? pack.getGlobal() : Value(), /*reciprocal=*/false);
-    tile = ob.getDenseI64ArrayAttr({1, r.block});
-  } else {
-    factors = b.single(pack.getGlobal());
-  }
-  tilescale::DequantizeOp::create(ob, loc, TypeRange(), data, factors, dst,
-                                  r.element, tile);
-  b.free(factors);
-  op.erase();
-  return true;
-}
-
-/// A matrix, or one row of it, as the product takes it.
+/// A matrix, or one row of it, as the operations take it.
 struct Factor {
   Value data, factors;
   tilescale::ElementFormat element;
-  DenseI64ArrayAttr tile;
+  SmallVector<int64_t, 2> tile;
 };
 
 /// The number of rows of the matrix that `pack` forms.
@@ -318,8 +394,7 @@ Factor factorOf(Builder &b, PackOp pack, Value rows, Value cols, Value first,
   OpBuilder &ob = b.b;
   Recipe r = recipeOf(pack.getResult().getType().getFormat());
   auto from = [&](Value perRow) -> Value {
-    return first ? arith::MulIOp::create(ob, b.loc, first, perRow).getResult()
-                 : Value();
+    return first ? b.mul(first, perRow) : Value();
   };
   Value rowBytes = b.bytesPerRow(r, cols);
   Factor f;
@@ -328,17 +403,51 @@ Factor factorOf(Builder &b, PackOp pack, Value rows, Value cols, Value first,
   if (r.scale) {
     Value rowScales = b.tiles(cols, r.block);
     Value scales = b.view(pack.getScales(), rows, rowScales, from(rowScales));
-    f.factors = b.alloc(ob.getF32Type(), rows, rowScales);
-    tilescale::DecodeScalesOp::create(
-        ob, b.loc, TypeRange(), scales, f.factors, *r.scale,
+    f.factors = b.decodeScales(
+        scales, b.alloc(ob.getF32Type(), rows, rowScales), *r.scale,
         r.hasGlobalScale ? pack.getGlobal() : Value(), /*reciprocal=*/false);
-    f.tile = ob.getDenseI64ArrayAttr({1, r.block});
+    f.tile = {1, r.block};
   } else {
     f.factors = b.single(pack.getGlobal());
-    f.tile = ob.getDenseI64ArrayAttr({0, 0});
+    f.tile = {0, 0};
   }
   temporaries.push_back(f.factors);
   return f;
+}
+
+/// The mxfp.pack that forms a matrix, if its buffers can be used in the
+/// form of the destination `dst`: all on memrefs, or all on tensors.
+PackOp usablePack(Value matrix, Value dst) {
+  auto pack = matrix.getDefiningOp<PackOp>();
+  if (!pack || !isPlain(pack) ||
+      (dst && isTensor(pack.getData()) != isTensor(dst)))
+    return PackOp();
+  return pack;
+}
+
+bool decompose(DequantizeOp op) {
+  // The buffers of the matrix have to be at hand.
+  PackOp pack = usablePack(op.getMatrix(), op.getDst());
+  if (!pack)
+    return false;
+  OpBuilder ob(op);
+  Builder b{ob, op.getLoc()};
+  b.tensors = isTensor(op.getDst());
+  Recipe r = recipeOf(op.getMatrix().getType().getFormat());
+  Value dst = op.getDst();
+  SmallVector<Value> temporaries;
+  Factor f =
+      factorOf(b, pack, b.dim(dst, 0), b.dim(dst, 1), Value(), temporaries);
+  Value result = b.done(
+      tilescale::DequantizeOp::create(ob, op.getLoc(), b.results(dst), f.data,
+                                      f.factors, dst, r.element, f.tile),
+      dst);
+  for (Value temporary : temporaries)
+    b.free(temporary);
+  if (b.tensors)
+    op->getResult(0).replaceAllUsesWith(result);
+  op.erase();
+  return true;
 }
 
 /// The elements whose products are summed before the scales are applied:
@@ -346,55 +455,58 @@ Factor factorOf(Builder &b, PackOp pack, Value rows, Value cols, Value first,
 /// taken 32 at a time, as all the other formats of 8-bit elements are.
 int64_t groupOf(MatrixType type) { return type.getBlockSize() == 16 ? 16 : 32; }
 
+/// a * transpose(b) of `rows` rows of a from `lhsFirst` and `cols` rows of
+/// b from `rhsFirst` into `dst`; returns what holds the result.
+Value product(Builder &b, PackOp lhsPack, PackOp rhsPack, Value lhsFirst,
+              Value rhsFirst, Value dst) {
+  Value inner = colsOf(b, lhsPack);
+  SmallVector<Value> temporaries;
+  Factor lhs =
+      factorOf(b, lhsPack, b.dim(dst, 0), inner, lhsFirst, temporaries);
+  Factor rhs =
+      factorOf(b, rhsPack, b.dim(dst, 1), inner, rhsFirst, temporaries);
+  Value result =
+      b.done(tilescale::MatmulTransposedOp::create(
+                 b.b, b.loc, b.results(dst), lhs.data, lhs.factors, rhs.data,
+                 rhs.factors, dst, inner, lhs.element, rhs.element, lhs.tile,
+                 rhs.tile, groupOf(lhsPack.getResult().getType())),
+             dst);
+  for (Value temporary : temporaries)
+    b.free(temporary);
+  return result;
+}
+
 bool decompose(MatmulTransposedOp op) {
-  auto lhsPack = op.getLhs().getDefiningOp<PackOp>();
-  auto rhsPack = op.getRhs().getDefiningOp<PackOp>();
-  if (!lhsPack || !rhsPack || !isPlain(lhsPack.getData()) ||
-      !isPlain(lhsPack.getScales()) || !isPlain(rhsPack.getData()) ||
-      !isPlain(rhsPack.getScales()))
+  PackOp lhsPack = usablePack(op.getLhs(), op.getDst());
+  PackOp rhsPack = usablePack(op.getRhs(), op.getDst());
+  if (!lhsPack || !rhsPack)
     return false;
   OpBuilder ob(op);
   Builder b{ob, op.getLoc()};
-  Value dst = op.getDst();
-  Value cols = colsOf(b, lhsPack);
-  SmallVector<Value> temporaries;
-  Factor lhs = factorOf(b, lhsPack, b.dim(dst, 0), cols, Value(), temporaries);
-  Factor rhs = factorOf(b, rhsPack, b.dim(dst, 1), cols, Value(), temporaries);
-  tilescale::MatmulTransposedOp::create(
-      ob, op.getLoc(), TypeRange(), lhs.data, lhs.factors, rhs.data,
-      rhs.factors, dst, cols, lhs.element, rhs.element, lhs.tile.asArrayRef(),
-      rhs.tile.asArrayRef(), groupOf(op.getLhs().getType()));
-  for (Value temporary : temporaries)
-    b.free(temporary);
+  b.tensors = isTensor(op.getDst());
+  Value result = product(b, lhsPack, rhsPack, Value(), Value(), op.getDst());
+  if (b.tensors)
+    op->getResult(0).replaceAllUsesWith(result);
   op.erase();
   return true;
 }
 
 bool decompose(DotOp op) {
-  auto lhsPack = op.getLhs().getDefiningOp<PackOp>();
-  auto rhsPack = op.getRhs().getDefiningOp<PackOp>();
-  if (!lhsPack || !rhsPack || !isPlain(lhsPack.getData()) ||
-      !isPlain(lhsPack.getScales()) || !isPlain(rhsPack.getData()) ||
-      !isPlain(rhsPack.getScales()))
+  PackOp lhsPack = usablePack(op.getLhs(), Value());
+  PackOp rhsPack = usablePack(op.getRhs(), Value());
+  if (!lhsPack || !rhsPack ||
+      isTensor(lhsPack.getData()) != isTensor(rhsPack.getData()))
     return false;
   // The product of the two rows, as matrices of one row.
   OpBuilder ob(op);
   Builder b{ob, op.getLoc()};
-  Location loc = op.getLoc();
-  Value cols = colsOf(b, lhsPack), one = b.index(1), zero = b.index(0);
-  SmallVector<Value> temporaries;
-  Factor lhs = factorOf(b, lhsPack, one, cols, op.getLhsRow(), temporaries);
-  Factor rhs = factorOf(b, rhsPack, one, cols, op.getRhsRow(), temporaries);
-  Value dst = b.alloc(ob.getF32Type(), one, one);
-  temporaries.push_back(dst);
-  tilescale::MatmulTransposedOp::create(
-      ob, loc, TypeRange(), lhs.data, lhs.factors, rhs.data, rhs.factors, dst,
-      cols, lhs.element, rhs.element, lhs.tile.asArrayRef(),
-      rhs.tile.asArrayRef(), groupOf(op.getLhs().getType()));
-  Value result = memref::LoadOp::create(ob, loc, dst, ValueRange{zero, zero});
-  for (Value temporary : temporaries)
-    b.free(temporary);
-  op.getResult().replaceAllUsesWith(result);
+  b.tensors = isTensor(lhsPack.getData());
+  Value dst = b.alloc(ob.getF32Type(), b.index(1), b.index(1));
+  Value result =
+      product(b, lhsPack, rhsPack, op.getLhsRow(), op.getRhsRow(), dst);
+  Value value = b.only(result);
+  b.free(dst);
+  op.getResult().replaceAllUsesWith(value);
   op.erase();
   return true;
 }
@@ -404,9 +516,15 @@ bool decompose(DotOp op) {
 template <typename OpT>
 bool decomposeBF16(OpT op, bool transposed) {
   OpBuilder ob(op);
-  tilescale::ValuesMatmulOp::create(ob, op.getLoc(), TypeRange(), op.getLhs(),
-                                    op.getRhs(), op.getDst(), /*group=*/32,
-                                    transposed);
+  Builder b{ob, op.getLoc()};
+  b.tensors = isTensor(op.getDst());
+  Value result = b.done(
+      tilescale::ValuesMatmulOp::create(ob, op.getLoc(), b.results(op.getDst()),
+                                        op.getLhs(), op.getRhs(), op.getDst(),
+                                        /*group=*/32, transposed),
+      op.getDst());
+  if (b.tensors)
+    op->getResult(0).replaceAllUsesWith(result);
   op.erase();
   return true;
 }
@@ -474,9 +592,9 @@ private:
       }
       // The buffers of a matrix have to be at hand.
       if (auto toDevice = dyn_cast<ToDeviceOp>(op)) {
+        // Kept matrices are a matter of buffers: not of tensors.
         auto pack = toDevice.getMatrix().getDefiningOp<PackOp>();
-        possible &=
-            pack && isPlain(pack.getData()) && isPlain(pack.getScales());
+        possible &= pack && isPlain(pack) && !isTensor(pack.getData());
       }
       work.push_back(op);
     });
@@ -501,13 +619,11 @@ private:
     return hostOf(kept).value.getDefiningOp<PackOp>();
   }
 
-  /// A product of two host matrices into `dst`, decomposed.
+  /// A product of two host matrices into the buffer `dst`.
   void product(OpBuilder &ob, Location loc, Value lhs, Value rhs, Value dst) {
-    MatmulTransposedOp matmul =
-        MatmulTransposedOp::create(ob, loc, lhs, rhs, dst);
-    bool done = decompose(matmul);
-    assert(done && "the operands are plain mxfp.pack operations");
-    (void)done;
+    Builder b{ob, loc};
+    ::product(b, lhs.getDefiningOp<PackOp>(), rhs.getDefiningOp<PackOp>(),
+              Value(), Value(), dst);
   }
 
   void define(Operation *op) {
@@ -623,6 +739,51 @@ struct DecomposeToTileScale
       else
         decomposeBF16(cast<BF16MatmulOp>(op), /*transposed=*/false);
     }
+
+    // What is left of matrices made from tensors: the global scale of one
+    // is the value it was made with, and a matrix that nothing uses any
+    // more goes.  The runtime library, which takes buffers, has no use for
+    // either.
+    SmallVector<GlobalScaleOp> globals;
+    SmallVector<PackOp> packs;
+    SmallVector<Operation *> accessors;
+    getOperation()->walk([&](Operation *op) {
+      if (isa<DataOp, ScalesOp>(op))
+        accessors.push_back(op);
+      if (auto global = dyn_cast<GlobalScaleOp>(op))
+        globals.push_back(global);
+      else if (auto pack = dyn_cast<PackOp>(op))
+        packs.push_back(pack);
+    });
+    // The bytes of a matrix are the tensors it was made from.
+    for (Operation *op : accessors) {
+      auto pack = op->getOperand(0).getDefiningOp<PackOp>();
+      if (!pack || !isTensor(pack.getData()))
+        continue;
+      Value bytes = isa<DataOp>(op) ? pack.getData() : pack.getScales();
+      Type wanted = op->getResult(0).getType();
+      if (bytes.getType() != wanted) {
+        if (!tensor::CastOp::areCastCompatible(bytes.getType(), wanted)) {
+          op->emitError() << "the matrix was made from " << bytes.getType()
+                          << ", which is not the result type " << wanted;
+          signalPassFailure();
+          continue;
+        }
+        OpBuilder ob(op);
+        bytes = tensor::CastOp::create(ob, op->getLoc(), wanted, bytes);
+      }
+      op->getResult(0).replaceAllUsesWith(bytes);
+      op->erase();
+    }
+    for (GlobalScaleOp global : globals)
+      if (auto pack = global.getMatrix().getDefiningOp<PackOp>())
+        if (isTensor(pack.getData())) {
+          global.getResult().replaceAllUsesWith(pack.getGlobal());
+          global.erase();
+        }
+    for (PackOp pack : packs)
+      if (isTensor(pack.getData()) && pack.use_empty())
+        pack.erase();
   }
 };
 

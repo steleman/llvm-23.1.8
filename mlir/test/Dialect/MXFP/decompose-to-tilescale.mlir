@@ -46,9 +46,7 @@ func.func @mxfp4(%src: memref<8x64xf32>, %data: memref<256xi8>,
 // CHECK:       %[[Q:.*]] = arith.divf %[[RANGE]], %[[A]] : f32
 // CHECK:       arith.select %{{.*}}, %[[Q]], %{{.*}} : f32
 // CHECK:       %[[ENC:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : f32
-// CHECK:       %[[WIDE:.*]] = arith.extf %[[ENC]] : f32 to f64
-// CHECK:       %[[RCP:.*]] = arith.divf %{{.*}}, %[[WIDE]] : f64
-// CHECK:       %[[DEC:.*]] = arith.truncf %[[RCP]] : f64 to f32
+// CHECK:       %[[DEC:.*]] = arith.divf %{{.*}}, %[[ENC]] : f32
 // CHECK:       tilescale.amax %[[SRC]] into %[[TILES:.*]] tile [4, 16]
 // CHECK:       tilescale.broadcast %[[TILES]] into %[[ROWS:.*]] tile [4, 1]
 // CHECK:       %[[SIXTH:.*]] = arith.constant 0.166666672 : f32

@@ -17,5 +17,6 @@ add_mlir_dialect_library(MLIRMXFPTransforms
   MLIRMemRefDialect
   MLIRMXFPDialect
   MLIRPass
+  MLIRTensorDialect
   MLIRTileScaleDialect
   )
