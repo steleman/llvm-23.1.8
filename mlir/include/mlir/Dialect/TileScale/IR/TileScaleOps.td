@@ -12,6 +12,7 @@
 include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpBase.td"
+include "mlir/Interfaces/DestinationStyleOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 //===----------------------------------------------------------------------===//
@@ -45,11 +46,27 @@ def TileScale_Dialect : Dialect {
     scales; the dialect names none of them. The `mxfp` dialect, which does,
     can be decomposed into this one.
 
-    Everything is a `memref` and nothing is hidden: the values of the tiles,
-    the scales and the factors are ordinary matrices of `f32` or `i8` with
-    one entry per tile, which ordinary operations can read and write. The
-    arithmetic between the steps, such as the division that gives a global
-    scale, is written with `arith`.
+    Nothing is hidden: the values of the tiles, the scales and the factors
+    are ordinary matrices of `f32` or `i8` with one entry per tile, which
+    ordinary operations can read and write. The arithmetic between the
+    steps, such as the division that gives a global scale, is written with
+    `arith`.
+
+    Every operation has two forms. On `memref`s it writes its destination
+    and has no result. On tensors it is in destination-passing style, as
+    the operations of `linalg` are: `into` names a tensor that gives the
+    shape of the result, every element of which is written, and the
+    operation returns the result. The operands of one operation are all
+    `memref`s or all tensors.
+
+    ```mlir
+    tilescale.amax %x into %amax tile [1, 32]
+        : memref<128x128xf32>, memref<128x4xf32>
+    %t = tilescale.amax %xt into %init tile [1, 32]
+        : tensor<128x128xf32>, tensor<128x4xf32> -> tensor<128x4xf32>
+    ```
+
+    Bufferization turns the second form into the first.
 
     A tile is given as `tile [rows, cols]`. An extent of 0 stands for the
     whole dimension: `tile [1, 32]` is blocks of 32 along the rows,
@@ -104,15 +121,33 @@ def TileScale_ScaleFormatAttr
 // Operations
 //===----------------------------------------------------------------------===//
 
-class TileScale_Op<string mnemonic, list<Trait> traits = []> :
-    Op<TileScale_Dialect, mnemonic, traits>;
+/// An operation whose destination is its operand number `dst`.
+class TileScale_Op<string mnemonic, int dst, list<Trait> traits = []> :
+    Op<TileScale_Dialect, mnemonic,
+       !listconcat(traits, [DestinationStyleOpInterface])> {
+  let results = (outs Variadic<AnyRankedTensor>:$result);
+  code extraDecls = "";
+  let extraClassDeclaration = extraDecls # [{
+    /// The destination: written in the memref form, the shape and the
+    /// buffer of the result in the tensor form.
+    ::mlir::MutableOperandRange getDpsInitsMutable() {
+      auto range = getODSOperandIndexAndLength(}] # dst # [{);
+      return ::mlir::MutableOperandRange(getOperation(), range.first,
+                                         range.second);
+    }
+    /// Whether this is the tensor form.
+    bool hasTensorSemantics() { return getOperation()->getNumResults() != 0; }
+  }];
+}
 
-def TileScale_Values : MemRefRankOf<[F32, BF16], [2]>;
-def TileScale_Floats : MemRefRankOf<[F32], [2]>;
-def TileScale_Bytes : MemRefRankOf<[I8], [2]>;
-def TileScale_PerTile : MemRefRankOf<[F32, I8], [2]>;
+class TileScale_Matrix<list<Type> elements>
+    : AnyTypeOf<[MemRefRankOf<elements, [2]>, TensorRankOf<elements, [2]>]>;
+def TileScale_Values : TileScale_Matrix<[F32, BF16]>;
+def TileScale_Floats : TileScale_Matrix<[F32]>;
+def TileScale_Bytes : TileScale_Matrix<[I8]>;
+def TileScale_PerTile : TileScale_Matrix<[F32, I8]>;
 
-def TileScale_AMaxOp : TileScale_Op<"amax"> {
+def TileScale_AMaxOp : TileScale_Op<"amax", 1> {
   let summary = "Largest magnitude of each tile";
   let description = [{
     Writes, for each tile of the source, the largest absolute value of its
@@ -139,11 +174,12 @@ def TileScale_AMaxOp : TileScale_Op<"amax"> {
   let assemblyFormat = [{
     $src (`transposed` $transposed^)? `into` $dst `tile` $tile attr-dict
     `:` type($src) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_BroadcastOp : TileScale_Op<"broadcast"> {
+def TileScale_BroadcastOp : TileScale_Op<"broadcast", 1> {
   let summary = "Repeat the value of each tile over the tile";
   let description = [{
     Writes to each element of the destination the value of the tile that it
@@ -160,11 +196,12 @@ def TileScale_BroadcastOp : TileScale_Op<"broadcast"> {
                        DenseI64ArrayAttr:$tile);
   let assemblyFormat = [{
     $src `into` $dst `tile` $tile attr-dict `:` type($src) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_EncodeScalesOp : TileScale_Op<"encode_scales"> {
+def TileScale_EncodeScalesOp : TileScale_Op<"encode_scales", 1> {
   let summary = "Encode a value per tile as a scale";
   let description = [{
     Encodes each value of the source, multiplied in `f32` by the optional
@@ -188,11 +225,12 @@ def TileScale_EncodeScalesOp : TileScale_Op<"encode_scales"> {
   let assemblyFormat = [{
     $src `into` $dst `as` $format (`times` `(` $multiplier^ `)`)? attr-dict
     `:` type($src) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_DecodeScalesOp : TileScale_Op<"decode_scales"> {
+def TileScale_DecodeScalesOp : TileScale_Op<"decode_scales", 1> {
   let summary = "The factor that each scale stands for";
   let description = [{
     Writes the value of each scale of the source, multiplied in `f32` by the
@@ -215,11 +253,12 @@ def TileScale_DecodeScalesOp : TileScale_Op<"decode_scales"> {
   let assemblyFormat = [{
     $src `into` $dst `as` $format (`times` `(` $multiplier^ `)`)?
     (`reciprocal` $reciprocal^)? attr-dict `:` type($src) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_QuantizeOp : TileScale_Op<"quantize"> {
+def TileScale_QuantizeOp : TileScale_Op<"quantize", 2> {
   let summary = "Encode the elements of each tile against its factor";
   let description = [{
     Multiplies each element of the source in `f32` by the factor of its
@@ -261,11 +300,12 @@ def TileScale_QuantizeOp : TileScale_Op<"quantize"> {
     $src (`transposed` $transposed^)? `,` $factors `into` $data `as` $format
     `tile` $tile (`stochastic` `(` $seed^ `)`)? attr-dict
     `:` type($src) `,` type($factors) `,` type($data)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_DequantizeOp : TileScale_Op<"dequantize"> {
+def TileScale_DequantizeOp : TileScale_Op<"dequantize", 2> {
   let summary = "Decode the elements of each tile with its factor";
   let description = [{
     Writes the value of each stored element multiplied in `f32` by the
@@ -284,11 +324,12 @@ def TileScale_DequantizeOp : TileScale_Op<"dequantize"> {
   let assemblyFormat = [{
     $data `,` $factors `into` $dst `as` $format `tile` $tile attr-dict
     `:` type($data) `,` type($factors) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed"> {
+def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed", 4> {
   let summary = "Product of two matrices of scaled elements";
   let description = [{
     `c = a * transpose(b)` for two matrices of stored elements with the
@@ -335,11 +376,12 @@ def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed"> {
     `tile` $lhsTile `,` $rhsTile `group` `(` $group `)` attr-dict
     `:` type($lhs) `,` type($lhsFactors) `,` type($rhs) `,`
     type($rhsFactors) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_ValuesMatmulOp : TileScale_Op<"values_matmul"> {
+def TileScale_ValuesMatmulOp : TileScale_Op<"values_matmul", 2> {
   let summary = "Product of two matrices of plain values, summed as tiles are";
   let description = [{
     The product of two matrices of `bf16` or `f32` values, as `f32`, summed
@@ -370,11 +412,12 @@ def TileScale_ValuesMatmulOp : TileScale_Op<"values_matmul"> {
     $lhs `,` $rhs (`transposed` $transposed^)? `into` $dst
     `group` `(` $group `)` attr-dict
     `:` type($lhs) `,` type($rhs) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }
 
-def TileScale_ConvertOp : TileScale_Op<"convert"> {
+def TileScale_ConvertOp : TileScale_Op<"convert", 1> {
   let summary = "Copy a matrix of values to the other value type";
   let description = [{
     Copies a matrix of `f32` or `bf16` values to a matrix of the same shape
@@ -389,6 +432,7 @@ def TileScale_ConvertOp : TileScale_Op<"convert"> {
   let arguments = (ins TileScale_Values:$src, TileScale_Values:$dst);
   let assemblyFormat = [{
     $src `into` $dst attr-dict `:` type($src) `,` type($dst)
+    (`->` type($result)^)?
   }];
   let hasVerifier = 1;
 }

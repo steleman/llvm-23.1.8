@@ -1,4 +1,5 @@
 add_mlir_dialect_library(MLIRTileScaleTransforms
+  BufferizableOpInterfaceImpl.cpp
   ConvertToLoops.cpp
 
   ADDITIONAL_HEADER_DIRS
@@ -9,6 +10,7 @@ add_mlir_dialect_library(MLIRTileScaleTransforms
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRBufferizationDialect
   MLIRIR
   MLIRMemRefDialect
   MLIRPass

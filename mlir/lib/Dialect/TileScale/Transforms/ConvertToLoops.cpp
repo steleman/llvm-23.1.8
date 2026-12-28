@@ -593,10 +593,19 @@ struct ConvertTileScaleToLoops
           ConvertTileScaleToLoops> {
   void runOnOperation() override {
     SmallVector<Operation *> work;
+    bool tensors = false;
     getOperation()->walk([&](Operation *op) {
-      if (isa<TileScaleDialect>(op->getDialect()))
-        work.push_back(op);
+      if (!isa<TileScaleDialect>(op->getDialect()))
+        return;
+      if (op->getNumResults()) {
+        op->emitError() << "is in its tensor form: bufferize the program "
+                           "before lowering it to loops";
+        tensors = true;
+      }
+      work.push_back(op);
     });
+    if (tensors)
+      return signalPassFailure();
     for (Operation *op : work) {
       if (auto amax = dyn_cast<AMaxOp>(op))
         lower(amax);

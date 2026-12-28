@@ -199,3 +199,37 @@ func.func @quantize_transposed(%b: memref<64x8xf32>, %f: memref<8x2xf32>,
       : memref<64x8xf32>, memref<8x2xf32>, memref<64x4xi8>
   return
 }
+
+// -----
+
+func.func @mixed(%x: tensor<8x64xf32>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{operands must be all memrefs or all tensors, not a mix}}
+  tilescale.amax %x into %t tile [1, 32] : tensor<8x64xf32>, memref<8x2xf32>
+  return
+}
+
+// -----
+
+func.func @no_result(%x: tensor<8x64xf32>, %t: tensor<8x2xf32>) {
+  // expected-error @+1 {{expected the number of tensor results (0) to be equal to the number of output tensors (1)}}
+  tilescale.amax %x into %t tile [1, 32] : tensor<8x64xf32>, tensor<8x2xf32>
+  return
+}
+
+// -----
+
+func.func @result_type(%x: tensor<8x64xf32>, %t: tensor<8x2xf32>) {
+  // expected-error @+1 {{expected type of operand #1 ('tensor<8x2xf32>') to match type of corresponding result ('tensor<?x?xf32>')}}
+  %r = tilescale.amax %x into %t tile [1, 32]
+      : tensor<8x64xf32>, tensor<8x2xf32> -> tensor<?x?xf32>
+  return
+}
+
+// -----
+
+func.func @memref_result(%x: memref<8x64xf32>, %t: memref<8x2xf32>) {
+  // expected-error @+1 {{expected the number of tensor results (1) to be equal to the number of output tensors (0)}}
+  %r = tilescale.amax %x into %t tile [1, 32]
+      : memref<8x64xf32>, memref<8x2xf32> -> tensor<8x2xf32>
+  return
+}

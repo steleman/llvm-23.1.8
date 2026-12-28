@@ -68,8 +68,23 @@ static bool compatible(int64_t a, int64_t b) {
   return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) || a == b;
 }
 
-static ArrayRef<int64_t> shapeOf(Value memref) {
-  return cast<MemRefType>(memref.getType()).getShape();
+static ArrayRef<int64_t> shapeOf(Value matrix) {
+  return cast<ShapedType>(matrix.getType()).getShape();
+}
+
+/// The matrices of an operation are all memrefs or all tensors.  That a
+/// tensor destination has a result of its type, and a memref one none, is
+/// verified with the destination-passing style.
+static LogicalResult verifyForm(Operation *op) {
+  bool tensors = false, memrefs = false;
+  for (Type type : op->getOperandTypes()) {
+    tensors |= isa<TensorType>(type);
+    memrefs |= isa<MemRefType>(type);
+  }
+  if (tensors && memrefs)
+    return op->emitOpError()
+           << "operands must be all memrefs or all tensors, not a mix";
+  return success();
 }
 
 /// The shape of the matrix that a source stands for: its own, or that of
@@ -144,6 +159,8 @@ static LogicalResult verifyData(Operation *op, ElementFormat format,
 }
 
 LogicalResult AMaxOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   if (failed(verifyTile(*this, getTile())))
     return failure();
   std::array<int64_t, 2> matrix = matrixShape(getSrc(), getTransposed());
@@ -151,10 +168,12 @@ LogicalResult AMaxOp::verify() {
 }
 
 LogicalResult BroadcastOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   if (failed(verifyTile(*this, getTile())))
     return failure();
-  if (getSrc().getType().getElementType() !=
-      getDst().getType().getElementType())
+  if (cast<ShapedType>(getSrc().getType()).getElementType() !=
+      cast<ShapedType>(getDst().getType()).getElementType())
     return emitOpError()
            << "source and destination must have the same element type";
   return verifyPerTile(*this, shapeOf(getDst()), getTile(), getSrc(),
@@ -162,14 +181,20 @@ LogicalResult BroadcastOp::verify() {
 }
 
 LogicalResult EncodeScalesOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   return verifySameShape(*this, getSrc(), getDst());
 }
 
 LogicalResult DecodeScalesOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   return verifySameShape(*this, getSrc(), getDst());
 }
 
 LogicalResult QuantizeOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   std::array<int64_t, 2> matrix = matrixShape(getSrc(), getTransposed());
   if (failed(verifyTile(*this, getTile())) ||
       failed(
@@ -179,6 +204,8 @@ LogicalResult QuantizeOp::verify() {
 }
 
 LogicalResult DequantizeOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   if (failed(verifyTile(*this, getTile())) ||
       failed(verifyPerTile(*this, shapeOf(getDst()), getTile(), getFactors(),
                            "the factors")))
@@ -187,6 +214,8 @@ LogicalResult DequantizeOp::verify() {
 }
 
 LogicalResult MatmulTransposedOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   int64_t group = getGroup();
   if (group < 1)
     return emitOpError() << "group must be at least 1 but is " << group;
@@ -222,10 +251,14 @@ LogicalResult MatmulTransposedOp::verify() {
 }
 
 LogicalResult ConvertOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   return verifySameShape(*this, getSrc(), getDst());
 }
 
 LogicalResult ValuesMatmulOp::verify() {
+  if (failed(verifyForm(*this)))
+    return failure();
   if (getGroup() < 1)
     return emitOpError() << "group must be at least 1 but is " << getGroup();
   ArrayRef<int64_t> a = shapeOf(getLhs()), b = shapeOf(getRhs());

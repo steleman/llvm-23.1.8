@@ -9,6 +9,7 @@ add_mlir_dialect_library(MLIRTileScaleDialect
   MLIRTileScaleAttributesIncGen
 
   LINK_LIBS PUBLIC
+  MLIRDestinationStyleOpInterface
   MLIRDialect
   MLIRIR
   MLIRMemRefDialect

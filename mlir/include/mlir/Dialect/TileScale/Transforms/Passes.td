@@ -18,6 +18,9 @@ def ConvertTileScaleToLoopsPass : Pass<"convert-tilescale-to-loops"> {
     over its matrices, with `memref.load` and `memref.store` and the
     arithmetic of the `arith` dialect. No runtime library is needed.
 
+    The operations must be in their `memref` form: a program on tensors is
+    bufferized first, for example with `one-shot-bufferize`.
+
     The encodings are computed on the bits of the values, with integer
     operations: the only floating-point operations are the multiplications
     by scales and factors, one division for a reciprocal, comparisons, and

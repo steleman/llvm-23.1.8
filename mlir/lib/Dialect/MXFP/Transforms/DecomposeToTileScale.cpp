@@ -179,8 +179,8 @@ Value decompose(QuantizeOp op) {
   Value enc = b.cf32(1.0f), dec = enc;
   if (r.hasGlobalScale) {
     Value all = fresh(f32, b.index(1), b.index(1));
-    tilescale::AMaxOp::create(ob, loc, src, all, whole.asArrayRef(),
-                              transposed);
+    tilescale::AMaxOp::create(ob, loc, TypeRange(), src, all,
+                              whole.asArrayRef(), transposed);
     Value amax = memref::LoadOp::create(ob, loc, all,
                                         ValueRange{b.index(0), b.index(0)});
     float range = r.scale ? 448.0f * r.elementMax : r.elementMax;
@@ -210,11 +210,11 @@ Value decompose(QuantizeOp op) {
     int64_t tileRows = std::max<int64_t>(op.getTileRows().value_or(1), 1);
     Value rowScales = b.tiles(cols, r.block);
     Value amax = fresh(f32, b.tiles(rows, tileRows), rowScales);
-    tilescale::AMaxOp::create(ob, loc, src, amax,
+    tilescale::AMaxOp::create(ob, loc, TypeRange(), src, amax,
                               ArrayRef<int64_t>{tileRows, r.block}, transposed);
     if (tileRows > 1) {
       Value perRow = fresh(f32, rows, rowScales);
-      tilescale::BroadcastOp::create(ob, loc, amax, perRow,
+      tilescale::BroadcastOp::create(ob, loc, TypeRange(), amax, perRow,
                                      ob.getDenseI64ArrayAttr({tileRows, 1}));
       amax = perRow;
     }
@@ -225,11 +225,12 @@ Value decompose(QuantizeOp op) {
     if (r.hasGlobalScale)
       multiplier = arith::MulFOp::create(ob, loc, enc, multiplier);
     Value scales = b.view(op.getScales(), rows, rowScales);
-    tilescale::EncodeScalesOp::create(ob, loc, amax, scales, *r.scale,
-                                      multiplier);
+    tilescale::EncodeScalesOp::create(ob, loc, TypeRange(), amax, scales,
+                                      *r.scale, multiplier);
     // Elements are encoded against the scale as it was stored.
     factors = fresh(f32, rows, rowScales);
-    tilescale::DecodeScalesOp::create(ob, loc, scales, factors, *r.scale,
+    tilescale::DecodeScalesOp::create(ob, loc, TypeRange(), scales, factors,
+                                      *r.scale,
                                       r.hasGlobalScale ? dec : Value(),
                                       /*reciprocal=*/true);
     tile = ob.getDenseI64ArrayAttr({1, r.block});
@@ -237,8 +238,9 @@ Value decompose(QuantizeOp op) {
     factors = b.single(enc);
     temporaries.push_back(factors);
   }
-  tilescale::QuantizeOp::create(ob, loc, src, factors, data, r.element,
-                                tile.asArrayRef(), op.getSeed(), transposed);
+  tilescale::QuantizeOp::create(ob, loc, TypeRange(), src, factors, data,
+                                r.element, tile.asArrayRef(), op.getSeed(),
+                                transposed);
   for (Value temporary : temporaries)
     b.free(temporary);
 
@@ -273,13 +275,14 @@ bool decompose(DequantizeOp op) {
     Value scales = b.view(pack.getScales(), rows, rowScales);
     factors = b.alloc(ob.getF32Type(), rows, rowScales);
     tilescale::DecodeScalesOp::create(
-        ob, loc, scales, factors, *r.scale,
+        ob, loc, TypeRange(), scales, factors, *r.scale,
         r.hasGlobalScale ? pack.getGlobal() : Value(), /*reciprocal=*/false);
     tile = ob.getDenseI64ArrayAttr({1, r.block});
   } else {
     factors = b.single(pack.getGlobal());
   }
-  tilescale::DequantizeOp::create(ob, loc, data, factors, dst, r.element, tile);
+  tilescale::DequantizeOp::create(ob, loc, TypeRange(), data, factors, dst,
+                                  r.element, tile);
   b.free(factors);
   op.erase();
   return true;
@@ -327,7 +330,7 @@ Factor factorOf(Builder &b, PackOp pack, Value rows, Value cols, Value first,
     Value scales = b.view(pack.getScales(), rows, rowScales, from(rowScales));
     f.factors = b.alloc(ob.getF32Type(), rows, rowScales);
     tilescale::DecodeScalesOp::create(
-        ob, b.loc, scales, f.factors, *r.scale,
+        ob, b.loc, TypeRange(), scales, f.factors, *r.scale,
         r.hasGlobalScale ? pack.getGlobal() : Value(), /*reciprocal=*/false);
     f.tile = ob.getDenseI64ArrayAttr({1, r.block});
   } else {
@@ -358,9 +361,9 @@ bool decompose(MatmulTransposedOp op) {
   Factor lhs = factorOf(b, lhsPack, b.dim(dst, 0), cols, Value(), temporaries);
   Factor rhs = factorOf(b, rhsPack, b.dim(dst, 1), cols, Value(), temporaries);
   tilescale::MatmulTransposedOp::create(
-      ob, op.getLoc(), lhs.data, lhs.factors, rhs.data, rhs.factors, dst, cols,
-      lhs.element, rhs.element, lhs.tile, rhs.tile,
-      groupOf(op.getLhs().getType()));
+      ob, op.getLoc(), TypeRange(), lhs.data, lhs.factors, rhs.data,
+      rhs.factors, dst, cols, lhs.element, rhs.element, lhs.tile.asArrayRef(),
+      rhs.tile.asArrayRef(), groupOf(op.getLhs().getType()));
   for (Value temporary : temporaries)
     b.free(temporary);
   op.erase();
@@ -385,9 +388,9 @@ bool decompose(DotOp op) {
   Value dst = b.alloc(ob.getF32Type(), one, one);
   temporaries.push_back(dst);
   tilescale::MatmulTransposedOp::create(
-      ob, loc, lhs.data, lhs.factors, rhs.data, rhs.factors, dst, cols,
-      lhs.element, rhs.element, lhs.tile, rhs.tile,
-      groupOf(op.getLhs().getType()));
+      ob, loc, TypeRange(), lhs.data, lhs.factors, rhs.data, rhs.factors, dst,
+      cols, lhs.element, rhs.element, lhs.tile.asArrayRef(),
+      rhs.tile.asArrayRef(), groupOf(op.getLhs().getType()));
   Value result = memref::LoadOp::create(ob, loc, dst, ValueRange{zero, zero});
   for (Value temporary : temporaries)
     b.free(temporary);
@@ -401,8 +404,9 @@ bool decompose(DotOp op) {
 template <typename OpT>
 bool decomposeBF16(OpT op, bool transposed) {
   OpBuilder ob(op);
-  tilescale::ValuesMatmulOp::create(ob, op.getLoc(), op.getLhs(), op.getRhs(),
-                                    op.getDst(), /*group=*/32, transposed);
+  tilescale::ValuesMatmulOp::create(ob, op.getLoc(), TypeRange(), op.getLhs(),
+                                    op.getRhs(), op.getDst(), /*group=*/32,
+                                    transposed);
   op.erase();
   return true;
 }
@@ -554,14 +558,14 @@ private:
       Value lhs = hostOf(bf16Keep.getLhs()).value;
       Value rhs = hostOf(bf16Keep.getRhs()).value;
       Value values = b.alloc(f32, b.dim(lhs, 0), b.dim(rhs, 0));
-      tilescale::ValuesMatmulOp::create(ob, loc, lhs, rhs, values,
+      tilescale::ValuesMatmulOp::create(ob, loc, TypeRange(), lhs, rhs, values,
                                         /*group=*/32, /*transposed=*/true);
       hosts[bf16Keep.getResult()] = {values, {values}};
     } else if (auto toBF16 = dyn_cast<DeviceToBF16Op>(op)) {
       Value values = hostOf(toBF16.getValues()).value;
       Value rounded =
           b.alloc(ob.getBF16Type(), b.dim(values, 0), b.dim(values, 1));
-      tilescale::ConvertOp::create(ob, loc, values, rounded);
+      tilescale::ConvertOp::create(ob, loc, TypeRange(), values, rounded);
       hosts[toBF16.getResult()] = {rounded, {rounded}};
     } else {
       // What the kept value owns is given up; the rest is the program's.

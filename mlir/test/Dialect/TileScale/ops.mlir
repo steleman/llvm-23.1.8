@@ -117,3 +117,48 @@ func.func @transposed(%b: memref<64x8xf32>, %t: memref<8x2xf32>,
       stochastic(%seed) : memref<64x8xf32>, memref<8x2xf32>, memref<8x32xi8>
   return
 }
+
+// The tensor forms: the destination gives the shape, and the operation
+// returns the result.
+
+// CHECK-LABEL: func @tensors(
+func.func @tensors(%x: tensor<8x64xf32>, %h: tensor<8x64xbf16>, %m: f32,
+                   %seed: i64, %n: index) -> tensor<8x8xf32> {
+  %t0 = tensor.empty() : tensor<8x2xf32>
+  // CHECK: %[[AMAX:.*]] = tilescale.amax %{{.*}} into %{{.*}} tile [1, 32] : tensor<8x64xf32>, tensor<8x2xf32> -> tensor<8x2xf32>
+  %amax = tilescale.amax %x into %t0 tile [1, 32]
+      : tensor<8x64xf32>, tensor<8x2xf32> -> tensor<8x2xf32>
+  %t1 = tensor.empty() : tensor<8x2xi8>
+  // CHECK: %[[S:.*]] = tilescale.encode_scales %[[AMAX]] into %{{.*}} as e8m0 times(%{{.*}}) : tensor<8x2xf32>, tensor<8x2xi8> -> tensor<8x2xi8>
+  %s = tilescale.encode_scales %amax into %t1 as e8m0 times(%m)
+      : tensor<8x2xf32>, tensor<8x2xi8> -> tensor<8x2xi8>
+  // CHECK: %[[F:.*]] = tilescale.decode_scales %[[S]] into %{{.*}} as e8m0 reciprocal : tensor<8x2xi8>, tensor<8x2xf32> -> tensor<8x2xf32>
+  %f = tilescale.decode_scales %s into %t0 as e8m0 reciprocal
+      : tensor<8x2xi8>, tensor<8x2xf32> -> tensor<8x2xf32>
+  %t2 = tensor.empty() : tensor<8x32xi8>
+  // CHECK: %[[D:.*]] = tilescale.quantize %{{.*}}, %[[F]] into %{{.*}} as e2m1 tile [1, 32] stochastic(%{{.*}}) : tensor<8x64xf32>, tensor<8x2xf32>, tensor<8x32xi8> -> tensor<8x32xi8>
+  %d = tilescale.quantize %x, %f into %t2 as e2m1 tile [1, 32]
+      stochastic(%seed)
+      : tensor<8x64xf32>, tensor<8x2xf32>, tensor<8x32xi8> -> tensor<8x32xi8>
+  // CHECK: tilescale.dequantize %[[D]], %[[F]] into %{{.*}} as e2m1 tile [1, 32] : tensor<8x32xi8>, tensor<8x2xf32>, tensor<8x64xbf16> -> tensor<8x64xbf16>
+  %back = tilescale.dequantize %d, %f into %h as e2m1 tile [1, 32]
+      : tensor<8x32xi8>, tensor<8x2xf32>, tensor<8x64xbf16>
+        -> tensor<8x64xbf16>
+  %t3 = tensor.empty() : tensor<8x8xf32>
+  // CHECK: tilescale.matmul_transposed %[[D]], %[[F]], %[[D]], %[[F]] into %{{.*}} inner(%{{.*}}) as e2m1, e2m1 tile [1, 32], [1, 32] group(32) : tensor<8x32xi8>, tensor<8x2xf32>, tensor<8x32xi8>, tensor<8x2xf32>, tensor<8x8xf32> -> tensor<8x8xf32>
+  %c = tilescale.matmul_transposed %d, %f, %d, %f into %t3 inner(%n)
+      as e2m1, e2m1 tile [1, 32], [1, 32] group(32)
+      : tensor<8x32xi8>, tensor<8x2xf32>, tensor<8x32xi8>, tensor<8x2xf32>,
+        tensor<8x8xf32> -> tensor<8x8xf32>
+  // CHECK: tilescale.values_matmul %{{.*}}, %{{.*}} transposed into %{{.*}} group(32) : tensor<8x64xbf16>, tensor<8x64xbf16>, tensor<8x8xf32> -> tensor<8x8xf32>
+  %v = tilescale.values_matmul %back, %h transposed into %t3 group(32)
+      : tensor<8x64xbf16>, tensor<8x64xbf16>, tensor<8x8xf32>
+        -> tensor<8x8xf32>
+  // CHECK: tilescale.convert %{{.*}} into %{{.*}} : tensor<8x64xf32>, tensor<8x64xbf16> -> tensor<8x64xbf16>
+  %cv = tilescale.convert %x into %h
+      : tensor<8x64xf32>, tensor<8x64xbf16> -> tensor<8x64xbf16>
+  // CHECK: tilescale.broadcast %{{.*}} into %{{.*}} tile [1, 32] : tensor<8x2xf32>, tensor<8x64xf32> -> tensor<8x64xf32>
+  %b = tilescale.broadcast %f into %x tile [1, 32]
+      : tensor<8x2xf32>, tensor<8x64xf32> -> tensor<8x64xf32>
+  return %c : tensor<8x8xf32>
+}
