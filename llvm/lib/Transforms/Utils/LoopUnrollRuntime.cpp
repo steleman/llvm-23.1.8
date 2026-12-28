@@ -61,6 +61,14 @@ static cl::opt<bool> UnrollRemainderBinary(
              "iterations, each behind one test, in place of count-1 "
              "iterations with a test after each"));
 
+static cl::opt<unsigned> UnrollRuntimeMinTrip(
+    "unroll-runtime-min-trip", cl::init(0), cl::Hidden,
+    cl::desc("Run the unrolled copy of a runtime unrolled loop only if the "
+             "loop has at least this many iterations; with fewer, the loop "
+             "as it was runs all of them.  Without it, or with a value that "
+             "is not above the unroll count, the unrolled copy runs whenever "
+             "there are as many iterations as the unroll count."));
+
 static cl::opt<bool> UnrollRemainderTable(
     "unroll-remainder-table", cl::init(false), cl::Hidden,
     cl::desc("When the remainder of a runtime unrolled loop is unrolled, "
@@ -275,7 +283,8 @@ static void ConnectEpilog(Loop *L, Value *ModVal, BasicBlock *NewExit,
                           ValueToValueMapTy &VMap, DominatorTree *DT,
                           LoopInfo *LI, bool PreserveLCSSA, ScalarEvolution &SE,
                           unsigned Count, AssumptionCache &AC,
-                          BranchProbability OriginalLoopProb) {
+                          BranchProbability OriginalLoopProb,
+                          bool RunsShortLoops) {
   BasicBlock *Latch = L->getLoopLatch();
   assert(Latch && "Loop must have a latch");
   BasicBlock *EpilogLatch = cast<BasicBlock>(VMap[Latch]);
@@ -406,7 +415,11 @@ static void ConnectEpilog(Loop *L, Value *ModVal, BasicBlock *NewExit,
     DT->changeImmediateDominator(Exit, NewDom);
   }
 
-  // In EpilogPreHeader, assume extra iters is non-zero.
+  // In EpilogPreHeader, assume extra iters is non-zero.  That does not hold
+  // if the epilog also runs loops that are too short for the unrolled loop:
+  // their number of iterations can be a multiple of the unroll count.
+  if (RunsShortLoops)
+    return;
   IRBuilder<> B2(EpilogPreHeader, EpilogPreHeader->getFirstNonPHIIt());
   Value *ModIsNotNull = B2.CreateIsNotNull(ModVal, "lcmp.mod");
   AssumeInst *AI = cast<AssumeInst>(B2.CreateAssumption(ModIsNotNull));
@@ -864,6 +877,15 @@ bool llvm::UnrollRuntimeLoopRemainder(
     return false;
   }
 
+  // A least trip count for the unrolled loop: shorter loops are run by the
+  // remainder loop, which for that is behind the unrolled loop and stays a
+  // loop.
+  unsigned MinTrip = UnrollRuntimeMinTrip > Count ? UnrollRuntimeMinTrip : 0;
+  if (MinTrip) {
+    UseEpilogRemainder = true;
+    UnrollRemainder = false;
+  }
+
   // Guaranteed by LoopSimplifyForm.
   BasicBlock *Latch = L->getLoopLatch();
   BasicBlock *Header = L->getHeader();
@@ -1038,6 +1060,10 @@ bool llvm::UnrollRuntimeLoopRemainder(
   //  extra iterations = run-time trip count % loop unroll factor
   PreHeaderBR = PreHeader->getTerminator();
   IRBuilder<> B(PreHeaderBR);
+  // The least trip count has to be a value of the type of the trip count.
+  if (MinTrip && !isUIntN(SE->getTypeSizeInBits(TripCountSC->getType()),
+                          MinTrip))
+    MinTrip = 0;
   Value *TripCount = Expander.expandCodeFor(TripCountSC, TripCountSC->getType(),
                                             PreHeaderBR);
   Value *BECount;
@@ -1061,10 +1087,13 @@ bool llvm::UnrollRuntimeLoopRemainder(
 
   Value * const ModVal = CreateTripRemainder(B, BECount, TripCount, Count);
 
+  // The unrolled loop runs if there are Count iterations, or MinTrip.
   Value *BranchVal =
       UseEpilogRemainder ? B.CreateICmpULT(BECount,
                                            ConstantInt::get(BECount->getType(),
-                                                            Count - 1)) :
+                                                            (MinTrip ? MinTrip
+                                                                     : Count) -
+                                                                1)) :
                            B.CreateIsNotNull(ModVal, "lcmp.mod");
   BasicBlock *RemainderLoop =
       UseEpilogRemainder ? EpilogPreHeader : PrologPreHeader;
@@ -1217,7 +1246,24 @@ bool llvm::UnrollRuntimeLoopRemainder(
     // PHI functions.
     ConnectEpilog(L, ModVal, NewExit, LatchExit, PreHeader, EpilogPreHeader,
                   NewPreHeader, VMap, DT, LI, PreserveLCSSA, *SE, Count, *AC,
-                  OriginalLoopProb);
+                  OriginalLoopProb, MinTrip != 0);
+
+    // With a least trip count for the unrolled loop, the epilog loop is
+    // also what runs a loop that is shorter than that: all of its
+    // iterations, where it has only the remainder to run after the
+    // unrolled loop.
+    if (MinTrip) {
+      PHINode *Trips =
+          PHINode::Create(ModVal->getType(), 2, "epil.trip");
+      Trips->insertBefore(EpilogPreHeader->begin());
+      for (BasicBlock *Pred : predecessors(EpilogPreHeader))
+        Trips->addIncoming(Pred == PreHeader ? TripCount : ModVal, Pred);
+      SmallPtrSet<BasicBlock *, 8> Cloned(NewBlocks.begin(), NewBlocks.end());
+      for (User *U : make_early_inc_range(ModVal->users()))
+        if (auto *Cmp = dyn_cast<ICmpInst>(U))
+          if (Cloned.contains(Cmp->getParent()))
+            Cmp->replaceUsesOfWith(ModVal, Trips);
+    }
 
     // Update counter in loop for unrolling.
     // Use an incrementing IV.  Pre-incr/post-incr is backedge/trip count.
