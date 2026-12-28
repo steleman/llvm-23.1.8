@@ -60,6 +60,7 @@
 #include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/IPO/GlobalOpt.h"
+#include "llvm/Transforms/IPO/ArrayRemapping.h"
 #include "llvm/Transforms/IPO/GlobalSplit.h"
 #include "llvm/Transforms/IPO/HotColdSplitting.h"
 #include "llvm/Transforms/IPO/IROutliner.h"
@@ -309,6 +310,11 @@ static cl::opt<AttributorRunOption> AttributorRun(
                           "enable call graph SCC attributor-light runs"),
                clEnumValN(AttributorRunOption::NONE, "none",
                           "disable attributor runs")));
+
+static cl::opt<bool> EnableArrayRemapping(
+    "array-remapping", cl::init(false), cl::Hidden,
+    cl::desc("In link-time optimization, lay out heap arrays that are used "
+             "as arrays of records as records of arrays"));
 
 static cl::opt<bool> EnableSampledInstr(
     "enable-sampled-instrumentation", cl::init(false), cl::Hidden,
@@ -2269,6 +2275,15 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   // Run a few AA driver optimizations here and now to cleanup the code.
   MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM),
                                                 PTO.EagerlyInvalidateAnalyses));
+
+  // Lay heap arrays of records out as records of arrays.  The whole program
+  // is here, the small functions that allocate and pass the arrays around
+  // are inlined, and the loops over them are still to be optimized, which
+  // is what the new layout is for.
+  if (EnableArrayRemapping) {
+    MPM.addPass(ArrayRemappingPass());
+    MPM.addPass(createModuleToFunctionPassAdaptor(InstCombinePass()));
+  }
 
   MPM.addPass(
       createModuleToPostOrderCGSCCPassAdaptor(PostOrderFunctionAttrsPass()));
