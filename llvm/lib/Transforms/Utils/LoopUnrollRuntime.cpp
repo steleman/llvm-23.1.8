@@ -38,6 +38,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopTripCountHistogram.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 #include "llvm/Transforms/Utils/UnrollLoop.h"
@@ -68,6 +69,13 @@ static cl::opt<unsigned> UnrollRuntimeMinTrip(
              "as it was runs all of them.  Without it, or with a value that "
              "is not above the unroll count, the unrolled copy runs whenever "
              "there are as many iterations as the unroll count."));
+
+static cl::opt<bool> UnrollRuntimeUseTripHistogram(
+    "unroll-runtime-use-trip-histogram", cl::init(true), cl::Hidden,
+    cl::desc("For a loop that has a histogram of its trip counts from a "
+             "profile, choose from it a least trip count for the unrolled "
+             "copy, or how the remainder is laid out, unless the options "
+             "for those are given"));
 
 static cl::opt<bool> UnrollRemainderTable(
     "unroll-remainder-table", cl::init(false), cl::Hidden,
@@ -630,6 +638,74 @@ static bool canProfitablyRuntimeUnrollMultiExitLoop(
   // know of kinds of multiexit loops that would benefit from unrolling.
 }
 
+bool looptripprofile::getHistogram(const Loop *L,
+                                   SmallVectorImpl<uint64_t> &Counts) {
+  MDNode *MD = findOptionMDForLoop(L, MetadataName);
+  if (!MD || MD->getNumOperands() != NumBuckets + 1)
+    return false;
+  Counts.clear();
+  for (unsigned I = 1; I <= NumBuckets; ++I) {
+    auto *C = mdconst::dyn_extract<ConstantInt>(MD->getOperand(I));
+    if (!C)
+      return false;
+    Counts.push_back(C->getZExtValue());
+  }
+  return true;
+}
+
+/// What the histogram of the trip counts of a loop that is unrolled at run
+/// time by Count says about how to run its short trips.
+///
+/// Runtime unrolling gives the loop a second way out, that of the unrolled
+/// copy, next to that of the remainder.  If the loop mostly runs for few
+/// iterations and their number varies, both are mispredicted where the loop
+/// as it was mispredicts once: such loops do better with a least trip count
+/// for the unrolled copy.  If the loop nearly always runs the same small
+/// number of iterations, nothing is mispredicted, and a remainder that is
+/// split by the bits of its trip count runs the fewest instructions.
+/// Anything else is left as it is.
+static void chooseFromTripHistogram(const Loop *L, unsigned Count,
+                                    unsigned &MinTrip, bool &SplitByBits) {
+  using namespace looptripprofile;
+  SmallVector<uint64_t, NumBuckets> H;
+  if (!getHistogram(L, H))
+    return;
+  // The executions in which the loop ran at all.
+  uint64_t Total = 0;
+  for (unsigned I = 1; I < NumBuckets; ++I)
+    Total += H[I];
+  if (!Total)
+    return;
+
+  // Mostly short, and no one trip count has half of the short ones: a
+  // least trip count of 32, which is as far as the histogram tells trip
+  // counts apart, and what was measured.
+  unsigned Least = FirstRangeBucket;
+  if (Least > Count) {
+    uint64_t Short = 0, Most = 0;
+    for (unsigned I = 1; I < Least; ++I) {
+      Short += H[I];
+      Most = std::max(Most, H[I]);
+    }
+    if (2 * Short >= Total && 2 * Most <= Short) {
+      LLVM_DEBUG(dbgs() << "Trip counts are short and vary: least trip count "
+                        << Least << " for the unrolled loop\n");
+      MinTrip = Least;
+      return;
+    }
+  }
+
+  // One small trip count nearly always.
+  uint64_t Most = 0;
+  for (unsigned I = 1; I < FirstRangeBucket; ++I)
+    Most = std::max(Most, H[I]);
+  if (10 * Most >= 9 * Total && isPowerOf2_32(Count) && Count >= 4) {
+    LLVM_DEBUG(dbgs() << "One short trip count dominates: remainder split by "
+                         "bits\n");
+    SplitByBits = true;
+  }
+}
+
 /// Unrolls the remainder loop \p R, which runs \p ModVal iterations, from 1
 /// to Count - 1, into a row of Count - 1 copies of its body that is entered
 /// at the copy from which ModVal copies are left:
@@ -881,6 +957,16 @@ bool llvm::UnrollRuntimeLoopRemainder(
   // remainder loop, which for that is behind the unrolled loop and stays a
   // loop.
   unsigned MinTrip = UnrollRuntimeMinTrip > Count ? UnrollRuntimeMinTrip : 0;
+  // What the options do not say, a histogram of the trip counts may.
+  bool RemainderByBits = UnrollRemainderBinary;
+  if (UnrollRuntimeUseTripHistogram &&
+      !UnrollRuntimeMinTrip.getNumOccurrences() &&
+      !UnrollRemainderBinary.getNumOccurrences() &&
+      !UnrollRemainderTable.getNumOccurrences()) {
+    chooseFromTripHistogram(L, Count, MinTrip, RemainderByBits);
+    if (RemainderByBits)
+      UnrollRemainder = true;
+  }
   if (MinTrip) {
     UseEpilogRemainder = true;
     UnrollRemainder = false;
@@ -1148,6 +1234,14 @@ bool llvm::UnrollRuntimeLoopRemainder(
                       InsertBot, NewPreHeader, NewBlocks, LoopBlocks, VMap, DT,
                       LI, Count, OriginalTripCount, OriginalLoopProb);
 
+  // A histogram of trip counts is that of the loop as it was, not of what
+  // is left for the remainder to run.
+  if (remainderLoop)
+    if (MDNode *ID = remainderLoop->getLoopID())
+      if (findOptionMDForLoopID(ID, looptripprofile::MetadataName))
+        remainderLoop->setLoopID(makePostTransformationMetadata(
+            F->getContext(), ID, {looptripprofile::MetadataName}, {}));
+
   // Insert the cloned blocks into the function.
   F->splice(InsertBot->getIterator(), F, NewBlocks[0]->getIterator(), F->end());
 
@@ -1363,7 +1457,7 @@ bool llvm::UnrollRuntimeLoopRemainder(
     remainderLoop = nullptr;
     UnrollResult = LoopUnrollResult::FullyUnrolled;
   }
-  if (remainderLoop && UnrollRemainder && UnrollRemainderBinary &&
+  if (remainderLoop && UnrollRemainder && RemainderByBits &&
       isPowerOf2_32(Count) && Count >= 4) {
     LLVM_DEBUG(dbgs() << "Splitting remainder loop by " << Count / 2 << "\n");
     UnrollLoopOptions ULO;
