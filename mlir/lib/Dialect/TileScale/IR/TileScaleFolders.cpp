@@ -18,8 +18,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/TileScale/IR/TileScale.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/bit.h"
 #include <cmath>
@@ -522,6 +525,87 @@ LogicalResult MatmulTransposedOp::fold(FoldAdaptor adaptor,
       });
   results.push_back(write(dst, getDst().getType()));
   return success();
+}
+
+//===----------------------------------------------------------------------===//
+// A part of a constant
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// Whether every use of `value` is an operation of this dialect, directly
+/// or through reshapes and casts of tensors.
+bool onlyFeedsTileScale(Value value, unsigned depth = 0) {
+  if (value.use_empty() || depth > 4)
+    return false;
+  for (Operation *user : value.getUsers()) {
+    if (isa<TileScaleDialect>(user->getDialect()))
+      continue;
+    if (isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp, tensor::CastOp>(
+            user) &&
+        onlyFeedsTileScale(user->getResult(0), depth + 1))
+      continue;
+    return false;
+  }
+  return true;
+}
+
+/// Folds a tensor.extract_slice of a constant with static bounds if its
+/// result only feeds operations of this dialect: they fold in turn, so the
+/// part of the constant that is copied here does not stay in the program.
+struct FoldSliceOfConstant : public OpRewritePattern<tensor::ExtractSliceOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tensor::ExtractSliceOp slice,
+                                PatternRewriter &rewriter) const override {
+    DenseElementsAttr source;
+    if (!matchPattern(slice.getSource(), m_Constant(&source)))
+      return failure();
+    RankedTensorType type = slice.getType();
+    ShapedType sourceType = source.getType();
+    // The same rank, static bounds, every element taken in order.
+    if (!type.hasStaticShape() || type.getRank() != sourceType.getRank() ||
+        !slice.getOffsets().empty() || !slice.getSizes().empty() ||
+        !slice.getStrides().empty() ||
+        sourceType.getNumElements() > maxFoldedElements ||
+        llvm::any_of(slice.getStaticStrides(),
+                     [](int64_t stride) { return stride != 1; }))
+      return failure();
+    if (!onlyFeedsTileScale(slice.getResult()))
+      return failure();
+
+    ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+    ArrayRef<int64_t> shape = type.getShape();
+    ArrayRef<int64_t> sourceShape = sourceType.getShape();
+    unsigned rank = type.getRank();
+    SmallVector<Attribute> all(source.getValues<Attribute>());
+    SmallVector<Attribute> part;
+    part.reserve(type.getNumElements());
+    // The elements in row-major order, counting through the indices.
+    SmallVector<int64_t> index(rank, 0);
+    for (int64_t n = 0, e = type.getNumElements(); n < e; ++n) {
+      int64_t linear = 0;
+      for (unsigned d = 0; d < rank; ++d)
+        linear = linear * sourceShape[d] + offsets[d] + index[d];
+      part.push_back(all[linear]);
+      for (unsigned d = rank; d-- > 0;) {
+        if (++index[d] < shape[d])
+          break;
+        index[d] = 0;
+      }
+    }
+    rewriter.replaceOpWithNewOp<arith::ConstantOp>(
+        slice, type, DenseElementsAttr::get(type, part));
+    return success();
+  }
+};
+
+} // namespace
+
+void MatmulTransposedOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                     MLIRContext *context) {
+  // Not a pattern on this operation: it is here to be registered once.
+  results.add<FoldSliceOfConstant>(context);
 }
 
 LogicalResult ValuesMatmulOp::fold(FoldAdaptor adaptor,

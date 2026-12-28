@@ -130,3 +130,42 @@ func.func @not_folded(%x: tensor<2x4xf32>, %m: f32, %b: memref<2x4xf32>,
   tilescale.amax %b into %t tile [1, 2] : memref<2x4xf32>, memref<2x2xf32>
   return %r, %s : tensor<2x2xf32>, tensor<1x2xi8>
 }
+
+// A part of a constant that only feeds operations of the dialect folds
+// with them: the second row, [5 6 7 8], of which the largest is 8.  A part
+// that something else uses stays a tensor.extract_slice.
+
+// CHECK-LABEL: func @part(
+// CHECK-DAG:   %[[A:.*]] = arith.constant dense<8.000000e+00> : tensor<1x1xf32>
+// CHECK-DAG:   %[[S:.*]] = tensor.extract_slice %{{.*}}[0, 0] [1, 4] [1, 1] : tensor<2x4xf32> to tensor<1x4xf32>
+// CHECK:       return %[[A]], %[[S]]
+func.func @part() -> (tensor<1x1xf32>, tensor<1x4xf32>) {
+  %x = arith.constant dense<[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]> : tensor<2x4xf32>
+  %row = tensor.extract_slice %x[1, 0] [1, 4] [1, 1]
+      : tensor<2x4xf32> to tensor<1x4xf32>
+  %init = tensor.empty() : tensor<1x1xf32>
+  %a = tilescale.amax %row into %init tile [0, 0]
+      : tensor<1x4xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+  %other = tensor.extract_slice %x[0, 0] [1, 4] [1, 1]
+      : tensor<2x4xf32> to tensor<1x4xf32>
+  return %a, %other : tensor<1x1xf32>, tensor<1x4xf32>
+}
+
+// Through a reshape, as the bytes of one row of a matrix are taken: the
+// last four of eight bytes, as a row of four.  In E4M3, 56 is 1, 64 is 2,
+// 68 is 3 and 72 is 4.
+
+// CHECK-LABEL: func @part_reshaped(
+// CHECK:       %[[V:.*]] = arith.constant dense<{{\[}}[1.000000e+00, 2.000000e+00, 3.000000e+00, 4.000000e+00]]> : tensor<1x4xf32>
+// CHECK-NEXT:  return %[[V]]
+func.func @part_reshaped() -> tensor<1x4xf32> {
+  %bytes = arith.constant dense<[1, 2, 3, 4, 56, 64, 68, 72]> : tensor<8xi8>
+  %one = arith.constant dense<1.0> : tensor<1x1xf32>
+  %last = tensor.extract_slice %bytes[4] [4] [1] : tensor<8xi8> to tensor<4xi8>
+  %row = tensor.expand_shape %last [[0, 1]] output_shape [1, 4]
+      : tensor<4xi8> into tensor<1x4xi8>
+  %init = tensor.empty() : tensor<1x4xf32>
+  %v = tilescale.dequantize %row, %one into %init as e4m3 tile [0, 0]
+      : tensor<1x4xi8>, tensor<1x1xf32>, tensor<1x4xf32> -> tensor<1x4xf32>
+  return %v : tensor<1x4xf32>
+}

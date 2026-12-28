@@ -70,6 +70,14 @@ def TileScale_Dialect : Dialect {
     constants the operations fold: a matrix of constant weights is
     quantized when the program is compiled.
 
+    A part of a constant matrix folds too. `--canonicalize` does not fold a
+    `tensor.extract_slice` of a constant in general, since that can copy a
+    large constant many times; the dialect adds the case in which every use
+    of the slice, directly or through a reshape or a cast, is an operation
+    of this dialect, which then folds in turn and leaves no copy. That is
+    how a product of single rows of constant matrices is computed when the
+    program is compiled.
+
     A tile is given as `tile [rows, cols]`. An extent of 0 stands for the
     whole dimension: `tile [1, 32]` is blocks of 32 along the rows,
     `tile [4, 32]` the same with scales shared by four rows, and
@@ -384,6 +392,7 @@ def TileScale_MatmulTransposedOp : TileScale_Op<"matmul_transposed", 4> {
     type($rhsFactors) `,` type($dst)
     (`->` type($result)^)?
   }];
+  let hasCanonicalizer = 1;
   let hasVerifier = 1;
 }
 

@@ -96,3 +96,25 @@ func.func @not_at_hand(%m: !mxfp.matrix<mxfp4, 8x64>, %i: tensor<8x64xf32>)
       : !mxfp.matrix<mxfp4, 8x64>, tensor<8x64xf32> -> tensor<8x64xf32>
   return %v : tensor<8x64xf32>
 }
+
+// A dot product of rows of constant matrices folds as well: each row is a
+// part of the constant bytes.  Row 1 of w is 1 .. 12, 1 .. 4, which NVFP4
+// stores as 1 2 3 4 4 6 8 8 8 8 12 12 1 2 3 4: its product with itself is
+// 656, as the libmxfp runtime library computes it.
+
+// FOLD-LABEL:  func @dot(
+// FOLD-NEXT:   %[[D:.*]] = arith.constant 6.560000e+02 : f32
+// FOLD-NEXT:   return %[[D]]
+func.func @dot() -> f32 {
+  %w = arith.constant dense<[[0.5, 1.0, -1.5, 6.0, 0.25, 0.75, 12.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                             [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 4.0]]> : tensor<2x16xf32>
+  %wd = tensor.empty() : tensor<16xi8>
+  %ws = tensor.empty() : tensor<2xi8>
+  %m = mxfp.quantize %w into %wd, %ws
+      : tensor<2x16xf32>, tensor<16xi8>, tensor<2xi8>
+        to !mxfp.matrix<nvfp4, 2x16>
+  %c1 = arith.constant 1 : index
+  %d = mxfp.dot %m[%c1], %m[%c1]
+      : !mxfp.matrix<nvfp4, 2x16>, !mxfp.matrix<nvfp4, 2x16>
+  return %d : f32
+}
