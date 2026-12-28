@@ -7332,6 +7332,10 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       }
     }
   }
+  if (Args.hasArg(options::OPT_fprofile_loop_trip_histogram)) {
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-pgo-loop-trip-histogram");
+  }
   if (Arg *A = Args.getLastArg(options::OPT_funroll_runtime_min_trip_EQ)) {
     unsigned MinTrip;
     if (StringRef(A->getValue()).getAsInteger(10, MinTrip)) {

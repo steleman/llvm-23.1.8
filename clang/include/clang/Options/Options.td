@@ -4779,6 +4779,30 @@ a profile shows the former.
 
 The option reaches the compiler's optimizer and not a link-time
 optimizer.}]>;
+def fprofile_loop_trip_histogram : Flag<["-"], "fprofile-loop-trip-histogram">,
+  Group<f_Group>, Visibility<[ClangOption]>,
+  HelpText<"With -fprofile-generate and -fprofile-use, record a histogram "
+           "of the trip counts of loops and unroll loops by it">,
+  DocBrief<[{With an instrumentation profile, also record how often each
+innermost loop ran 0, 1, ... 31 iterations, 32 to 63, and 64 or more, and
+let the loop unroller choose by that. A loop that mostly runs for few
+iterations, of varying number, gets a least trip count of 32 for its
+unrolled copy (as -funroll-runtime-min-trip=32 gives every loop); a loop
+that nearly always runs the same small number of iterations gets a
+remainder split by the bits of its trip count (as
+-funroll-remainder=binary gives every loop). Other loops are unrolled as
+without the option.
+
+The option must be given both to the compilation that is instrumented,
+with -fprofile-generate, and to the one that uses the profile, with
+-fprofile-use. A profile made with it cannot be used without it, and the
+other way round: the compiler then reports that the control flow of the
+functions has changed and ignores their counts.
+
+The instrumented program runs more slowly with it, since every exit of a
+loop goes through a switch. -funroll-remainder= and
+-funroll-runtime-min-trip= apply to every loop and take the choice away
+from the profile.}]>;
 def ffinite_loops: Flag<["-"],  "ffinite-loops">, Group<f_Group>,
   HelpText<"Assume all non-trivial loops are finite.">, Visibility<[ClangOption, CC1Option]>;
 def fno_finite_loops: Flag<["-"], "fno-finite-loops">, Group<f_Group>,

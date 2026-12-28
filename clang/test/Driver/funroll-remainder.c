@@ -18,11 +18,19 @@
 // Both together.
 // RUN: %clang -### -c -funroll-remainder=table -funroll-runtime-min-trip=32 %s 2>&1 | FileCheck %s --check-prefixes=TABLE,MIN
 
+// Histograms of trip counts from a profile.
+// RUN: %clang -### -c -fprofile-generate -fprofile-loop-trip-histogram %s 2>&1 | FileCheck %s --check-prefix=HIST
+// RUN: %clang -### -c -fprofile-loop-trip-histogram %s 2>&1 | FileCheck %s --check-prefix=HIST
+// RUN: %clang -### -c -fprofile-generate %s 2>&1 | FileCheck %s --check-prefix=NONE
+
 // RUN: not %clang -### -c -funroll-remainder=duff %s 2>&1 | FileCheck %s --check-prefix=BAD-STYLE
 // RUN: not %clang -### -c -funroll-runtime-min-trip=many %s 2>&1 | FileCheck %s --check-prefix=BAD-TRIP
 
 // NONE-NOT: "-unroll-remainder
 // NONE-NOT: "-unroll-runtime-min-trip
+// NONE-NOT: "-pgo-loop-trip-histogram
+
+// HIST: "-mllvm" "-pgo-loop-trip-histogram"
 
 // CHAIN: "-mllvm" "-unroll-remainder"
 // CHAIN-NOT: unroll-remainder-binary
