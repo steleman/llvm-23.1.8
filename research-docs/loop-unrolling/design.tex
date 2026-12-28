@@ -1,0 +1,554 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+  frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2mm,
+  xrightmargin=2mm,aboveskip=8pt,belowskip=8pt,showstringspaces=false}
+\newcommand{\flag}[1]{\texttt{#1}}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\title{Design Document\\[4pt]
+\large Short trip counts in runtime-unrolled loops:\\
+remainder layouts, a least trip count, and trip-count histograms}
+\author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
+Claude Fable 5.2 (Anthropic)}
+\date{28 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This document records the design of a line of prototype work on
+LLVM 23.1.8: what was set out to do, how each piece is built and why it is
+built that way, what was considered and rejected, and what the measurements
+showed. The starting point was the belief that LLVM spends too little
+effort on the iterations left over when a loop is unrolled at run time. The
+work produced two new layouts for those iterations, a least trip count for
+the unrolled copy, and a way to get the distribution of a loop's trip
+counts from an ordinary instrumentation profile so that the unroller can
+choose between them for each loop.
+
+The main finding is negative and is stated plainly: \emph{no layout of the
+remainder makes a short loop of unpredictable length faster}, because what
+such a loop pays for is one mispredicted branch, and a layout does not
+remove it. What does help is not adding a second such branch, which is what
+the least trip count is for, and knowing which loops it concerns, which is
+what the histograms are for.
+
+The options themselves are described in the companion document,
+\texttt{flags\_and\_knobs}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Problem}
+
+LLVM unrolls a loop whose trip count $n$ is known only at run time by a
+factor $N$ and runs the $r = n \bmod N$ iterations that are left in a
+\emph{remainder}:
+
+\begin{lstlisting}
+if (n >= N)
+  for (i = 0; i < n - r; i += N) { body; ... body; }   // N copies
+for (; i < n; ++i) body;                               // remainder
+\end{lstlisting}
+
+Three observations about LLVM 23.1.8 motivated the work.
+
+\begin{itemize}
+\item What LLVM calls \emph{loop versioning} is about aliasing. The
+  \texttt{LoopVersioning} utility guards a copy of a loop with
+  pointer-overlap checks. The unroller does not use it, and nothing
+  versions a loop on its trip count.
+\item The remainder is a loop, or, with \flag{-unroll-remainder}, a chain
+  of $N-1$ iterations with a test after each. There is no other form.
+\item The decision uses almost no run-time information. With a profile
+  the unroller sees the mean trip count and declines to unroll below a
+  fixed threshold of 5.
+\end{itemize}
+
+The first idea, versioning a loop on its trip count being a multiple of
+2, 4, 8, 16 or 32, was set aside before any code was written
+(Section~\ref{sec:rejected}). The work then followed three steps, each
+decided by what the previous one showed.
+
+\section{What exists}
+\label{sec:exists}
+
+Runtime unrolling is done by \texttt{UnrollRuntimeLoopRemainder} in
+\texttt{LoopUnrollRuntime.cpp}, called from \texttt{UnrollLoop}. It does
+not unroll anything itself. It creates the remainder and rewrites the exit
+condition of the loop so that its trip count becomes a multiple of $N$;
+\texttt{UnrollLoop} then replicates the body. The pieces that matter here:
+
+\begin{itemize}
+\item \textbf{The guard.} In front of the loop, \texttt{BECount < N - 1}
+  sends a loop of fewer than $N$ iterations straight to the remainder.
+\item \textbf{The remainder loop.} A clone of the loop with its own
+  counter, \texttt{epil.iter}, compared with $r$ (\texttt{xtraiter}). It
+  is placed behind the loop (epilog) or in front (prolog).
+\item \textbf{The connection.} \texttt{ConnectEpilog} makes PHIs for every
+  value that is live into the remainder and out of it, for the two ways in
+  (from the guard, from the unrolled loop) and the two ways out.
+\item \textbf{Unrolling the remainder.} With \texttt{UnrollRemainder} the
+  remainder loop is passed back to \texttt{UnrollLoop} with a count of
+  $N-1$. ScalarEvolution knows its trip count is at most $N-1$, so this
+  is a complete unroll: the chain.
+\end{itemize}
+
+The design below reuses these wherever it can. In particular it never
+re-implements the connection, which is where most of the difficulty of
+this transformation lies.
+
+\section{Step 1: the layout of the remainder}
+
+\subsection{By the bits of the remainder (binary)}
+
+\textbf{Aim.} Replace the $N-1$ tests of the chain by $\log_2 N$: run
+$N/2$ iterations if $r \ge N/2$, then $N/4$, and so on.
+
+\textbf{Construction.} The direct way would be to build $\log_2 N$ guarded
+blocks and connect them, which means writing the PHI wiring for each block
+by hand. The design avoids that by recursion on what exists:
+
+\begin{quote}
+The remainder loop, which runs $r < N$ iterations, is itself unrolled at
+run time by $N/2$. That gives a body of $N/2$ copies behind a guard
+$r \ge N/2$, and a new remainder of $r \bmod N/2 < N/2$ iterations, which
+is treated the same way, down to a remainder of one.
+\end{quote}
+
+One thing is missing for this to give straight-line code. After the
+remainder is unrolled by $N/2$, the unrolled copy is still a loop, with a
+backedge and an exit test, although it can run only once. So
+\texttt{UnrollLoop} gets one new option:
+
+\begin{lstlisting}
+bool FoldSingleTrip = false;   // in UnrollLoopOptions
+\end{lstlisting}
+
+With runtime unrolling by $C$, if ScalarEvolution's constant maximum trip
+count of the loop is below $2C$, the unrolled body runs at most once
+behind the guard. The backedge is then removed and the loop is handled as
+a complete unroll. The condition is checked inside \texttt{UnrollLoop},
+not trusted from the caller, so the option cannot produce wrong code: if
+the bound cannot be proved the result is an ordinary runtime-unrolled
+loop.
+
+The implementation had to refresh two things that the creation of the
+remainder invalidates and that a complete unroll then uses: the loop's
+preheader and its exit blocks.
+
+\textbf{Properties.} Same number of body copies as the chain, $N-1$. Works
+with the remainder behind or in front of the loop. Falls back to the chain
+if a level cannot be split.
+
+\subsection{Through a switch (table)}
+
+\textbf{Aim.} Suggested by the measurements of the binary layout
+(Section~\ref{sec:lesson1}): keep the single hard-to-predict branch of the
+chain, and remove its per-iteration tests. This is Duff's device: a row of
+$N-1$ copies, entered at the copy from which $r$ copies remain.
+
+\begin{lstlisting}
+switch (r) { case N-1: body; ... case 2: body; case 1: body; }
+\end{lstlisting}
+
+\textbf{Construction.} Here the existing machinery does not help, because
+the chain has a variable \emph{exit} and this has a variable \emph{entry}.
+The transformation is written directly, on the remainder loop $R$:
+
+\begin{enumerate}
+\item Clone the blocks of $R$ $N-2$ times; the loop's own blocks become
+  the last copy.
+\item Each header PHI of $R$ has two incoming values, the initial one and
+  the one from the latch. In copy $j$ the PHI takes the initial value from
+  the switch block and the latch value of copy $j-1$. The first copy has
+  only the initial value.
+\item Each latch branches unconditionally to the next copy's header, the
+  last one to the exit.
+\item The preheader's branch becomes a switch on $r$, with $N-j-1$ going
+  to copy $j$.
+\item $R$ is erased from \texttt{LoopInfo}; the dominator tree of the
+  function is recomputed.
+\end{enumerate}
+
+Because the loop's own blocks are the last copy and every way through the
+row ends there, the exit block's PHIs need no change.
+
+\textbf{Counters from the end.} As first written, each copy kept its
+induction variable in a PHI and incremented it, which cost more
+instructions than the chain on some kernels. But the row always ends at
+the same iteration, whatever the entry. So for every header PHI that
+ScalarEvolution sees as an affine recurrence with a constant step, the
+final value $\mathit{start} + \mathit{step}\cdot r$ is computed once
+before the switch, and copy $j$ uses that value minus a constant. The PHI
+and the increment disappear, and the constant folds into addressing.
+
+\textbf{Restrictions.} A remainder loop with one exit, at its latch, and
+no inner loop. Anything else is left to the chain.
+
+\subsection{What the layouts showed}
+\label{sec:lesson1}
+
+Unrolled by 32, trip counts drawn uniformly from 1 to 31 for every call,
+five kernels, per call:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Remainder & Mispredictions & Branches & Instructions \\
+\midrule
+loop & 1.0 & 26 & 147--323 \\
+chain & 1.04 & 26 & 128--300 \\
+binary & 2.2 & 15 & 118--293 \\
+table & 0.98 & 12 & 115--276 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Binary is a loss for trip counts that vary.} It executes fewer
+branches and instructions, and mispredicts twice as often. The reason is
+simple in hindsight. Each bit of an unpredictable $r$ is a coin toss, so
+each of the $\log_2 N$ guards mispredicts about half the time. The chain
+has many branches, but only the one that leaves is mispredicted.
+
+\textbf{The table matches the chain and does not beat it.} It has the one
+misprediction, half the branches, and fewer instructions, and in cycles it
+was ahead on two kernels and behind on three.
+
+\textbf{The lesson.} For a short loop of unpredictable length, the cost
+is the one mispredicted branch: a quarter or more of the 60 to 90 cycles
+of a call in these kernels. Counting branches or instructions is
+misleading, since both prototypes improve those counts. No layout of the
+remainder removes the misprediction, so no layout helps.
+
+\section{Step 2: a least trip count}
+
+\subsection{Where a gain is possible}
+
+If a layout cannot remove the misprediction, the remaining question is
+whether unrolling \emph{adds} one. It does. A runtime-unrolled loop has
+two exits, that of the unrolled copy and that of the remainder, where the
+loop as written has one. For trip counts from 1 to 31 and a factor of 8,
+that is 1.7 mispredictions a call against 1.0.
+
+An upper bound on what choosing by trip count could gain was obtained
+without writing code, by taking the best of the existing variants in each
+regime. It showed headroom in one regime only: short loops of varying
+length, where \flag{-O2} was 5 to 31 per cent behind the best scalar
+variant. For fixed short counts and for long loops there was none.
+
+\subsection{Design}
+
+\flag{-unroll-runtime-min-trip=}$M$: the unrolled copy runs only if
+$n \ge M$, and a shorter loop is run entirely by the remainder loop.
+
+This is a change of two things in the existing structure, not a new one:
+
+\begin{itemize}
+\item The guard compares with $M-1$ in place of $N-1$.
+\item The remainder loop's bound becomes a PHI in its preheader: the whole
+  trip count $n$ on the way in from the guard, and $r$ on the way in from
+  the unrolled loop.
+\end{itemize}
+
+Three consequences had to be handled.
+
+\begin{itemize}
+\item The remainder can now run more than $N-1$ iterations, so it must
+  stay a loop. The option forces the epilog form and turns off the
+  unrolling of the remainder for that loop.
+\item \texttt{ConnectEpilog} emits \texttt{llvm.assume(r != 0)} in the
+  remainder's preheader. That is false for a short loop of, say, 16
+  iterations with $N=8$. Leaving it would be undefined behaviour, so it is
+  not emitted when a least trip count is in force. This was found by
+  reading the code, not by a failing test.
+\item $M$ must be a value of the type of the trip count. For a narrow
+  counter it is ignored.
+\end{itemize}
+
+\subsection{What it showed}
+
+Unrolled by 8, mispredictions and instructions per call:
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Trip counts & As written & Unrolled & $M=32$ \\
+\midrule
+1 to 31 & 1.0 \quad 146--312 & 1.7 \quad 118--296 & 1.0 \quad 152--318 \\
+20 & 0.0 \quad 165--380 & 0.0 \quad 134--357 & 0.0 \quad 177--386 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+It removes the second misprediction for short loops of varying length, at
+the price of the instructions that unrolling saved. For a short loop of
+fixed length there is no misprediction to remove and only the price
+remains. So the option is right for one kind of loop and wrong for
+another, and the difference between them is not the mean trip count but
+whether it varies.
+
+\section{Step 3: choosing from a profile}
+
+\subsection{What a profile lacks}
+
+The unroller gets a loop's mean trip count from the branch weights of its
+latch. Twenty iterations every time and one to forty at random have the
+same mean, and Step~2 says they want opposite treatment. So the profile
+has to carry the distribution.
+
+\subsection{Three ways to get it}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{38mm}p{52mm}p{54mm}@{}}
+\toprule
+Design & For & Against \\
+\midrule
+Mean only, from the existing profile &
+  No new instrumentation &
+  Cannot tell fixed from varying; cannot make the choice at all \\
+A new value-profile kind, next to indirect-call targets and
+memory-operation sizes &
+  The conventional place for it &
+  Changes the layout shared with \texttt{compiler-rt}, the runtime and
+  \texttt{llvm-profdata}; the largest and riskiest change \\
+\textbf{A histogram in the edge counters (chosen)} &
+  No change to the profile format, runtime or tools; contained in LLVM &
+  More blocks in the instrumented build; a flag that must match in both
+  builds \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The histogram in the edge counters}
+
+Instrumentation PGO counts the edges of the control-flow graph. If the
+graph contains a branch on the trip count, the profile contains the
+distribution of the trip count, with nothing else changed. So the design
+puts such a branch into the graph, in both builds, and takes it out again.
+
+\textbf{Insertion} (\texttt{loop-trip-profile-insert}). For each innermost
+loop with a single latch:
+
+\begin{itemize}
+\item a counter of latch executions: a header PHI and an add in the latch;
+\item on every exit edge, a switch on the counter with an empty block for
+  each of 0 to 31, one for 32 to 63, and a default for 64 and above.
+\end{itemize}
+
+\textbf{Why latch executions.} The pass runs early, before loop rotation,
+when most loops still exit from their header. The unroller sees them
+later, rotated. The number of times the latch runs is the same in both
+forms and equals the trip count of the rotated loop. Leaving from the
+latch, the count includes the current iteration; leaving from any other
+block, it does not.
+
+\textbf{Why these buckets.} The decisions concern loops shorter than a
+small multiple of the unroll factor, and need to distinguish one dominant
+count from a spread. Powers of two would hide a spread inside one bucket:
+16 to 31 at random would look like a single value. Exact counts up to 31
+cost 34 blocks per exit edge in the instrumented build, which was accepted
+for a prototype.
+
+\textbf{Placement.} Immediately before the edge instrumentation in the
+build that makes the profile, and immediately before the profile is read
+in the build that uses it. PGO matches functions by a hash of their
+control flow, so the two builds must agree; this placement guarantees it,
+and is also why the flag must be given to both.
+
+\textbf{Collection} (\texttt{loop-trip-profile-collect}). Immediately
+after the profile is read, the branch weights on each switch are the
+histogram. The pass sums them over the exit edges of a loop, attaches the
+result as loop metadata \texttt{llvm.loop.trip\_histogram}, and removes
+the switch, its blocks and the counter. The switches are found again by a
+metadata kind that the insertion puts on them.
+
+In the build that makes the profile nothing is removed: the blocks hold
+the counters.
+
+\textbf{Why loop metadata.} The histogram is made before inlining and
+rotation and used much later. Loop metadata is what LLVM already carries
+across those transformations.
+
+\subsection{The choice}
+
+The unroller reads the histogram in \texttt{UnrollRuntimeLoopRemainder},
+where both the factor and the loop are known, and counts only executions
+in which the loop ran at all.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{80mm}p{64mm}@{}}
+\toprule
+Histogram & Choice \\
+\midrule
+At least half of the executions below 32 iterations, and no single count
+has half of those & Least trip count of 32 \\
+One count below 32 has nine executions in ten; factor a power of two,
+at least 4 & Remainder split by bits \\
+Otherwise & As without a histogram \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item The first rule is Step~2's finding. The threshold is 32 because that
+  is what was measured and what the exact buckets can resolve. A first
+  version scaled it with the factor; with x86-64 unrolling by 4 that gave
+  16, under which only 48 per cent of uniform 1-to-31 trip counts fall,
+  and the rule did not fire on the very loop it was written for.
+\item The second rule uses the one case in which the binary layout was
+  best: no mispredictions, fewest instructions.
+\item The table layout is never chosen. Nothing measured speaks for it.
+\item Explicit options apply to every loop and switch the choice off.
+\item The remainder loop is a clone and would inherit the histogram, which
+  describes the original loop. It is stripped, so that the recursion of
+  the binary layout does not consult it.
+\end{itemize}
+
+\subsection{What it showed}
+
+One program, three copies of one loop, with trip counts of 1 to 31 that
+vary, of 20, and of 500 to 1499. The histograms came back as expected, the
+three loops got the three different treatments, and the output is
+unchanged. Against an ordinary profile-guided build, the varying loop went
+from 1.68 to 1.00 mispredictions a call for a quarter more instructions.
+In cycles that was 2 per cent in one run and 10 in another, both on a
+loaded machine. The mechanism is shown to work; a gain in time is not yet
+established.
+
+\section{Hooks in Clang}
+
+The Clang options forward to the LLVM options with \flag{-mllvm}, as some
+existing driver options do. That was chosen over carrying the settings
+through \texttt{CodeGenOptions} and the pass builder because it is small
+and sufficient for a prototype. Its cost is known: the options do not
+reach a link-time optimizer, and they are global to a translation unit.
+
+One option with a value, \flag{-funroll-remainder=chain|binary|table},
+was preferred to three booleans, since the layouts exclude one another.
+
+\section{What was considered and rejected}
+\label{sec:rejected}
+
+\begin{itemize}
+\item \textbf{Versioning on ``the trip count is a multiple of $2^k$''.}
+  The original idea. For an arbitrary trip count, ``multiple of 32''
+  holds about 3 per cent of the time. The main-plus-remainder form already
+  runs the unrolled body $\lfloor n/32\rfloor$ times whatever $n$ is, so
+  such a version saves at most the remainder. Five versions would cost
+  $2+4+8+16+32=62$ body copies.
+\item \textbf{Building the binary layout block by block.} Rejected in
+  favour of the recursion, which reuses the existing PHI wiring.
+\item \textbf{Trusting the caller for \texttt{FoldSingleTrip}.} Rejected:
+  the bound is checked where it is used.
+\item \textbf{A branch-free remainder.} The only way to remove the
+  misprediction altogether is to have no branch, which for a general loop
+  body means masked execution. That is tail folding in the vectorizer, not
+  unrolling.
+\item \textbf{Choosing the table layout from the profile.} No evidence.
+\end{itemize}
+
+\section{Correctness}
+
+\begin{itemize}
+\item \textbf{Differential test.} Seven loop shapes (carried values,
+  several live-outs, stores with a dependence, a pointer counting down, a
+  second exit, a step of 3, a triangular nest), factors 2 to 32, every
+  layout, remainder behind and in front, least trip counts 3 to 300: 45
+  configurations. For every trip count from 0 to 200 the results equal
+  those of the loops as written.
+\item \textbf{Verification.} The IR, \texttt{LoopInfo}, the dominator tree
+  and ScalarEvolution are verified after the pass in each configuration.
+\item \textbf{Regression tests.} Six new files; the existing tests of the
+  unroller, unroll-and-jam and PGO pass unchanged, which shows the
+  defaults are untouched.
+\item \textbf{End to end.} A real profile, with a profile runtime built
+  from the tree's \texttt{compiler-rt}.
+\end{itemize}
+
+\section{Lessons about measuring}
+
+Two mistakes in the measurements were found and corrected, and both would
+have led to wrong conclusions.
+
+\begin{itemize}
+\item \textbf{A learned sequence.} The first benchmark reused the same
+  4096 trip counts in every repetition. The branch predictor learned
+  them: 0.03 mispredictions a call, and every variant looked good. Trip
+  counts are now drawn anew for each repetition.
+\item \textbf{A loaded machine.} All timings were taken at a load average
+  of about 33 on 32 threads; identical code measured up to 30 per cent
+  apart. The conclusions therefore rest on hardware counters of
+  mispredictions, branches and instructions, which do not depend on the
+  load. The timings are to be repeated on an idle machine.
+\end{itemize}
+
+A third point belongs here. The comparison with vectorized code was first
+made for the baseline x86-64 target, where two of the kernels are not
+vectorized at all. With \flag{-march=native} they are, with the shuffles
+that were suspected of costing more than they gain, and are still about
+twice as fast as scalar unrolled code for long loops. \flag{-O3} produced
+the same machine code as \flag{-O2} throughout.
+
+\section{Limitations and open questions}
+
+\begin{itemize}
+\item Measured on one processor and one architecture. AArch64 and RISC-V,
+  where the chain is already the default for some or all loops, were not
+  measured.
+\item The profile-guided choice was measured on one small program. Its
+  thresholds are first guesses. The cost of the instrumentation was not
+  measured.
+\item The histogram resolves trip counts only up to 31. A loop that
+  alternates between 40 and 50 looks like a single value.
+\item Only innermost, single-latch loops are counted; sample-based and
+  context-sensitive profiles are not covered.
+\item The Clang options do not reach link-time optimization and have no
+  per-loop form other than the profile.
+\item The table layout recomputes the dominator tree and leaves dead
+  instructions for later passes.
+\item Whether the second rule (binary for a fixed count) is worth its
+  code size is open: in the one program measured the split remainder was
+  chosen and never ran.
+\item A loop that is not unrolled at run time at all is unaffected by any
+  of this. Whether such loops should be, given a histogram, was not
+  examined.
+\end{itemize}
+
+\section{Summary}
+
+\begin{center}
+\begin{tabular}{@{}p{46mm}p{98mm}@{}}
+\toprule
+Piece & Verdict \\
+\midrule
+Binary remainder & Correct; a loss for varying trip counts; a small gain
+  for fixed ones \\
+Table remainder & Correct; equal to the chain at best \\
+Least trip count & Correct; helps short varying loops, hurts short fixed
+  ones \\
+Trip-count histograms & Work end to end; make the previous choice per
+  loop; gain in time not yet established \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The work did not confirm the idea it began with. It did locate where the
+cost is, show how to avoid adding to it, and provide the information the
+compiler needs to tell where that applies.
+
+\end{document}
