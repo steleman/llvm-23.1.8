@@ -66,7 +66,9 @@ def TileScale_Dialect : Dialect {
         : tensor<128x128xf32>, tensor<128x4xf32> -> tensor<128x4xf32>
     ```
 
-    Bufferization turns the second form into the first.
+    Bufferization turns the second form into the first. On tensors of
+    constants the operations fold: a matrix of constant weights is
+    quantized when the program is compiled.
 
     A tile is given as `tile [rows, cols]`. An extent of 0 stands for the
     whole dimension: `tile [1, 32]` is blocks of 32 along the rows,
@@ -83,7 +85,10 @@ def TileScale_Dialect : Dialect {
   }];
 
   let useDefaultAttributePrinterParser = 1;
-  let dependentDialects = ["::mlir::memref::MemRefDialect"];
+  let hasConstantMaterializer = 1;
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect", "::mlir::memref::MemRefDialect"
+  ];
 }
 
 //===----------------------------------------------------------------------===//
@@ -126,6 +131,7 @@ class TileScale_Op<string mnemonic, int dst, list<Trait> traits = []> :
     Op<TileScale_Dialect, mnemonic,
        !listconcat(traits, [DestinationStyleOpInterface])> {
   let results = (outs Variadic<AnyRankedTensor>:$result);
+  let hasFolder = 1;
   code extraDecls = "";
   let extraClassDeclaration = extraDecls # [{
     /// The destination: written in the memref form, the shape and the

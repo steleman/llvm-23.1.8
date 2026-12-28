@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/TileScale/IR/TileScale.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -32,6 +33,12 @@ void TileScaleDialect::initialize() {
 #define GET_OP_LIST
 #include "mlir/Dialect/TileScale/IR/TileScaleOps.cpp.inc"
       >();
+}
+
+Operation *TileScaleDialect::materializeConstant(OpBuilder &builder,
+                                                 Attribute value, Type type,
+                                                 Location loc) {
+  return arith::ConstantOp::materialize(builder, value, type, loc);
 }
 
 ElementLayout tilescale::getElementLayout(ElementFormat format) {
