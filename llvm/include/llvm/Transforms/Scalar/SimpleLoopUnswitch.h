@@ -69,10 +69,14 @@ class SimpleLoopUnswitchPass
     : public OptionalPassInfoMixin<SimpleLoopUnswitchPass> {
   bool NonTrivial;
   bool Trivial;
+  /// Only loops that loop unfolding has peeled iterations from (see
+  /// LoopPeel.h) are looked at.
+  bool OnlyUnfolded;
 
 public:
-  SimpleLoopUnswitchPass(bool NonTrivial = false, bool Trivial = true)
-      : NonTrivial(NonTrivial), Trivial(Trivial) {}
+  SimpleLoopUnswitchPass(bool NonTrivial = false, bool Trivial = true,
+                         bool OnlyUnfolded = false)
+      : NonTrivial(NonTrivial), Trivial(Trivial), OnlyUnfolded(OnlyUnfolded) {}
 
   LLVM_ABI PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM,
                                  LoopStandardAnalysisResults &AR,

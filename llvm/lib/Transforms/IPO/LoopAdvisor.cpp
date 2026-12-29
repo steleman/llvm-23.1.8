@@ -53,6 +53,7 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/ArrayRemapping.h"
+#include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopTripCountHistogram.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
@@ -125,6 +126,9 @@ struct LoopFacts {
   bool MaskedStoreLegal = false;
   /// With a profile: the instructions that the loop executed.
   std::optional<uint64_t> Executed;
+  /// The iterations to peel for the variables that the loop carries, as
+  /// loop unfolding finds them and as peeling does by default.
+  unsigned Unfold = 0, PeelByDefault = 0;
 };
 
 class Advisor {
@@ -216,6 +220,8 @@ void Advisor::facts(Loop *L, Function &F, unsigned Number, LoopFacts &LF) {
     LF.TripsFromProfile = true;
   }
   LF.HasHistogram = looptripprofile::getHistogram(L, LF.Histogram);
+  LF.Unfold = iterationsToDeterminedPhis(*L, 7, /*Unfold=*/true);
+  LF.PeelByDefault = iterationsToDeterminedPhis(*L, 7, /*Unfold=*/false);
   const SCEV *BTC = SE.getBackedgeTakenCount(L);
   LF.BackedgeTaken = isa<SCEVCouldNotCompute>(BTC) ? nullptr : BTC;
 
@@ -644,6 +650,41 @@ void Advisor::reportLoops() {
         printLoop(LF);
       }
     }
+  }
+
+  // Variables that are irregular in the first iterations only.
+  for (unsigned I = 0; I < Loops.size(); ++I) {
+    const LoopFacts &LF = Loops[I];
+    if (LF.Unfold <= LF.PeelByDefault)
+      continue;
+    std::string Cold;
+    Verdict V = cold({I}, Cold)          ? NotWorth
+                : LF.Streams.empty() || LF.Calls ? CannotTell
+                                                 : WorthTrying;
+    if (V == NotWorth && !AdvisorAll)
+      continue;
+    ++Advice;
+    OS << "\nLoop unfolding: " << verdictName(V) << "\n";
+    OS << "  After " << LF.Unfold << " iteration"
+       << (LF.Unfold == 1 ? "" : "s")
+       << " the variables that the loop carries are invariant or linear in "
+          "its counter";
+    OS << ".\n";
+    if (LF.PeelByDefault)
+      OS << "  Without the option " << LF.PeelByDefault << " iteration"
+         << (LF.PeelByDefault == 1 ? " is" : "s are")
+         << " peeled, for the variables that become invariant.\n";
+    if (V == NotWorth)
+      OS << "  But " << Cold << ".\n";
+    else if (V == WorthTrying)
+      OS << "  The loop walks memory in steps and calls nothing: with those "
+            "iterations done ahead of it, it may be vectorized.\n";
+    else
+      OS << "  Whether the loop that remains is any faster is not known.\n";
+    if (V != NotWorth)
+      OS << "  Option: -floop-unfolding. It makes the code larger by the "
+            "peeled iterations.\n";
+    printLoop(LF);
   }
 
   // Stores under a condition that keep loops from being vectorized.

@@ -144,6 +144,7 @@
 #include "llvm/Transforms/Scalar/TailRecursionElimination.h"
 #include "llvm/Transforms/Scalar/UnconditionalStores.h"
 #include "llvm/Transforms/Scalar/WarnMissedTransforms.h"
+#include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/AddDiscriminators.h"
 #include "llvm/Transforms/Utils/AssignGUID.h"
@@ -810,6 +811,18 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
   // *All* loop passes must preserve it, in order to be able to use it.
   FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM2),
                                               /*UseMemorySSA=*/false));
+
+  // With loop unfolding the peeling above can leave a test in the loop that
+  // no longer changes. It is taken out of the loop, so that what was done
+  // only when it holds does not stand in the way of the rest.
+  if (loopUnfoldingEnabled()) {
+    LoopPassManager UnfoldLPM;
+    UnfoldLPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial=*/true,
+                                             /*Trivial=*/true,
+                                             /*OnlyUnfolded=*/true));
+    FPM.addPass(createFunctionToLoopPassAdaptor(std::move(UnfoldLPM),
+                                                /*UseMemorySSA=*/false));
+  }
 
   // Delete small array after loop unroll.
   FPM.addPass(SROAPass(SROAOptions::ModifyCFG));

@@ -21,6 +21,21 @@ namespace llvm {
 
 LLVM_ABI bool canPeel(const Loop *L);
 
+/// The attribute of a loop from which loop unfolding has peeled iterations
+/// that made some of its variables invariant.
+inline constexpr const char *LoopUnfoldedAttribute = "llvm.loop.unfolded";
+
+/// Whether loop unfolding (-loop-unfolding) is on: see LoopPeel.cpp.
+LLVM_ABI bool loopUnfoldingEnabled();
+
+/// The number of iterations of \p L after which the variables that it
+/// carries are invariant or linear in its counter, up to \p MaxIterations;
+/// 0 if none becomes so, or if the loop cannot be peeled. With \p Unfold as
+/// loop unfolding finds it, without it as peeling finds it by default.
+LLVM_ABI unsigned iterationsToDeterminedPhis(const Loop &L,
+                                             unsigned MaxIterations,
+                                             bool Unfold);
+
 /// Returns true if the last iteration of \p L can be peeled off. It makes sure
 /// the loop exit condition can be adjusted when peeling and that the loop
 /// executes at least 2 iterations.

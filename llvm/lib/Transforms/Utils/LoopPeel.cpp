@@ -88,6 +88,21 @@ static cl::opt<bool> EnablePeelingForIV(
     "enable-peeling-for-iv", cl::init(false), cl::Hidden,
     cl::desc("Enable peeling to convert Phi nodes into IVs"));
 
+// Loop unfolding, after L. Song, K. Kavi and R. Cytron, "An Unfolding-Based
+// Loop Optimization Technique" (SCOPES 2003): peel the iterations after
+// which the variables that a loop carries are invariant or linear in its
+// counter. Most of it is the analysis of the phi nodes below. This option
+// turns on the part of it that is off by default (phi nodes that become
+// inductions), adds variables that are assigned on one side of a test that
+// becomes invariant, and removes from the remaining loop the phi nodes that
+// the peeled iterations have made invariant.
+static cl::opt<bool> EnableLoopUnfolding(
+    "loop-unfolding", cl::init(false), cl::Hidden,
+    cl::desc("Peel the iterations after which the variables that a loop "
+             "carries are invariant or linear in its counter"));
+
+bool llvm::loopUnfoldingEnabled() { return EnableLoopUnfolding; }
+
 static const char *PeeledCountMetaData = "llvm.loop.peeled.count";
 
 extern cl::opt<bool> ProfcheckDisableMetadataFixes;
@@ -196,11 +211,17 @@ namespace {
 // respecting the maximum specified.
 class PhiAnalyzer {
 public:
-  PhiAnalyzer(const Loop &L, unsigned MaxIterations, bool PeelForIV);
+  PhiAnalyzer(const Loop &L, unsigned MaxIterations, bool PeelForIV,
+              bool Unfold = false);
 
   // Calculate the sufficient minimum number of iterations of the loop to peel
   // such that phi instructions become determined (subject to allowable limits)
   std::optional<unsigned> calculateIterationsToPeel();
+
+  // The phi nodes of the header that are invariant once \p Peeled iterations
+  // have been executed.
+  void collectInvariantPhis(unsigned Peeled,
+                            SmallVectorImpl<PHINode *> &Phis);
 
 protected:
   enum class PeelCounterType {
@@ -226,8 +247,14 @@ protected:
   }
 
   // Calculate the number of iterations after which the given value becomes an
-  // invariant or an induction.
-  PeelCounter calculate(const Value &);
+  // invariant or an induction. \p Self is the phi node of the header whose
+  // value from the latch is being followed, through selections only.
+  PeelCounter calculate(const Value &, const PHINode *Self = nullptr);
+
+  // The same for a value that is one of \p Values, selected by \p Cond.
+  PeelCounter calculateSelection(const Value &Cond,
+                                 ArrayRef<const Value *> Values,
+                                 const PHINode *Self);
 
   // Auxiliary function to calculate the number of iterations for a comparison
   // instruction or a binary operator.
@@ -242,14 +269,17 @@ protected:
   const Loop &L;
   const unsigned MaxIterations;
   const bool PeelForIV;
+  const bool Unfold;
 
   // Map of Values to number of iterations to invariance or induction
   SmallDenseMap<const Value *, PeelCounter> IterationsToInvarianceOrInduction;
 };
 
-PhiAnalyzer::PhiAnalyzer(const Loop &L, unsigned MaxIterations, bool PeelForIV)
-    : L(L), MaxIterations(MaxIterations), PeelForIV(PeelForIV) {
-  assert(canPeel(&L) && "loop is not suitable for peeling");
+PhiAnalyzer::PhiAnalyzer(const Loop &L, unsigned MaxIterations, bool PeelForIV,
+                         bool Unfold)
+    : L(L), MaxIterations(MaxIterations), PeelForIV(PeelForIV),
+      Unfold(Unfold) {
+  assert(L.getLoopLatch() && "loop has no single latch");
   assert(MaxIterations > 0 && "no peeling is allowed?");
 }
 
@@ -341,7 +371,64 @@ PhiAnalyzer::mergeTwoCounters(const Instruction &CmpOrBinaryOp,
 //           %y = phi(0, 5)
 //           %a = %y + 1
 //   G(%y) = Unknown otherwise (including phi not in header block)
-PhiAnalyzer::PeelCounter PhiAnalyzer::calculate(const Value &V) {
+//
+// With loop unfolding there is one more case: a value that is selected by a
+// test from several, by a select or by a phi node at the join of a
+// conditional.
+//   G(%s) = max(G(%c), G(%a), G(%b)) for %s = select %c, %a, %b, if %c
+//           becomes invariant
+// If one of the values is the phi node %x of the header itself, as in
+//   %x = phi [ ..., %preheader ], [ %s, %latch ]
+//   %s = select %c, %x, %d
+// the selection either keeps %x as it is or gives it %d, and the same every
+// time once %c is invariant: %x is then invariant one iteration later,
+// whatever it was. So %x does not count among the values.
+PhiAnalyzer::PeelCounter
+PhiAnalyzer::calculateSelection(const Value &Cond,
+                                ArrayRef<const Value *> Values,
+                                const PHINode *Self) {
+  PeelCounter CondCounter = calculate(Cond);
+  if (CondCounter == Unknown ||
+      CondCounter->second != PeelCounterType::Invariant)
+    return Unknown;
+  unsigned Val = CondCounter->first;
+  PeelCounterType Ty = PeelCounterType::Invariant;
+  for (const Value *V : Values) {
+    if (V == Self)
+      continue;
+    PeelCounter Counter = calculate(*V, Self);
+    if (Counter == Unknown)
+      return Unknown;
+    Val = std::max(Val, Counter->first);
+    if (Counter->second == PeelCounterType::Induction)
+      Ty = PeelCounterType::Induction;
+  }
+  return PeelCounter({Val, Ty});
+}
+
+/// The condition that selects the value of \p Phi, a phi node of two values
+/// at the join of a conditional, or null.
+static const Value *conditionOfJoin(const PHINode &Phi) {
+  if (Phi.getNumIncomingValues() != 2)
+    return nullptr;
+  const BasicBlock *A = Phi.getIncomingBlock(0);
+  const BasicBlock *B = Phi.getIncomingBlock(1);
+  const BasicBlock *Test = nullptr;
+  if (A->getSinglePredecessor() == B)
+    Test = B;
+  else if (B->getSinglePredecessor() == A)
+    Test = A;
+  else if (A->getSinglePredecessor() &&
+           A->getSinglePredecessor() == B->getSinglePredecessor())
+    Test = A->getSinglePredecessor();
+  if (!Test)
+    return nullptr;
+  auto *Br = dyn_cast<CondBrInst>(Test->getTerminator());
+  return Br ? Br->getCondition() : nullptr;
+}
+
+PhiAnalyzer::PeelCounter PhiAnalyzer::calculate(const Value &V,
+                                                const PHINode *Self) {
   // If we already know the answer, take it from the map.
   // Otherwise, place Unknown to map to avoid infinite recursion. Such
   // cycles can never stop on an invariant.
@@ -356,6 +443,14 @@ PhiAnalyzer::PeelCounter PhiAnalyzer::calculate(const Value &V) {
                 makeZero(PeelCounterType::Invariant));
   if (const PHINode *Phi = dyn_cast<PHINode>(&V)) {
     if (Phi->getParent() != L.getHeader()) {
+      // The join of a conditional in the loop.
+      if (Unfold && L.isInnermost())
+        if (const Value *Cond = conditionOfJoin(*Phi)) {
+          PeelCounter Counter = calculateSelection(
+              *Cond, {Phi->getIncomingValue(0), Phi->getIncomingValue(1)},
+              Self);
+          return (IterationsToInvarianceOrInduction[&V] = Counter);
+        }
       // Phi is not in header block so Unknown.
       assert(IterationsToInvarianceOrInduction[&V] == Unknown &&
              "unexpected value saved");
@@ -369,12 +464,19 @@ PhiAnalyzer::PeelCounter PhiAnalyzer::calculate(const Value &V) {
 
     // We need to analyze the input from the back edge and add 1.
     Value *Input = Phi->getIncomingValueForBlock(L.getLoopLatch());
-    PeelCounter Iterations = calculate(*Input);
+    PeelCounter Iterations = calculate(*Input, Unfold ? Phi : nullptr);
     assert(IterationsToInvarianceOrInduction[Input] == Iterations &&
            "unexpected value saved");
     return (IterationsToInvarianceOrInduction[Phi] = addOne(Iterations));
   }
   if (const Instruction *I = dyn_cast<Instruction>(&V)) {
+    if (Unfold)
+      if (auto *Sel = dyn_cast<SelectInst>(I)) {
+        PeelCounter Counter = calculateSelection(
+            *Sel->getCondition(), {Sel->getTrueValue(), Sel->getFalseValue()},
+            Self);
+        return (IterationsToInvarianceOrInduction[I] = Counter);
+      }
     if (isa<CmpInst>(I) || I->isBinaryOp()) {
       // Binary instructions get the max of the operands.
       PeelCounter LHS = calculate(*I->getOperand(0));
@@ -415,7 +517,29 @@ std::optional<unsigned> PhiAnalyzer::calculateIterationsToPeel() {
   return Iterations ? std::optional<unsigned>(Iterations) : std::nullopt;
 }
 
+void PhiAnalyzer::collectInvariantPhis(unsigned Peeled,
+                                       SmallVectorImpl<PHINode *> &Phis) {
+  for (PHINode &PHI : L.getHeader()->phis()) {
+    PeelCounter Counter = calculate(PHI);
+    if (Counter != Unknown && Counter->second == PeelCounterType::Invariant &&
+        Counter->first <= Peeled)
+      Phis.push_back(&PHI);
+  }
+}
+
 } // unnamed namespace
+
+unsigned llvm::iterationsToDeterminedPhis(const Loop &L,
+                                          unsigned MaxIterations,
+                                          bool Unfold) {
+  // This is a question about the loop, not a decision to peel it: the loop
+  // need not be in the form that peeling wants.
+  if (!MaxIterations || !L.getLoopLatch())
+    return 0;
+  return PhiAnalyzer(L, MaxIterations, Unfold || EnablePeelingForIV, Unfold)
+      .calculateIterationsToPeel()
+      .value_or(0);
+}
 
 // Try to find any invariant memory reads that will become dereferenceable in
 // the remainder loop after peeling. The load must also be used (transitively)
@@ -809,9 +933,15 @@ void llvm::computePeelCount(Loop *L, unsigned LoopSize,
   // iterations after which every Phi is guaranteed to become an invariant or an
   // induction, and try to peel the maximum number of iterations among these
   // values, thus turning all those Phis into invariants or inductions.
-  if (MaxPeelCount > DesiredPeelCount) {
+  // With loop unfolding a phi node that has become an induction stays a phi
+  // node, of the counter of one iteration before; it is not to be peeled for
+  // again.
+  if (MaxPeelCount > DesiredPeelCount &&
+      !(EnableLoopUnfolding && AlreadyPeeled)) {
     // Check how many iterations are useful for resolving Phis
-    auto NumPeels = PhiAnalyzer(*L, MaxPeelCount, EnablePeelingForIV)
+    auto NumPeels = PhiAnalyzer(*L, MaxPeelCount,
+                                EnablePeelingForIV || EnableLoopUnfolding,
+                                EnableLoopUnfolding)
                         .calculateIterationsToPeel();
     if (NumPeels)
       DesiredPeelCount = std::max(DesiredPeelCount, *NumPeels);
@@ -1426,6 +1556,7 @@ void llvm::peelLoop(Loop *L, unsigned PeelCount, bool PeelLast, LoopInfo *LI,
     setLoopEstimatedTripCount(L, EstimatedTripCountNew);
   }
 
+  Loop *Peeled = L;
   if (Loop *ParentLoop = L->getParentLoop())
     L = ParentLoop;
 
@@ -1440,6 +1571,44 @@ void llvm::peelLoop(Loop *L, unsigned PeelCount, bool PeelLast, LoopInfo *LI,
 
   // FIXME: Incrementally update loop-simplify
   simplifyLoop(L, &DT, LI, SE, AC, nullptr, PreserveLCSSA);
+
+  // A phi node of the header that is invariant after the iterations that were
+  // peeled has, in what remains of the loop, the value that it comes in
+  // with. For a chain of phi nodes later passes see that by themselves; for
+  // a variable assigned under a test that has become invariant they do not.
+  if (EnableLoopUnfolding && !PeelLast && canPeel(Peeled) &&
+      Peeled->getLoopLatch() && Peeled->getHeader()->hasNPredecessors(2)) {
+    SmallVector<PHINode *, 4> Invariant;
+    PhiAnalyzer(*Peeled, PeelCount, /*PeelForIV=*/true, /*Unfold=*/true)
+        .collectInvariantPhis(PeelCount, Invariant);
+    LLVM_DEBUG(dbgs() << "Loop unfolding: " << Invariant.size()
+                      << " phi node(s) are invariant after " << PeelCount
+                      << " iteration(s)\n");
+    // What tested them is now a test that does not change: unswitching looks
+    // at this loop again.
+    if (!Invariant.empty() &&
+        !getBooleanLoopAttribute(Peeled, LoopUnfoldedAttribute))
+      addStringMetadataToLoop(Peeled, LoopUnfoldedAttribute, 1);
+    for (PHINode *Phi : Invariant) {
+      Value *Entry = nullptr;
+      for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I)
+        if (Phi->getIncomingBlock(I) != Peeled->getLoopLatch())
+          Entry = Phi->getIncomingValue(I);
+      if (!Entry || Entry == Phi)
+        continue;
+      SE->forgetValue(Phi);
+      Phi->replaceAllUsesWith(Entry);
+      Phi->eraseFromParent();
+    }
+    // The tests that no longer change are computed ahead of the loop, where
+    // unswitching finds them.
+    if (!Invariant.empty() && Peeled->getLoopPreheader())
+      for (BasicBlock *BB : Peeled->blocks())
+        if (auto *Br = dyn_cast<CondBrInst>(BB->getTerminator())) {
+          bool Hoisted = false;
+          Peeled->makeLoopInvariant(Br->getCondition(), Hoisted);
+        }
+  }
 
   NumPeeled++;
   NumPeeledEnd += PeelLast;

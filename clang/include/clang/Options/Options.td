@@ -4779,6 +4779,27 @@ the option of GCC that permits the same.}]>;
 def fno_allow_store_data_races : Flag<["-"], "fno-allow-store-data-races">,
   Group<f_Group>, Visibility<[ClangOption]>,
   HelpText<"Do not introduce stores that the program did not make (default)">;
+def floop_unfolding : Flag<["-"], "floop-unfolding">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Peel the first iterations of a loop after which the variables "
+           "it carries are invariant or linear in its counter">,
+  DocBrief<[{Do the first iterations of a loop ahead of it, when the variables
+that the loop carries from one iteration to the next are irregular only at
+the start: a variable that is given a constant at the end of the body, one
+that takes the value of the loop counter or of another such variable, or one
+that is assigned on one side of a test that stops changing. For each the
+compiler computes after how many iterations it is invariant or a linear
+function of the counter, and peels that many, up to 7. The loop that remains
+has only its counter and can often be vectorized.
+
+Clang peels for variables that become invariant without this option. The
+option adds the variables that become linear in the counter and the ones
+assigned under a test, and removes from the remaining loop what the peeled
+iterations have made invariant. It makes code larger by the peeled
+iterations.}]>;
+def fno_loop_unfolding : Flag<["-"], "fno-loop-unfolding">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Peel only for the variables that become invariant (default)">;
 def flto_loop_advisor : Flag<["-"], "flto-loop-advisor">, Group<f_Group>,
   Visibility<[ClangOption]>,
   HelpText<"With -flto, report which loops array remapping, loop fusion, a "

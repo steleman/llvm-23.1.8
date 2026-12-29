@@ -1179,6 +1179,11 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
           Args.MakeArgString(Twine(PluginOptPrefix) +
                              "-lto-loop-fusion-unconditional-stores"));
   }
+  // Loops are peeled at link time too.
+  if (Args.hasFlag(options::OPT_floop_unfolding,
+                   options::OPT_fno_loop_unfolding, false))
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine(PluginOptPrefix) + "-loop-unfolding"));
   // The report on the loops of the program is of the whole program.
   if (Arg *A = Args.getLastArg(options::OPT_flto_loop_advisor,
                                options::OPT_flto_loop_advisor_EQ,

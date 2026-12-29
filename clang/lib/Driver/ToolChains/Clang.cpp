@@ -8059,6 +8059,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   handleVectorizeLoopsArgs(Args, CmdArgs);
   handleVectorizeSLPArgs(Args, CmdArgs);
+  // Loop unfolding is done by the loop peeling of LLVM.
+  if (Args.hasFlag(options::OPT_floop_unfolding,
+                   options::OPT_fno_loop_unfolding, false)) {
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-loop-unfolding");
+  }
   if (Args.hasFlag(options::OPT_flto_loop_fusion,
                    options::OPT_fno_lto_loop_fusion, false) &&
       !isFullLTO(Args))
