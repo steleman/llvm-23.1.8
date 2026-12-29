@@ -563,7 +563,7 @@ reasons that have nothing to do with the layout:
   assumption.
 \item The loop needs 19 run-time checks that the two grids do not
   overlap, and the vectorizer allows 15. The limit was settable only as
-  \flag{--param vect-max-version-for-alias-checks=}$n$. A sixth patch
+  \flag{-{}-param vect-max-version-for-alias-checks=}$n$. A sixth patch
   adds \flag{-fruntime-overlap-check=}$n$, an ordinary option that
   overrides the parameter; with a limit of 19 or more the loop is
   vectorized, with 18 or less it is not.

@@ -66,6 +66,12 @@ same option in GCC. It made the simulator libquantum twice as fast, level
 with the Intel compiler's build, and has been tried on that one program
 only.
 
+Section~\ref{sec:unfold} describes \emph{loop unfolding},
+\flag{-floop-unfolding} in Clang and in GCC: peeling the first iterations
+of a loop after which the variables it carries are invariant or linear in
+its counter. It has been run on the examples of the paper it comes from,
+and on no real program with a gain.
+
 \textbf{To reproduce the two large results}, 519.lbm\_r and libquantum,
 start with Section~\ref{sec:repro}: it has the numbers before and after,
 for x86-64 and AArch64, and the exact commands.
@@ -96,7 +102,7 @@ compiler does nothing different and says nothing, or only warns.
 
 \begin{itemize}
 \item \textbf{The compiler of the branch \texttt{loop-advisor}} for Clang
-  (it has all of the loop work), and GCC 16.2.1 with the six patches of
+  (it has all of the loop work), and GCC 16.2.1 with the patches of
   this work for GCC. A stock compiler rejects the options.
 \item \textbf{The option on every compilation and on the link.} It does
   its work at link time, and tells the compilations to leave loops for
@@ -1116,7 +1122,7 @@ Option & Why the loop needs it \\
 
 \flag{-fruntime-overlap-check=}$n$ is new with this work (the sixth patch
 of the GCC series). The limit could be set before only as
-\flag{--param vect-max-version-for-alias-checks=}$n$, which still works.
+\flag{-{}-param vect-max-version-for-alias-checks=}$n$, which still works.
 
 \begin{itemize}
 \item It lets the vectorizer make up to $n$ tests, when a loop is entered,
@@ -1604,6 +1610,165 @@ The tests:
 \item \path{clang/test/Driver/flto-loop-fusion.c}.
 \end{itemize}
 
+\section{Loop unfolding}
+\label{sec:unfold}
+
+\flag{-floop-unfolding}, in Clang and in GCC, does the first iterations of
+a loop ahead of it when the variables that the loop carries from one
+iteration to the next are irregular only at the start. It follows L.~Song,
+K.~Kavi and R.~Cytron, \emph{An Unfolding-Based Loop Optimization
+Technique} (SCOPES 2003).
+
+\subsection{What it does}
+
+\begin{lstlisting}
+for (i = 2; i < n; i++) {
+  a[i] = b[i] + b[j];
+  j = i - wrap;
+  wrap = 1;
+}
+\end{lstlisting}
+
+\texttt{wrap} is 1 from the second iteration on, and \texttt{j} is
+\texttt{i - 2} from the third. With two iterations done ahead of it, the
+loop has nothing but its counter, and the compiler can treat it as an
+ordinary loop over two arrays.
+
+For every variable that goes around the loop the compiler computes after
+how many iterations it is \emph{determined}: invariant, or a linear
+function of the counter.
+
+\begin{center}
+\begin{tabular}{@{}p{66mm}p{82mm}@{}}
+\toprule
+The variable gets, at the end of an iteration & It is determined \\
+\midrule
+a value from outside the loop, or the counter & after one iteration \\
+another such variable & one iteration after that one \\
+a value computed from such variables & when they all are; if one of them
+  is linear, only through additions, subtractions, conversions and
+  multiplications by something invariant \\
+a new value on one side of a test, and its old value on the other & one
+  iteration after the test is invariant and the new value determined \\
+a sum, a product, anything read from memory & never \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The loop is peeled as many times as the largest of these numbers. A
+variable that is never determined does not prevent peeling for the others.
+
+\subsection{Options}
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{16mm}p{70mm}@{}}
+\toprule
+Option & Of & Effect \\
+\midrule
+\flag{-floop-unfolding} & Clang, GCC & Turns it on. Off by default, at
+  every optimization level. \\
+\flag{-fno-loop-unfolding} & Clang, GCC & Cancels it. \\
+\flag{-loop-unfolding} & LLVM & What Clang passes, to the compilation and
+  with \flag{-flto} to the link. \\
+\flag{-unroll-peel-max-count=}$n$ & LLVM & The most iterations peeled; 7
+  by default. An existing option. \\
+\flag{-{}-param}\newline\flag{loop-unfold-max-iterations=}$n$ & GCC & The
+  most iterations peeled; 7 by default. \\
+\flag{-{}-param}\newline\flag{loop-unfold-max-insns=}$n$ & GCC & The most
+  instructions put in front of a loop; 400 by default. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}
+clang -O3 -march=native -floop-unfolding -c a.c
+gcc   -O3 -march=native -floop-unfolding -c a.c
+\end{lstlisting}
+
+It needs no link-time optimization and nothing on the link command.
+
+\textbf{In Clang} most of this was there. LLVM's loop peeling analyses the
+variables of a loop in this way, and peels by default for those that
+become invariant. The option adds three things: variables that become
+linear in the counter (LLVM has this, switched off); variables assigned on
+one side of a test; and, after peeling, the removal from the loop of what
+the peeled iterations have made invariant, with the tests that no longer
+change taken out of the loop.
+
+\textbf{In GCC} none of it was there. The option adds a pass,
+\texttt{unfold}, before partial redundancy elimination, which then finds
+what the peeled iterations have made invariant; loop unswitching and the
+vectorizer follow as usual. \flag{-fdump-tree-unfold-details} lists the
+variables of each loop with their numbers, and \flag{-fopt-info-loop} says
+which loops were unfolded.
+
+\subsection{What was measured}
+
+The four example loops of the paper and one more, a chain of three
+variables that each take the value of the next, with
+\flag{-O3 -march=native}. ``Peeled'' is the number of iterations.
+
+\begin{center}
+\begin{tabular}{@{}p{40mm}llll@{}}
+\toprule
+ & \multicolumn{2}{c}{Clang} & \multicolumn{2}{c}{GCC} \\
+Loop & Before & After & Before & After \\
+\midrule
+Fig.~3, \texttt{wrap = i} & 0, vectorized & 1, vectorized & 0, scalar &
+  1, vectorized \\
+Fig.~5, invariants in a \texttt{while} & 1 & 1 & 0 & 1, test taken out \\
+Fig.~6, the loop above & 1, scalar & 2, vectorized & 0, scalar &
+  2, scalar \\
+Fig.~9, six variables and a test & 2, scalar & 3, vectorized & 0, scalar &
+  3, vectorized \\
+Chain of three & 3, vectorized & 3, vectorized & 0, scalar &
+  3, vectorized \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The numbers of iterations are those that the paper gives for its
+examples. Fig.~5 is not a loop that can be vectorized. GCC does not
+vectorize the unfolded loop of Fig.~6, in which one array is read two
+elements behind where it is written; Clang does, two elements at a time. In every build
+the five loops compute what the unoptimized code computes, for trip
+counts from 0 to 41 and six sets of initial values.
+
+GCC's execution tests (\path{gcc.c-torture/execute}), compiled with
+\flag{-floop-unfolding} added at every optimization level: 24,642 passes, no failure, and 60 tests that do not apply to the machine, the same as without it.
+
+On the two programs of Section~\ref{sec:repro} the option changes
+nothing: 519.lbm\_r has no such loop, and libquantum executes the same
+number of instructions with it and without.
+
+\subsection{Guidance and limits}
+
+\begin{itemize}
+\item \textbf{No gain on a real program has been measured.} The examples
+  are the paper's own. The pattern exists in real code (a variable that
+  remembers the previous index, a value that is set once), but how often
+  a loop is vectorized because of it is not known. Ask the loop advisor
+  (Section~\ref{sec:advisor}), which lists the loops that the option
+  would change.
+\item \textbf{It makes code larger}, by the body of the loop for each
+  peeled iteration, and the peeled iterations are scalar code.
+\item \textbf{Peeling is always correct}, whatever the analysis says: a
+  wrong number costs size, not results. The removal of invariant
+  variables in Clang does depend on the analysis.
+\item Innermost loops only. In GCC, loops with one exit.
+\end{itemize}
+
+The tests, in LLVM:
+
+\begin{itemize}
+\item \path{llvm/test/Transforms/LoopUnroll/loop-unfolding.ll};
+\item \path{llvm/test/Transforms/LoopAdvisor/unfolding.ll};
+\item \path{clang/test/Driver/floop-unfolding.c}.
+\end{itemize}
+
+In GCC: \path{loop-unfold-1.c} and \path{loop-unfold-2.c} in
+\path{gcc.dg/tree-ssa/}, and \path{gcc.dg/vect/loop-unfold-vect-1.c}.
+
 \section{The loop advisor}
 \label{sec:advisor}
 
@@ -1615,8 +1780,8 @@ changes nothing.
 
 \subsection{What it reports}
 
-For array remapping, loop fusion, a least trip count for unrolled loops,
-and unconditional stores, it says whether the transformation can be
+For array remapping, loop fusion, loop unfolding, a least trip count for
+unrolled loops, and unconditional stores, it says whether the transformation can be
 applied and gives one of three verdicts, with the reason:
 
 \begin{center}
@@ -1654,6 +1819,9 @@ A least trip count & The loop has a histogram of its trip counts, at
   least half of its executions run fewer than 32 iterations, and no one
   count is half of those: the rule of the unroller
   (Section~\ref{sec:pgo}). \\
+Loop unfolding & \flag{-floop-unfolding} would peel more iterations than
+  are peeled without it, and the loop walks memory in steps and calls
+  nothing. ``Cannot tell'' for other loops. \\
 Unconditional stores & A loop stores under a condition to memory that
   every iteration loads, where the vectorizer cannot use a masked store.
   Always ``cannot tell'': it was a gain only where the loop was then
