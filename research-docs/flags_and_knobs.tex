@@ -1122,7 +1122,7 @@ are made unconditional with the second option.
 \subsection{In GCC: \flag{-flto-loop-fusion}}
 \label{sec:fusion-gcc}
 
-The same exists for GCC 16.2.1, as three commits on top of that release
+The same exists for GCC 16.2.1, as four commits on top of that release
 with the large code model patches and \flag{-fremap-arrays}. GCC had no
 loop fusion pass; one was written.
 
@@ -1135,6 +1135,9 @@ Option & Effect \\
   and loop fusion described below. Off by default and not enabled at any
   optimization level. \\
 \flag{-fno-lto-loop-fusion} & Cancels it. \\
+\flag{-fstore-loaded-memory} & Lets a loop store back what it loaded
+  where the program stored only under a condition. Off by default. See
+  the caution below. \\
 \flag{-fdump-ipa-flag-versioning} & Writes, for every function that tests
   flags, the version that was made or the statement that prevented one. \\
 \flag{-fdump-tree-lfuse-details} & Writes which loops were fused, and for
@@ -1179,26 +1182,44 @@ What the option does:
   iterations become one.
 \end{enumerate}
 
-\flag{-fallow-store-data-races} is an existing option of GCC. It was tried
-with fusion and made no difference on libquantum.
+\textbf{Caution: \flag{-fstore-loaded-memory}.} This new option changes
+what memory the program writes, in the same way as Clang's
+\flag{-fallow-store-data-races} above. Where the source says ``if a
+condition holds, store'', and every iteration of the loop loads that
+memory, the compiler may store always: the new value if the condition
+holds, the value it loaded if not. The result is wrong if another thread
+writes that memory at the same time, and the program faults if the memory
+can be read but not written. Unlike the Clang option it acts on every
+loop, not only on fused ones.
 
-libquantum, \texttt{shor 291 371}, \flag{-O3 -flto}, under a load average
-of about 30; the output is the same in every build:
+It exists because GCC's own \flag{-fallow-store-data-races} is not enough
+for this: GCC makes such a store unconditional only if it also knows that
+the memory can be written, which it does not for memory reached through a
+pointer. Without the new option the fused loops get a masked store, and
+GCC does not vectorize a masked store of data that is not contiguous.
+
+libquantum, \texttt{shor 291 371}, \flag{-O3 -flto}, under a lighter load
+than the Clang table above, so the seconds of the two tables are not to
+be compared; the output is the same in every build:
 
 \begin{center}
 \begin{tabular}{@{}p{70mm}rr@{}}
 \toprule
 Options & \flag{-march=corei7-avx} & \flag{-march=native} \\
 \midrule
-None                                 & 3.83 s & 4.09 s \\
-\flag{-flto-loop-fusion}             & 2.29 s & 2.04 s \\
+None                               & 2.96 s & 2.91 s \\
+\flag{-flto-loop-fusion}           & 2.01 s & 1.53 s \\
+with \flag{-fstore-loaded-memory}  & 2.21 s & 1.56 s \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-84 loops are fused. GCC does not vectorize the fused loops, so its gain is
-from fusion alone. The executable grows from 48 KB to 135 KB. It was run
-on this one program and on two tests, on x86-64 only.
+84 loops are fused. With \flag{-fstore-loaded-memory} the fused loops are
+vectorized and execute 43 percent fewer instructions with AVX2, but the
+program is no faster: it is bound by memory traffic, which fusion reduces
+and vectorization does not. For this program the option is not worth its
+risk. The executable grows from 48 KB to 135 KB. It was run on this one
+program and on three tests, on x86-64 only.
 
 \subsection{Guidance and limits}
 

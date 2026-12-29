@@ -54,9 +54,10 @@ made for, the prototype reaches 2.66 seconds: the loops are fused there
 too, but LLVM does not vectorize the result.
 
 The same was then done for GCC 16.2.1, which had no loop fusion pass:
-Section~\ref{sec:gcc}. There the run takes 2.04 seconds where it took
-4.09. GCC does not vectorize the fused loops, so it gains from fusion
-alone.
+Section~\ref{sec:gcc}. There too the run time is about halved. GCC
+vectorizes the fused loops only with a further new option,
+\flag{-fstore-loaded-memory}, and that does not make the program faster:
+the gain is from fusion.
 
 Both have been run on this one program. The options are also described in
 the companion document, \texttt{flags\_and\_knobs}.
@@ -581,11 +582,32 @@ addresses in step; here it is the whole of the dependence test.
 The pass runs before GCC's partial redundancy elimination, which then
 removes the repeated loads from the fused body.
 
+\subsection{Vectorizing the fused loops}
+
+GCC does not vectorize the fused loops as they are. Its if-conversion
+turns the store under a condition into a masked store, and GCC cannot
+vectorize a masked store of data that is not contiguous: the states are 8
+bytes in nodes of 16.
+
+\flag{-fallow-store-data-races}, which GCC already has, does not change
+this. GCC makes such a store unconditional only if it also knows that the
+memory can be written, and for memory that is reached through a pointer it
+does not know.
+
+A new option, \flag{-fstore-loaded-memory}, is the user's statement that
+memory which every iteration of a loop loads may be stored to. With it
+the if-conversion stores back what was loaded where the condition is
+false, and the loop is vectorized. It has the two risks of Section 4.7:
+another thread that writes the memory at the same time, and memory that
+can be read but not written. The meaning of GCC's existing option was left
+as it is.
+
 \subsection{What was measured in GCC}
 
 \texttt{shor 291 371}, GCC 16.2.1, \flag{-O3 -flto}, and with the option
-also \flag{-flto-partition=one}; the same machine, under a load average of
-about 30. The output is the same in every build.
+also \flag{-flto-partition=one}; the same machine. The load was lighter
+than for the table of Section 7, so the two tables are not to be compared
+in their seconds. The output is the same in every build.
 
 \begin{center}
 \begin{tabular}{@{}p{66mm}rrrr@{}}
@@ -594,9 +616,9 @@ about 30. The output is the same in every build.
    \multicolumn{2}{c}{\flag{-march=native}} \\
 Options & Seconds & Instr. & Seconds & Instr. \\
 \midrule
-None                                 & 3.83 & 4.96 & 4.09 & 3.98 \\
-\flag{-flto-loop-fusion}             & 2.29 & 3.43 & 2.04 & 2.29 \\
-with \flag{-fallow-store-data-races} & 2.44 & 3.43 & 2.07 & 2.29 \\
+None                               & 2.96 & 4.96 & 2.91 & 3.98 \\
+\flag{-flto-loop-fusion}           & 2.01 & 3.43 & 1.53 & 2.29 \\
+with \flag{-fstore-loaded-memory}  & 2.21 & 2.69 & 1.56 & 1.31 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -604,20 +626,21 @@ with \flag{-fallow-store-data-races} & 2.44 & 3.43 & 2.07 & 2.29 \\
 Instructions are in units of $10^{10}$.
 
 \begin{itemize}
-\item 84 loops are fused.
-\item GCC does not vectorize the fused loops, on either target: its gain
-  is from fusion alone. That puts it ahead of Clang on the older target
-  (2.29 against 2.60 seconds) and behind it with AVX2 (2.04 against 1.88).
-  Why GCC leaves them scalar has not been looked into yet.
-\item \flag{-fallow-store-data-races}, which GCC already has, makes no
-  difference here.
+\item 84 loops are fused, and the run time is about halved on a processor
+  with AVX2.
+\item With \flag{-fstore-loaded-memory} the fused loops are vectorized and
+  the instruction count falls by a further 43 percent with AVX2. The run
+  time does not improve, and for the older target it is slightly worse.
+  The program is bound by memory traffic: fusion removes walks over the
+  register, and vectorization does not. In GCC, fusion is the whole gain
+  on this program.
 \item The executable grows from 48 KB to 135 KB.
 \end{itemize}
 
 \subsection{Tests and state}
 
-Two tests, each of which runs its program and checks what the pass said.
-Both pass in GCC's test harness.
+Three tests, each of which runs its program and checks what the compiler
+said. All pass in GCC's test harness.
 
 \begin{itemize}
 \item \path{gcc.dg/ipa/flag-versioning-1.c}: a function that gets a
@@ -626,12 +649,15 @@ Both pass in GCC's test harness.
   and three pairs that must stay apart: one that depends on a later
   iteration, one whose first loop computes a value used afterwards, and
   one with different trip counts.
+\item \path{gcc.dg/vect/store-loaded-memory-1.c}: a store under a
+  condition in data that is not contiguous, vectorized only with
+  \flag{-fstore-loaded-memory}.
 \end{itemize}
 
 The rest of GCC's test suite has not been run with these changes. The
 change to the function summary alters what GCC writes into object files
 for link-time optimization: objects made by this compiler and by an
-unchanged GCC 16.2.1 must not be mixed in one link. The work is three
+unchanged GCC 16.2.1 must not be mixed in one link. The work is four
 commits on top of GCC 16.2.1 with the large code model patches and
 \flag{-fremap-arrays}, kept as patches; it is not in a public repository
 yet.
@@ -655,9 +681,8 @@ yet.
   whatever it may. Fusing loops that each fit in the cache and together
   do not would cost time.
 \item \textbf{x86-64 only.} Nothing was run on AArch64 or RISC-V.
-\item \textbf{GCC} leaves the fused loops scalar, needs the program in
-  one link-time partition, and its test suite has not been run with the
-  changes.
+\item \textbf{GCC} needs the program in one link-time partition, and
+  its test suite has not been run with the changes.
 \item \textbf{The times are provisional.}
 \end{itemize}
 
@@ -673,9 +698,9 @@ current processor, with unchanged output, on the one program it was tried
 on.
 
 GCC, given a fusion pass and the same flag versioning, gets the gain of
-fusion as well, without the vectorization.
+fusion as well.
 
 The LLVM work is on the branch \texttt{loop-fusion-lto}, in four commits,
-each also kept as a patch. The GCC work is three commits kept as patches.
+each also kept as a patch. The GCC work is four commits kept as patches.
 
 \end{document}
