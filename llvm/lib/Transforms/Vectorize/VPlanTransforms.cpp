@@ -5342,6 +5342,39 @@ findRecipeWithMinAlign(ArrayRef<VPReplicateRecipe *> Group) {
   });
 }
 
+static std::optional<int64_t> getConstantStride(VPValue *Addr, Type *AccessTy,
+                                                PredicatedScalarEvolution &PSE,
+                                                const Loop *L);
+
+// A load or a store that was made unconditional below was planned as one
+// operation for each element, because it was conditional. Where its
+// addresses follow one another it is one wide load or store, as it would
+// have been planned had the source not had the condition. Without this,
+// a loop that stores to the same places on both sides of a test is not
+// vectorized on a target without masked stores.
+static cl::opt<bool> WidenMergedMemOps(
+    "vplan-widen-merged-mem-ops", cl::init(true), cl::Hidden,
+    cl::desc("Make the loads and stores that are hoisted or sunk out of "
+             "complementary conditions wide where their addresses are "
+             "consecutive"));
+
+/// If the addresses of \p Ptr over the iterations follow one another, a
+/// pointer to load or store a whole vector at, placed before \p Before.
+static VPValue *consecutiveVectorPointer(VPlan &Plan, VPValue *Ptr,
+                                         Type *ScalarTy, VPRecipeBase *Before,
+                                         DebugLoc DL,
+                                         PredicatedScalarEvolution &PSE,
+                                         const Loop *L) {
+  if (!WidenMergedMemOps || getConstantStride(Ptr, ScalarTy, PSE, L) != 1)
+    return nullptr;
+  Type *StrideTy = Plan.getDataLayout().getIndexType(Ptr->getScalarType());
+  auto *VectorPtr = new VPVectorPointerRecipe(
+      Ptr, ScalarTy, Plan.getConstantInt(StrideTy, 1),
+      vputils::getGEPFlagsForPtr(Ptr), DL);
+  VectorPtr->insertBefore(Before);
+  return VectorPtr;
+}
+
 void VPlanTransforms::hoistPredicatedLoads(VPlan &Plan,
                                            PredicatedScalarEvolution &PSE,
                                            const Loop *L) {
@@ -5376,10 +5409,25 @@ void VPlanTransforms::hoistPredicatedLoads(VPlan &Plan,
            "all members in group must agree on IsSingleScalar");
 
     // Create an unpredicated version of the earliest load with common
-    // metadata.
-    auto *UnpredicatedLoad = new VPReplicateRecipe(
-        LoadWithMinAlign->getUnderlyingInstr(), {EarliestLoad->getOperand(0)},
-        IsSingleScalar, /*Mask=*/nullptr, *EarliestLoad, CommonMetadata);
+    // metadata: a wide load if the addresses are consecutive.
+    VPSingleDefRecipe *UnpredicatedLoad;
+    VPValue *VectorPtr =
+        IsSingleScalar
+            ? nullptr
+            : consecutiveVectorPointer(Plan, EarliestLoad->getOperand(0),
+                                       EarliestLoad->getScalarType(),
+                                       EarliestLoad,
+                                       EarliestLoad->getDebugLoc(), PSE, L);
+    if (VectorPtr)
+      UnpredicatedLoad = new VPWidenLoadRecipe(
+          *cast<LoadInst>(LoadWithMinAlign->getUnderlyingInstr()), VectorPtr,
+          /*Mask=*/nullptr, /*Consecutive=*/true, CommonMetadata,
+          EarliestLoad->getDebugLoc());
+    else
+      UnpredicatedLoad = new VPReplicateRecipe(
+          LoadWithMinAlign->getUnderlyingInstr(),
+          {EarliestLoad->getOperand(0)}, IsSingleScalar, /*Mask=*/nullptr,
+          *EarliestLoad, CommonMetadata);
 
     UnpredicatedLoad->insertBefore(EarliestLoad);
 
@@ -5414,6 +5462,7 @@ void VPlanTransforms::sinkPredicatedStores(VPlan &Plan,
   if (Groups.empty())
     return;
 
+  SmallVector<VPReplicateRecipe *, 8> Unpredicated;
   for (auto &Group : Groups) {
     if (!canSinkStoreWithNoAliasCheck(Group, PSE, *L))
       continue;
@@ -5451,10 +5500,30 @@ void VPlanTransforms::sinkPredicatedStores(VPlan &Plan,
         {SelectedValue, LastStore->getOperand(1)}, IsSingleScalar,
         /*Mask=*/nullptr, *LastStore, CommonMetadata);
     UnpredicatedStore->insertBefore(*InsertBB, LastStore->getIterator());
+    if (!IsSingleScalar)
+      Unpredicated.push_back(UnpredicatedStore);
 
     // Remove all predicated stores from the group.
     for (VPReplicateRecipe *Store : Group)
       Store->eraseFromParent();
+  }
+
+  // The stores that are now unconditional become wide stores where their
+  // addresses are consecutive. This is done when all groups have been
+  // looked at: the checks above know the stores of other groups as
+  // replicating recipes.
+  for (VPReplicateRecipe *Store : Unpredicated) {
+    VPValue *VectorPtr = consecutiveVectorPointer(
+        Plan, Store->getOperand(1), Store->getOperand(0)->getScalarType(),
+        Store, Store->getDebugLoc(), PSE, L);
+    if (!VectorPtr)
+      continue;
+    auto *Wide = new VPWidenStoreRecipe(
+        *cast<StoreInst>(Store->getUnderlyingInstr()), VectorPtr,
+        Store->getOperand(0), /*Mask=*/nullptr, /*Consecutive=*/true, *Store,
+        Store->getDebugLoc());
+    Wide->insertBefore(Store);
+    Store->eraseFromParent();
   }
 }
 
