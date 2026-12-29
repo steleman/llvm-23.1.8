@@ -7310,6 +7310,49 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   else
     Args.AddLastArg(CmdArgs, options::OPT_funroll_loops,
                     options::OPT_fno_unroll_loops);
+
+  // The remainder of loops that are unrolled at run time.  These are
+  // options of LLVM's loop unroller, which this compilation runs.
+  if (Arg *A = Args.getLastArg(options::OPT_funroll_remainder,
+                               options::OPT_funroll_remainder_EQ,
+                               options::OPT_fno_unroll_remainder)) {
+    auto AddLLVM = [&](const char *Option) {
+      CmdArgs.push_back("-mllvm");
+      CmdArgs.push_back(Option);
+    };
+    if (A->getOption().matches(options::OPT_fno_unroll_remainder)) {
+      AddLLVM("-unroll-remainder=false");
+    } else {
+      StringRef Style =
+          A->getOption().matches(options::OPT_funroll_remainder_EQ)
+              ? A->getValue()
+              : "chain";
+      if (Style != "chain" && Style != "binary" && Style != "table") {
+        D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << Style;
+      } else {
+        AddLLVM("-unroll-remainder");
+        if (Style == "binary")
+          AddLLVM("-unroll-remainder-binary");
+        else if (Style == "table")
+          AddLLVM("-unroll-remainder-table");
+      }
+    }
+  }
+  if (Args.hasArg(options::OPT_fprofile_loop_trip_histogram)) {
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-pgo-loop-trip-histogram");
+  }
+  if (Arg *A = Args.getLastArg(options::OPT_funroll_runtime_min_trip_EQ)) {
+    unsigned MinTrip;
+    if (StringRef(A->getValue()).getAsInteger(10, MinTrip)) {
+      D.Diag(diag::err_drv_invalid_value)
+          << A->getAsString(Args) << A->getValue();
+    } else {
+      CmdArgs.push_back("-mllvm");
+      CmdArgs.push_back(Args.MakeArgString("-unroll-runtime-min-trip=" +
+                                           Twine(MinTrip)));
+    }
+  }
   Args.AddLastArg(CmdArgs, options::OPT_floop_interchange,
                   options::OPT_fno_loop_interchange);
   Args.addOptInFlag(CmdArgs, options::OPT_fexperimental_loop_fusion,

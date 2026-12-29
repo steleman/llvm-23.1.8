@@ -85,6 +85,7 @@
 #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
 #include "llvm/Transforms/Instrumentation/MemProfInstrumentation.h"
 #include "llvm/Transforms/Instrumentation/MemProfUse.h"
+#include "llvm/Transforms/Instrumentation/LoopTripCountProfile.h"
 #include "llvm/Transforms/Instrumentation/PGOCtxProfFlattening.h"
 #include "llvm/Transforms/Instrumentation/PGOCtxProfLowering.h"
 #include "llvm/Transforms/Instrumentation/PGOForceFunctionAttrs.h"
@@ -334,6 +335,13 @@ static cl::opt<bool> EnableArrayRemapping(
     "array-remapping", cl::init(false), cl::Hidden,
     cl::desc("In link-time optimization, lay out heap arrays that are used "
              "as arrays of records as records of arrays"));
+
+static cl::opt<bool> PGOLoopTripHistogram(
+    "pgo-loop-trip-histogram", cl::init(false), cl::Hidden,
+    cl::desc("With an instrumentation profile, also record a histogram of "
+             "the trip counts of innermost loops, and use it.  Must be "
+             "given to the build that makes the profile and to the one "
+             "that uses it"));
 
 static cl::opt<bool> EnableSampledInstr(
     "enable-sampled-instrumentation", cl::init(false), cl::Hidden,
@@ -926,10 +934,22 @@ void PassBuilder::addPGOInstrPasses(ModulePassManager &MPM,
                                     std::string ProfileRemappingFile) {
   assert(Level != OptimizationLevel::O0 && "Not expecting O0 here!");
 
+  // Histograms of loop trip counts come out of the edge counters: the
+  // switches that are counted go in here, in the build that makes the
+  // profile and in the one that uses it alike.
+  const bool TripHistograms = PGOLoopTripHistogram && !IsCS;
+  if (TripHistograms)
+    MPM.addPass(
+        createModuleToFunctionPassAdaptor(LoopTripCountProfileInsertPass()));
+
   if (!RunProfileGen) {
     assert(!ProfileFile.empty() && "Profile use expecting a profile file!");
     MPM.addPass(
         PGOInstrumentationUse(ProfileFile, ProfileRemappingFile, IsCS, FS));
+    // The counts are on the switches now; make histograms of them.
+    if (TripHistograms)
+      MPM.addPass(createModuleToFunctionPassAdaptor(
+          LoopTripCountProfileCollectPass()));
     // Cache ProfileSummaryAnalysis once to avoid the potential need to insert
     // RequireAnalysisPass for PSI before subsequent non-module passes.
     MPM.addPass(RequireAnalysisPass<ProfileSummaryAnalysis, Module>());

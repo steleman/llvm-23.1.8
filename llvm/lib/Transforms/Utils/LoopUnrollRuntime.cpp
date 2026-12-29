@@ -28,6 +28,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ProfDataUtils.h"
@@ -37,6 +38,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopTripCountHistogram.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 #include "llvm/Transforms/Utils/UnrollLoop.h"
@@ -52,6 +54,36 @@ static cl::opt<bool> UnrollRuntimeMultiExit(
     "unroll-runtime-multi-exit", cl::init(false), cl::Hidden,
     cl::desc("Allow runtime unrolling for loops with multiple exits, when "
              "epilog is generated"));
+static cl::opt<bool> UnrollRemainderBinary(
+    "unroll-remainder-binary", cl::init(false), cl::Hidden,
+    cl::desc("When the remainder of a runtime unrolled loop is unrolled and "
+             "the unroll count is a power of two, split the remainder by the "
+             "bits of its trip count: blocks of count/2, count/4, ... 1 "
+             "iterations, each behind one test, in place of count-1 "
+             "iterations with a test after each"));
+
+static cl::opt<unsigned> UnrollRuntimeMinTrip(
+    "unroll-runtime-min-trip", cl::init(0), cl::Hidden,
+    cl::desc("Run the unrolled copy of a runtime unrolled loop only if the "
+             "loop has at least this many iterations; with fewer, the loop "
+             "as it was runs all of them.  Without it, or with a value that "
+             "is not above the unroll count, the unrolled copy runs whenever "
+             "there are as many iterations as the unroll count."));
+
+static cl::opt<bool> UnrollRuntimeUseTripHistogram(
+    "unroll-runtime-use-trip-histogram", cl::init(true), cl::Hidden,
+    cl::desc("For a loop that has a histogram of its trip counts from a "
+             "profile, choose from it a least trip count for the unrolled "
+             "copy, or how the remainder is laid out, unless the options "
+             "for those are given"));
+
+static cl::opt<bool> UnrollRemainderTable(
+    "unroll-remainder-table", cl::init(false), cl::Hidden,
+    cl::desc("When the remainder of a runtime unrolled loop is unrolled, "
+             "enter a row of count-1 iterations at the one from which as "
+             "many are left as the remainder has, with one switch, in place "
+             "of leaving the row with a test after each iteration"));
+
 static cl::opt<bool> UnrollRuntimeOtherExitPredictable(
     "unroll-runtime-other-exit-predictable", cl::init(false), cl::Hidden,
     cl::desc("Assume the non latch exit block to be predictable"));
@@ -259,7 +291,8 @@ static void ConnectEpilog(Loop *L, Value *ModVal, BasicBlock *NewExit,
                           ValueToValueMapTy &VMap, DominatorTree *DT,
                           LoopInfo *LI, bool PreserveLCSSA, ScalarEvolution &SE,
                           unsigned Count, AssumptionCache &AC,
-                          BranchProbability OriginalLoopProb) {
+                          BranchProbability OriginalLoopProb,
+                          bool RunsShortLoops) {
   BasicBlock *Latch = L->getLoopLatch();
   assert(Latch && "Loop must have a latch");
   BasicBlock *EpilogLatch = cast<BasicBlock>(VMap[Latch]);
@@ -390,7 +423,11 @@ static void ConnectEpilog(Loop *L, Value *ModVal, BasicBlock *NewExit,
     DT->changeImmediateDominator(Exit, NewDom);
   }
 
-  // In EpilogPreHeader, assume extra iters is non-zero.
+  // In EpilogPreHeader, assume extra iters is non-zero.  That does not hold
+  // if the epilog also runs loops that are too short for the unrolled loop:
+  // their number of iterations can be a multiple of the unroll count.
+  if (RunsShortLoops)
+    return;
   IRBuilder<> B2(EpilogPreHeader, EpilogPreHeader->getFirstNonPHIIt());
   Value *ModIsNotNull = B2.CreateIsNotNull(ModVal, "lcmp.mod");
   AssumeInst *AI = cast<AssumeInst>(B2.CreateAssumption(ModIsNotNull));
@@ -601,6 +638,232 @@ static bool canProfitablyRuntimeUnrollMultiExitLoop(
   // know of kinds of multiexit loops that would benefit from unrolling.
 }
 
+bool looptripprofile::getHistogram(const Loop *L,
+                                   SmallVectorImpl<uint64_t> &Counts) {
+  MDNode *MD = findOptionMDForLoop(L, MetadataName);
+  if (!MD || MD->getNumOperands() != NumBuckets + 1)
+    return false;
+  Counts.clear();
+  for (unsigned I = 1; I <= NumBuckets; ++I) {
+    auto *C = mdconst::dyn_extract<ConstantInt>(MD->getOperand(I));
+    if (!C)
+      return false;
+    Counts.push_back(C->getZExtValue());
+  }
+  return true;
+}
+
+/// What the histogram of the trip counts of a loop that is unrolled at run
+/// time by Count says about how to run its short trips.
+///
+/// Runtime unrolling gives the loop a second way out, that of the unrolled
+/// copy, next to that of the remainder.  If the loop mostly runs for few
+/// iterations and their number varies, both are mispredicted where the loop
+/// as it was mispredicts once: such loops do better with a least trip count
+/// for the unrolled copy.  If the loop nearly always runs the same small
+/// number of iterations, nothing is mispredicted, and a remainder that is
+/// split by the bits of its trip count runs the fewest instructions.
+/// Anything else is left as it is.
+static void chooseFromTripHistogram(const Loop *L, unsigned Count,
+                                    unsigned &MinTrip, bool &SplitByBits) {
+  using namespace looptripprofile;
+  SmallVector<uint64_t, NumBuckets> H;
+  if (!getHistogram(L, H))
+    return;
+  // The executions in which the loop ran at all.
+  uint64_t Total = 0;
+  for (unsigned I = 1; I < NumBuckets; ++I)
+    Total += H[I];
+  if (!Total)
+    return;
+
+  // Mostly short, and no one trip count has half of the short ones: a
+  // least trip count of 32, which is as far as the histogram tells trip
+  // counts apart, and what was measured.
+  unsigned Least = FirstRangeBucket;
+  if (Least > Count) {
+    uint64_t Short = 0, Most = 0;
+    for (unsigned I = 1; I < Least; ++I) {
+      Short += H[I];
+      Most = std::max(Most, H[I]);
+    }
+    if (2 * Short >= Total && 2 * Most <= Short) {
+      LLVM_DEBUG(dbgs() << "Trip counts are short and vary: least trip count "
+                        << Least << " for the unrolled loop\n");
+      MinTrip = Least;
+      return;
+    }
+  }
+
+  // One small trip count nearly always.
+  uint64_t Most = 0;
+  for (unsigned I = 1; I < FirstRangeBucket; ++I)
+    Most = std::max(Most, H[I]);
+  if (10 * Most >= 9 * Total && isPowerOf2_32(Count) && Count >= 4) {
+    LLVM_DEBUG(dbgs() << "One short trip count dominates: remainder split by "
+                         "bits\n");
+    SplitByBits = true;
+  }
+}
+
+/// Unrolls the remainder loop \p R, which runs \p ModVal iterations, from 1
+/// to Count - 1, into a row of Count - 1 copies of its body that is entered
+/// at the copy from which ModVal copies are left:
+///
+///   switch (ModVal) {            // one branch, through a table
+///   case Count - 1: body
+///   ...
+///   case 2:         body
+///   case 1:         body
+///   }
+///
+/// The values that the loop carries from one iteration to the next meet at
+/// the top of each copy: what the previous copy made, or, if the row is
+/// entered here, what the loop would have started with.  Returns false,
+/// with nothing changed, if the loop is not of the simple shape this takes.
+static bool unrollRemainderAsTable(Loop *R, unsigned Count, Value *ModVal,
+                                   LoopInfo *LI, ScalarEvolution *SE,
+                                   DominatorTree *DT, AssumptionCache *AC) {
+  BasicBlock *Preheader = R->getLoopPreheader();
+  BasicBlock *Header = R->getHeader();
+  BasicBlock *Latch = R->getLoopLatch();
+  BasicBlock *Exit = R->getUniqueExitBlock();
+  // One way in, one way out, at the bottom, and no loop inside.
+  if (Count < 3 || !Preheader || !Latch || !Exit || !R->isInnermost() ||
+      R->getExitingBlock() != Latch ||
+      !isa<UncondBrInst>(Preheader->getTerminator()))
+    return false;
+  auto *LatchBr = dyn_cast<CondBrInst>(Latch->getTerminator());
+  if (!LatchBr)
+    return false;
+  Function *F = Header->getParent();
+  Loop *Parent = R->getParentLoop();
+  std::vector<BasicBlock *> Body = R->getBlocks();
+
+  // Counters: integers that go up or down by a constant every iteration.
+  // The row always ends at the same iteration, so in each copy such a value
+  // is a constant away from the one it ends with, and needs neither an
+  // addition per copy nor a place where the ways into the copy meet.
+  struct Counter {
+    PHINode *PN;
+    Value *Start;
+    ConstantInt *Step;
+  };
+  SmallVector<Counter, 4> Counters;
+  if (SE)
+    for (PHINode &PN : Header->phis()) {
+      if (!PN.getType()->isIntegerTy() || !SE->isSCEVable(PN.getType()))
+        continue;
+      auto *AR = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(&PN));
+      if (!AR || AR->getLoop() != R || !AR->isAffine())
+        continue;
+      auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*SE));
+      if (Step)
+        Counters.push_back(
+            {&PN, PN.getIncomingValueForBlock(Preheader), Step->getValue()});
+    }
+
+  // Count - 2 copies in front of the loop's own blocks, which are the last.
+  unsigned Copies = Count - 2;
+  std::unique_ptr<ValueToValueMapTy[]> Maps(new ValueToValueMapTy[Copies]);
+  SmallVector<BasicBlock *, 8> Headers, Latches;
+  for (unsigned J = 0; J < Copies; ++J) {
+    ValueToValueMapTy &VMap = Maps[J];
+    SmallVector<BasicBlock *, 8> NewBlocks;
+    for (BasicBlock *BB : Body) {
+      BasicBlock *NewBB =
+          CloneBasicBlock(BB, VMap, "." + Twine("tbl") + Twine(J), F);
+      NewBB->moveBefore(Header);
+      VMap[BB] = NewBB;
+      NewBlocks.push_back(NewBB);
+      if (Parent)
+        Parent->addBasicBlockToLoop(NewBB, *LI);
+    }
+    remapInstructionsInBlocks(NewBlocks, VMap);
+    for (BasicBlock *NewBB : NewBlocks)
+      for (Instruction &I : *NewBB)
+        if (auto *Assume = dyn_cast<AssumeInst>(&I))
+          AC->registerAssumption(Assume);
+    Headers.push_back(cast<BasicBlock>(VMap[Header]));
+    Latches.push_back(cast<BasicBlock>(VMap[Latch]));
+  }
+  Headers.push_back(Header);
+  Latches.push_back(Latch);
+
+  // What a copy starts with: what the copy before it made, or, entered from
+  // the switch, what the loop started with.
+  for (PHINode &PN : Header->phis()) {
+    Value *Next = PN.getIncomingValueForBlock(Latch);
+    auto Made = [&](unsigned J) -> Value * {
+      auto It = Maps[J].find(Next);
+      return It != Maps[J].end() ? static_cast<Value *>(It->second) : Next;
+    };
+    for (unsigned J = 0; J < Copies; ++J) {
+      auto *NewPN = cast<PHINode>(Maps[J][&PN]);
+      NewPN->removeIncomingValue(Latches[J], /*DeletePHIIfEmpty=*/false);
+      if (J > 0)
+        NewPN->addIncoming(Made(J - 1), Latches[J - 1]);
+    }
+    PN.setIncomingBlock(PN.getBasicBlockIndex(Latch), Latches[Copies - 1]);
+    PN.setIncomingValueForBlock(Latches[Copies - 1], Made(Copies - 1));
+  }
+
+  // Every copy goes on to the next, and the last one leaves.
+  for (unsigned J = 0; J <= Copies; ++J) {
+    Instruction *Term = Latches[J]->getTerminator();
+    BasicBlock *Dest = J < Copies ? Headers[J + 1] : Exit;
+    UncondBrInst::Create(Dest, Term->getIterator());
+    Term->eraseFromParent();
+  }
+
+  // A counter in the copy from which K copies are left, itself included, is
+  // Start + Step * (ModVal - K): what it ends with, less a constant.
+  Instruction *Enter = Preheader->getTerminator();
+  for (const Counter &C : Counters) {
+    IRBuilder<> B(Enter);
+    Type *Ty = C.PN->getType();
+    Value *Trips = B.CreateZExtOrTrunc(ModVal, Ty);
+    Value *End = B.CreateAdd(C.Start, B.CreateMul(Trips, C.Step),
+                             C.PN->getName() + ".end");
+    for (unsigned J = 0; J <= Copies; ++J) {
+      auto *PN = J < Copies ? cast<PHINode>(Maps[J][C.PN]) : C.PN;
+      APInt Back = C.Step->getValue() * (Count - 1 - J);
+      IRBuilder<> BJ(Headers[J], Headers[J]->getFirstNonPHIIt());
+      Value *Here = BJ.CreateSub(End, ConstantInt::get(Ty, Back));
+      Here->takeName(PN);
+      PN->replaceAllUsesWith(Here);
+    }
+  }
+
+  // Enter at the copy from which ModVal copies are left; the first one is
+  // also where a value that cannot occur would go.
+  SwitchInst *Switch =
+      SwitchInst::Create(ModVal, Headers[0], Copies, Enter->getIterator());
+  auto *Ty = cast<IntegerType>(ModVal->getType());
+  for (unsigned J = 1; J <= Copies; ++J)
+    Switch->addCase(ConstantInt::get(Ty, Count - 1 - J), Headers[J]);
+  Enter->eraseFromParent();
+
+  // It is not a loop any more.
+  if (SE) {
+    SE->forgetLoop(R);
+    SE->forgetBlockAndLoopDispositions();
+  }
+  LI->erase(R);
+  DT->recalculate(*F);
+
+  // The counter of the loop and its test have no use left.
+  for (unsigned J = 0; J <= Copies; ++J) {
+    SmallVector<WeakTrackingVH, 8> Dead;
+    for (PHINode &PN : Headers[J]->phis())
+      Dead.push_back(&PN);
+    for (WeakTrackingVH &VH : Dead)
+      if (auto *PN = dyn_cast_or_null<PHINode>(VH))
+        RecursivelyDeleteDeadPHINode(PN);
+  }
+  return true;
+}
+
 /// Calculate ModVal = (BECount + 1) % Count on the abstract integer domain
 /// accounting for the possibility of unsigned overflow in the 2s complement
 /// domain. Preconditions:
@@ -688,6 +951,25 @@ bool llvm::UnrollRuntimeLoopRemainder(
   if (!L->isLoopSimplifyForm()) {
     LLVM_DEBUG(dbgs() << "Not in simplify form!\n");
     return false;
+  }
+
+  // A least trip count for the unrolled loop: shorter loops are run by the
+  // remainder loop, which for that is behind the unrolled loop and stays a
+  // loop.
+  unsigned MinTrip = UnrollRuntimeMinTrip > Count ? UnrollRuntimeMinTrip : 0;
+  // What the options do not say, a histogram of the trip counts may.
+  bool RemainderByBits = UnrollRemainderBinary;
+  if (UnrollRuntimeUseTripHistogram &&
+      !UnrollRuntimeMinTrip.getNumOccurrences() &&
+      !UnrollRemainderBinary.getNumOccurrences() &&
+      !UnrollRemainderTable.getNumOccurrences()) {
+    chooseFromTripHistogram(L, Count, MinTrip, RemainderByBits);
+    if (RemainderByBits)
+      UnrollRemainder = true;
+  }
+  if (MinTrip) {
+    UseEpilogRemainder = true;
+    UnrollRemainder = false;
   }
 
   // Guaranteed by LoopSimplifyForm.
@@ -864,6 +1146,10 @@ bool llvm::UnrollRuntimeLoopRemainder(
   //  extra iterations = run-time trip count % loop unroll factor
   PreHeaderBR = PreHeader->getTerminator();
   IRBuilder<> B(PreHeaderBR);
+  // The least trip count has to be a value of the type of the trip count.
+  if (MinTrip && !isUIntN(SE->getTypeSizeInBits(TripCountSC->getType()),
+                          MinTrip))
+    MinTrip = 0;
   Value *TripCount = Expander.expandCodeFor(TripCountSC, TripCountSC->getType(),
                                             PreHeaderBR);
   Value *BECount;
@@ -887,10 +1173,13 @@ bool llvm::UnrollRuntimeLoopRemainder(
 
   Value * const ModVal = CreateTripRemainder(B, BECount, TripCount, Count);
 
+  // The unrolled loop runs if there are Count iterations, or MinTrip.
   Value *BranchVal =
       UseEpilogRemainder ? B.CreateICmpULT(BECount,
                                            ConstantInt::get(BECount->getType(),
-                                                            Count - 1)) :
+                                                            (MinTrip ? MinTrip
+                                                                     : Count) -
+                                                                1)) :
                            B.CreateIsNotNull(ModVal, "lcmp.mod");
   BasicBlock *RemainderLoop =
       UseEpilogRemainder ? EpilogPreHeader : PrologPreHeader;
@@ -944,6 +1233,14 @@ bool llvm::UnrollRuntimeLoopRemainder(
       CloneLoopBlocks(L, ModVal, UseEpilogRemainder, UnrollRemainder, InsertTop,
                       InsertBot, NewPreHeader, NewBlocks, LoopBlocks, VMap, DT,
                       LI, Count, OriginalTripCount, OriginalLoopProb);
+
+  // A histogram of trip counts is that of the loop as it was, not of what
+  // is left for the remainder to run.
+  if (remainderLoop)
+    if (MDNode *ID = remainderLoop->getLoopID())
+      if (findOptionMDForLoopID(ID, looptripprofile::MetadataName))
+        remainderLoop->setLoopID(makePostTransformationMetadata(
+            F->getContext(), ID, {looptripprofile::MetadataName}, {}));
 
   // Insert the cloned blocks into the function.
   F->splice(InsertBot->getIterator(), F, NewBlocks[0]->getIterator(), F->end());
@@ -1043,7 +1340,24 @@ bool llvm::UnrollRuntimeLoopRemainder(
     // PHI functions.
     ConnectEpilog(L, ModVal, NewExit, LatchExit, PreHeader, EpilogPreHeader,
                   NewPreHeader, VMap, DT, LI, PreserveLCSSA, *SE, Count, *AC,
-                  OriginalLoopProb);
+                  OriginalLoopProb, MinTrip != 0);
+
+    // With a least trip count for the unrolled loop, the epilog loop is
+    // also what runs a loop that is shorter than that: all of its
+    // iterations, where it has only the remainder to run after the
+    // unrolled loop.
+    if (MinTrip) {
+      PHINode *Trips =
+          PHINode::Create(ModVal->getType(), 2, "epil.trip");
+      Trips->insertBefore(EpilogPreHeader->begin());
+      for (BasicBlock *Pred : predecessors(EpilogPreHeader))
+        Trips->addIncoming(Pred == PreHeader ? TripCount : ModVal, Pred);
+      SmallPtrSet<BasicBlock *, 8> Cloned(NewBlocks.begin(), NewBlocks.end());
+      for (User *U : make_early_inc_range(ModVal->users()))
+        if (auto *Cmp = dyn_cast<ICmpInst>(U))
+          if (Cloned.contains(Cmp->getParent()))
+            Cmp->replaceUsesOfWith(ModVal, Trips);
+    }
 
     // Update counter in loop for unrolling.
     // Use an incrementing IV.  Pre-incr/post-incr is backedge/trip count.
@@ -1130,7 +1444,40 @@ bool llvm::UnrollRuntimeLoopRemainder(
   }
 
   auto UnrollResult = LoopUnrollResult::Unmodified;
-  if (remainderLoop && UnrollRemainder) {
+  // The remainder runs fewer than Count iterations.  For a power of two it
+  // can be taken by the bits of its trip count r: unroll it at run time by
+  // Count / 2, which leaves a body of Count / 2 iterations that runs if
+  // r >= Count / 2, at most once, and a remainder of fewer than Count / 2
+  // iterations, which is taken the same way.  That is log2(Count) tests and
+  // no loop, where the unrolling below makes a test after every iteration.
+  bool SplitByBits = false;
+  if (remainderLoop && UnrollRemainder && UnrollRemainderTable &&
+      unrollRemainderAsTable(remainderLoop, Count, ModVal, LI, SE, DT, AC)) {
+    LLVM_DEBUG(dbgs() << "Unrolled remainder loop behind a switch\n");
+    remainderLoop = nullptr;
+    UnrollResult = LoopUnrollResult::FullyUnrolled;
+  }
+  if (remainderLoop && UnrollRemainder && RemainderByBits &&
+      isPowerOf2_32(Count) && Count >= 4) {
+    LLVM_DEBUG(dbgs() << "Splitting remainder loop by " << Count / 2 << "\n");
+    UnrollLoopOptions ULO;
+    ULO.Count = Count / 2;
+    ULO.Force = false;
+    ULO.Runtime = true;
+    ULO.FoldSingleTrip = true;
+    ULO.AllowExpensiveTripCount = false;
+    ULO.UnrollRemainder = true;
+    ULO.ForgetAllSCEV = ForgetAllSCEV;
+    ULO.SCEVExpansionBudget = SCEVExpansionBudget;
+    ULO.RuntimeUnrollMultiExit = RuntimeUnrollMultiExit;
+    assert(!getLoopConvergenceHeart(L) &&
+           "A loop with a convergence heart does not allow runtime unrolling.");
+    UnrollResult = UnrollLoop(remainderLoop, ULO, LI, SE, DT, AC, TTI,
+                              /*ORE*/ nullptr, PreserveLCSSA);
+    // If it could not be split, it is unrolled as usual below.
+    SplitByBits = UnrollResult != LoopUnrollResult::Unmodified;
+  }
+  if (remainderLoop && UnrollRemainder && !SplitByBits) {
     LLVM_DEBUG(dbgs() << "Unrolling remainder loop\n");
     UnrollLoopOptions ULO;
     ULO.Count = Count - 1;
