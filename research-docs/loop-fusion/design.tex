@@ -224,8 +224,10 @@ compile time.
 \subsection{At compile time: leave the loops alone}
 
 With the Clang option, a compilation for link-time optimization does not
-vectorize or unroll loops. The link does, after fusion. This is the same
-arrangement as for array remapping, and for the same reason.
+vectorize or unroll the loops that may be fused. The link does, after
+fusion. In the first version of the prototype this held for every loop of
+the program, as it does for array remapping; Section~\ref{sec:later} says
+why that was changed and how the loops are chosen.
 
 \subsection{Keeping the gates inlinable}
 
@@ -248,6 +250,11 @@ Three changes around the inliner:
 \end{itemize}
 
 With these, the three gates are inlined at 96 call sites.
+
+A fourth was added later, when the prototype was first run for AArch64
+(Section~\ref{sec:later}): the inliner does not inline into a function
+what would make it too large to be inlined into two or more of its own
+callers.
 
 \subsection{Flag versioning}
 
@@ -466,8 +473,193 @@ Instructions are in units of $10^{10}$.
 \item For that older target the loops are fused but not vectorized. The
   Intel compiler vectorizes them two nodes at a time with scalar loads
   and stores; LLVM's cost model does not find that worth doing. This was
-  not pursued.
+  taken up later (Section~\ref{sec:later}).
 \end{itemize}
+
+\section{Later changes}
+\label{sec:later}
+
+Four things were found and changed after the measurements above. Each
+came from asking a question of the first version.
+
+\subsection{The cost of a store to every second element}
+
+\emph{Why are the fused loops not vectorized without AVX2?} A fused loop
+loads the state of a node, works on it, and stores it back; the states
+are 16 bytes apart. Without scatters the vectorizer has to store the
+elements of a vector one by one. Its plan for two elements at a time, on
+\flag{-march=corei7-avx}, for a loop with one gate in it:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Part & Cost \\
+\midrule
+Loading two states (one interleaved load) & 3 \\
+The gate: and, compare, select, exclusive or & 5 \\
+Storing two states & 6 \\
+Counting and the branch & 3 \\
+\midrule
+Two elements & 17 \\
+One element in the scalar loop & 8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+At 8.5 an element against 8 the loop was left scalar, 120 times in this
+program. The 6 for the store is two stores and an extraction of each
+element from the vector register, counted at 2 each. But a store takes
+its element straight from the register: \texttt{movq} for the low one and
+\texttt{movhps} for the high one. The two stores are two instructions.
+
+The X86 cost model is told so by a new option,
+\flag{-x86-fold-extract-into-store-cost}: an element that is extracted
+only to be stored costs nothing of its own if it is the low element, or
+the high 64-bit element of a 128-bit lane. The loop then costs 15 for
+two, and is vectorized. The same question for AArch64 had the same
+answer: 12 for the store of two elements, 10.5 an element against 9.
+There the low element is stored as a scalar and the other with
+\texttt{ST1} of one lane, and
+\flag{-aarch64-fold-extract-into-store-cost} counts 0 and 1.
+
+Both options are off by default and turned on by the link of
+\flag{-flto-loop-fusion}. The X86 one, turned on for everything, changes
+what 63 of LLVM's tests of the cost model and the vectorizer expect, and
+its effect was measured on this program only. On the program without
+fusion it was a small loss: 4 percent more instructions.
+
+\subsection{An inlining decision on the threshold}
+
+\emph{Does it work for AArch64?} The first link for AArch64 fused 10
+loops where X86 fused 62. The inliner works from the leaves of the call
+graph up, so it decides whether to inline the error-correcting variant of
+a gate into the gate before it decides about the gate itself. On X86 the
+variant costs 325, which is the threshold, and was not inlined. On
+AArch64 it costs 315, was inlined, the gate grew to 515, and the gate was
+then not inlined into the functions that call it in a row. A threshold of
+350 did the same to X86.
+
+LLVM's inliner has a mechanism for this, off by default: it can defer an
+inlining that would stop the caller from being inlined elsewhere. It
+decides by comparing sums of costs, and here the comparison came out
+against deferring. With \flag{-inline-keep-callers-inlinable} it is a
+rule: what would stop a function from being inlined into two or more of
+its callers is not inlined into it. 60 loops are then fused on both
+targets for any threshold from 300 to 400.
+
+\subsection{Which loops wait for the link}
+
+\emph{What does it cost to leave every loop for the link?} Nothing on
+519.lbm\_r. On libquantum, with no fusion at all, 15 percent more
+instructions with AVX2 and 24 percent without, and a program text of 60
+to 70 KB in place of 40: after link-time inlining there are more copies
+of each loop to vectorize and unroll.
+
+So a compilation now marks the loops that may be fused, and only those
+are left alone. A function pass, \texttt{loop-defer-to-link}, runs before
+the loops of a module are vectorized and gives a loop the attribute
+\texttt{llvm.loop.defer\_to\_link} if it can be counted, calls nothing,
+stores to memory that it walks in constant steps, and is either
+
+\begin{itemize}
+\item the one loop of a small function (at most 400 instructions): the
+  kind of function that link-time inlining puts in a row; or
+\item one of two or more loops of a function, in the same enclosing
+  loop, that store to the same memory in the same steps: a row that is
+  already there.
+\end{itemize}
+
+The loops around a marked loop are marked with it. The loop vectorizer
+and the unroller skip marked loops, and the SLP vectorizer skips a
+function that has one, but only when the compilation was given
+\flag{-defer-candidate-loops-to-link}. The link is not given it, so
+there the mark means nothing and nothing has to remove it.
+
+What a file cannot know is which of its other loops link-time inlining
+will put next to a routine's. Such a loop is compiled as always and will
+not be fused. In libquantum 11 loops are marked, and 60 are fused as
+before.
+
+With \flag{-farray-remapping} every loop still waits, because any loop
+may walk an array that gets a new layout.
+
+\subsection{The loop advisor}
+\label{sec:advisor-design}
+
+\emph{Can the compiler say which loops are worth it?} Not exactly, but
+the measurements of this work and of the two before it (the remainder of
+unrolled loops, and array remapping) gave rules, and each pass already
+knows why it declines. The advisor is a module pass that puts the two
+together in a report and changes nothing.
+
+\textbf{Where it runs.} In the full link-time pipeline, after inlining
+and before the first of the loop transformations, so that it sees the
+whole program and the loops as they were written. For that the Clang
+option holds back the vectorizing and unrolling of every loop at compile
+time.
+
+\textbf{What it collects} for each innermost loop: the number of
+iterations (a constant, or the average from a profile); the memory it
+walks, as streams with a base, a step in bytes, and the bytes of a step
+that are used; whether a stream is stored to; loads and stores that do
+not move in steps; calls; stores under a condition to memory that every
+iteration loads; and, with a profile, the instructions that the loop
+executed.
+
+\textbf{How it decides.}
+
+\begin{itemize}
+\item \emph{Array remapping.} The remapping pass got a second entry that
+  does everything up to the rewriting and returns what it found. The
+  advisor calls it for every allocation. If the pass would remap, the
+  advisor looks for loops that touch the arrays in steps of one record;
+  if there is none, remapping would turn one cache miss for a record into
+  one for each element, and the verdict is ``not worth trying''.
+\item \emph{Fusion.} Loops are grouped by function, by the memory they
+  store to and the step, and by the loop they are in. The number of
+  iterations is not compared, because loops that are still kept apart by
+  calls each load their bound again. A second search finds functions that
+  call, one after another in a block, routines that are each one such
+  loop. The verdict is from the size of the memory walked: fusion saved
+  time on libquantum because 2 MB do not fit in the second-level cache.
+\item \emph{A least trip count.} The rule of the unroller, applied to the
+  histogram of the loop.
+\item \emph{Unconditional stores.} Counted and reported as ``cannot
+  tell'': the one measurement has them gain only with a vectorizer that
+  then takes the loop.
+\item \emph{Cold loops.} With a profile, a group of loops that executed
+  less than a hundredth of the program's instructions is ``not worth
+  trying''.
+\end{itemize}
+
+\textbf{What it is not.} It does not turn anything on, and its verdicts
+are not used by the passes. It was checked on the three programs that the
+rules come from, where it could hardly fail. Its use is as a first look at
+a program one does not know.
+
+\subsection{What changed in the numbers}
+
+Instructions executed, in units of $10^{10}$, with
+\flag{-flto-loop-fusion -fallow-store-data-races}; same output
+throughout:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Target & Before & After \\
+\midrule
+\flag{-march=corei7-avx} & 2.91 & 2.22 \\
+\flag{-march=native} (AVX2) & 1.47 & 1.46 \\
+\flag{-mcpu=neoverse-n1}, old and new store cost & 2.49 & 2.34 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The AArch64 row is from \texttt{qemu-aarch64} with an instruction
+counter, both with the inlining rule; without the rule only 10 loops were
+fused there. No AArch64 machine was available, so there are no times for
+it. On \flag{-march=corei7-avx} the time on the loaded machine went from
+about 2.0 to about 1.9 seconds.
 
 \section{The same in GCC}
 \label{sec:gcc}
@@ -668,8 +860,10 @@ yet.
 \item \textbf{One program.} The prototype was developed on libquantum and
   has been run on nothing else. What it does to other programs, to their
   speed and their size, is not known.
-\item \textbf{Code size and link time were not measured.} Functions are
-  copied, the partial inliner creates functions, and more is inlined.
+\item \textbf{The program grows.} Functions are copied, the partial
+  inliner creates functions, and more is inlined: the text of libquantum
+  goes from 40 KB to 115 KB (\flag{corei7-avx}) and 164 KB
+  (\flag{native}). Link time was not measured.
 \item \textbf{The partial inliner and the higher threshold act on the
   whole program,} not only where loops could be fused.
 \item \textbf{Full link-time optimization only.} Not ThinLTO.
@@ -680,7 +874,9 @@ yet.
 \item \textbf{No judgement of profit in fusion.} LLVM's fusion pass fuses
   whatever it may. Fusing loops that each fit in the cache and together
   do not would cost time.
-\item \textbf{x86-64 only.} Nothing was run on AArch64 or RISC-V.
+\item \textbf{No AArch64 machine.} For AArch64 the program was run under
+  an emulator, which gives results and instruction counts but no times.
+  Nothing was run for RISC-V.
 \item \textbf{GCC} needs the program in one link-time partition, and
   its test suite has not been run with the changes.
 \item \textbf{The times are provisional.}

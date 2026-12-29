@@ -66,6 +66,11 @@ same option in GCC. It made the simulator libquantum twice as fast, level
 with the Intel compiler's build, and has been tried on that one program
 only.
 
+Section~\ref{sec:advisor} describes the \emph{loop advisor}, the option
+\flag{-flto-loop-advisor}: a report, made at link time, of which loops of a
+program each of these transformations can be applied to and whether it is
+worth trying there. It changes nothing in the program.
+
 The cycle counts and times in this document were taken on a heavily loaded
 machine and are provisional; they are to be measured again on an idle one.
 The counts of mispredictions, branches and instructions do not depend on
@@ -852,6 +857,59 @@ The pass found two arrays of 1,340,000 records of 20 doubles and rewrote
 misses on loads rose from 7.6 million to 101.7 million, because the loop
 now walks about 40 streams of memory; last-level misses did not rise.
 
+\subsection{On AArch64, and an option of the loop vectorizer}
+\label{sec:remap-aarch64}
+
+The main loop of 519.lbm\_r stores to the same 19 places on both sides of a
+test (a cell is an obstacle or it is not). With AVX2 and with SVE the
+vectorizer uses masked stores for that. NEON has none, and there the loop
+stayed scalar in the new layout, which was then a loss.
+
+The loop vectorizer already turns such stores into one unconditional store
+of a selected value, and loads that both sides make into one load. It left
+them as one operation for each element, though, because they were
+conditional in the source. They are now wide loads and stores where the
+addresses follow one another:
+
+\begin{center}
+\begin{tabular}{@{}p{60mm}p{88mm}@{}}
+\toprule
+Option of LLVM & Effect \\
+\midrule
+\flag{-vplan-widen-merged-mem-ops} & The loads and stores that the loop
+  vectorizer hoists or sinks out of complementary conditions are wide
+  ones where their addresses are consecutive. On by default;
+  \flag{=0} turns it off. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This is a change to the vectorizer for every program, not only with
+\flag{-farray-remapping}. Three of LLVM's own tests changed with it; they
+now expect one wide load where they expected two loads and two insertions.
+
+519.lbm\_r for \flag{-mcpu=neoverse-n1}, 10 time steps, run under
+\texttt{qemu-aarch64} with an instruction counter. The counts include
+start-up and the writing of the result, and the result file is identical
+in all three builds:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Build & Instructions per cell \\
+\midrule
+\flag{-flto}                                   & 332 \\
+\flag{-flto -farray-remapping}, before         & 369 \\
+\flag{-flto -farray-remapping}, wide accesses  & 263 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The vectorizer's cost for the loop, two cells at a time, fell from 720 to
+458, against 294 for one cell. For \flag{-mcpu=neoverse-v1} and
+\flag{neoverse-v2}, which have SVE, the loop was vectorized before and is
+unchanged. No AArch64 machine was available: there are no times.
+
 \subsection{In GCC: \flag{-fremap-arrays}}
 \label{sec:remap-gcc}
 
@@ -907,12 +965,31 @@ Option & Why the loop needs it \\
   arithmetic in one arm; by default GCC will not execute it
   unconditionally. This option changes no result unless the program
   enables floating-point traps. \\
-\flag{--param}\newline
-\flag{vect-max-version-for-alias-checks=32} & The loop
+\flag{-fruntime-overlap-check=32} & The loop
   needs 19 run-time checks for overlap; the default allows 15. \\
 \bottomrule
 \end{tabular}
 \end{center}
+
+\flag{-fruntime-overlap-check=}$n$ is new with this work (the sixth patch
+of the GCC series). The limit could be set before only as
+\flag{--param vect-max-version-for-alias-checks=}$n$, which still works.
+
+\begin{itemize}
+\item It lets the vectorizer make up to $n$ tests, when a loop is entered,
+  that the pieces of memory the loop reads and writes do not overlap. A
+  loop that needs more is left scalar.
+\item When it is given, the parameter is not looked at, and the limit is
+  not lowered for the cheap cost model, \flag{-fvect-cost-model=cheap},
+  where the default limit is six tenths of the parameter.
+\item \flag{-fruntime-overlap-check=0} turns the tests off.
+\item \flag{-fopt-info-vec-missed} now says how many tests a refused loop
+  would need.
+\end{itemize}
+
+On 519.lbm\_r with \flag{-fremap-arrays}, eight loops are vectorized with
+a limit of 19 or more and six with 18 or less. The tests are
+\path{gcc.dg/vect/runtime-overlap-check-1.c} to \path{-3.c}.
 
 When the loop is vectorized, GCC contracts multiplications and additions
 into fused operations by default, and that can change the last bits of the
@@ -958,7 +1035,9 @@ the chain.
 \item \textbf{The option changes where vectorization happens for the whole
   program}, including the code that has nothing to do with the arrays. In
   the one comparison made that did no harm.
-\item It has been run on one program, on x86-64 only.
+\item It has been run on one program: on x86-64, and for AArch64 under an
+  emulator, which counts instructions and compares results but gives no
+  times (Section~\ref{sec:remap-aarch64}).
 \item \texttt{calloc}, \texttt{realloc}, C++ \texttt{new}, sizes computed
   at run time, global and stack arrays, and ThinLTO are not handled.
 \item Debug information is not updated: a debugger shows the old layout.
@@ -995,9 +1074,9 @@ were written in. The option arranges all three, at link time.
 \toprule
 Option & Effect \\
 \midrule
-\flag{-flto-loop-fusion} & With \flag{-flto}: when compiling, leaves the
-  vectorizing and unrolling of loops to link time; when linking, turns the
-  fusion on. Off by default. \\
+\flag{-flto-loop-fusion} & With \flag{-flto}: when compiling, marks the
+  loops that may be fused and leaves vectorizing and unrolling them to
+  link time; when linking, turns the fusion on. Off by default. \\
 \flag{-fno-lto-loop-fusion} & Cancels it. \\
 \flag{-fallow-store-data-races} & With \flag{-flto-loop-fusion}, at link
   time: lets a fused loop store back what it loaded where the program
@@ -1016,11 +1095,19 @@ clang -O3 -flto -flto-loop-fusion -fuse-ld=lld a.o b.o -o prog
 \end{lstlisting}
 
 \begin{itemize}
-\item \textbf{At compile time it holds loop transformations back.} A loop
-  that is vectorized or unrolled when its file is compiled no longer
-  matches the loop next to it. \flag{-fvectorize}, \flag{-fslp-vectorize}
-  and \flag{-funroll-loops}, given explicitly, bring them back at compile
-  time; fusion will then usually not happen.
+\item \textbf{At compile time it holds back the loops that may be fused,
+  and only those.} A loop that is vectorized or unrolled when its file is
+  compiled no longer matches the loop next to it. The compilation marks
+  two kinds of loop and leaves them as they are: the loop of a small
+  function that is one loop over memory, and loops of one function that
+  store to the same memory in the same steps. All other loops are
+  vectorized and unrolled as always. (Until this was added every loop
+  waited for the link; Section~\ref{sec:fusion-later} has what that cost.)
+\item \textbf{Together with \flag{-farray-remapping} or
+  \flag{-flto-loop-advisor} every loop waits for the link}, as those
+  options need. \flag{-fvectorize}, \flag{-fslp-vectorize} and
+  \flag{-funroll-loops}, given explicitly, then bring the
+  transformations back at compile time.
 \item \textbf{It needs full link-time optimization.} Without \flag{-flto},
   or with \flag{-flto=thin}, the compilation warns that the option is
   ignored.
@@ -1038,8 +1125,8 @@ same permission.
 
 \subsection{Options of LLVM}
 
-What the Clang options pass to the link-time optimizer, and two passes
-that can be run alone:
+What the Clang options pass to the link-time optimizer and to the
+compilation, and the passes that can be run alone:
 
 \begin{center}
 \begin{tabular}{@{}p{70mm}p{78mm}@{}}
@@ -1050,6 +1137,22 @@ Option & Effect \\
   pipeline. \\
 \flag{-inline-keep-recursion-apart} & The inliner does not inline a
   function into one that it is mutually recursive with. \\
+\flag{-inline-keep-callers-inlinable} & The inliner does not inline into
+  a function what would make it too large to be inlined into two or more
+  of its own callers. \\
+\flag{-x86-fold-extract-into-}\newline\flag{store-cost} & X86 cost model:
+  a vector element that is extracted only to be stored costs no
+  instruction of its own (the low element, and the high 64-bit element of
+  a 128-bit lane). Off by default. \\
+\flag{-aarch64-fold-extract-into-}\newline\flag{store-cost} & AArch64
+  cost model: the same; the low element costs nothing and the others one
+  instruction each. Off by default. \\
+\flag{-defer-candidate-loops-}\newline\flag{to-link} & When compiling:
+  marks the loops that may be fused, and the loop vectorizer, the unroller
+  and the SLP vectorizer leave them alone. Passed by Clang as
+  \flag{-mllvm}. \\
+\flag{-loop-defer-routine-size=}$n$ & The most instructions in a function
+  for its one loop to be marked; 400 by default. \\
 \flag{-lto-loop-fusion-}\newline\flag{unconditional-stores} & Runs the
   \texttt{unconditional-stores} pass after fusion. Passed for
   \flag{-fallow-store-data-races}. \\
@@ -1063,6 +1166,9 @@ Option & Effect \\
   alone (a module pass). \\
 \flag{-passes=unconditional-stores} & \texttt{opt}: the store pass alone
   (a function pass). \\
+\flag{-passes=loop-defer-to-link} & \texttt{opt}: the marking pass alone
+  (a function pass). It marks loops with the attribute
+  \texttt{llvm.loop.defer\_to\_link}. \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -1118,6 +1224,68 @@ Intel compiler, 2020 build           & 1.93 s &        \\
 
 Seven functions are given a version, 61 loops are fused, and 130 stores
 are made unconditional with the second option.
+
+\subsection{Later changes: other targets, and loops left alone}
+\label{sec:fusion-later}
+
+Four things were added after the measurements above. The first three are
+turned on by \flag{-flto-loop-fusion}; nothing new has to be given.
+
+\begin{itemize}
+\item \textbf{Strided stores are priced as what they are.} Without
+  scatters, a fused loop over records is vectorized with one store for
+  each element. The cost models of X86 and AArch64 counted an extraction
+  on top of each store, and by that count the loops were not worth
+  vectorizing: 8.5 an element against 8 on X86 without AVX2, 10.5 against
+  9 on AArch64. The two \flag{-fold-extract-into-store-cost} options
+  correct the count. They are off by default because the X86 one changes
+  what 63 of LLVM's own tests expect.
+\item \textbf{Inlining no longer hangs on the threshold.} Whether the
+  gates were inlined depended on the inlining threshold to within a few
+  units: 62 loops were fused on X86 and 10 on AArch64 with the same
+  options. \flag{-inline-keep-callers-inlinable} replaces that by a rule,
+  and 60 loops are fused on both for any threshold from 300 to 400.
+\item \textbf{Only the loops that may be fused wait for the link.}
+  Leaving every loop for the link is not free. On libquantum with nothing
+  fused it cost 15 percent more instructions with AVX2 and 24 percent
+  without, and the program text grew from 40 KB to 60--70 KB, because after
+  link-time inlining there are more copies of each loop. On 519.lbm\_r it
+  cost nothing.
+\item \textbf{The loop advisor} (Section~\ref{sec:advisor}).
+\end{itemize}
+
+libquantum again with all of these, \texttt{shor 291 371}, same output in
+every build. Instructions executed, in units of $10^{10}$; they do not
+depend on the load of the machine, and times are left for the measurement
+on an idle one:
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}rrr@{}}
+\toprule
+Options & \flag{corei7-avx} & \flag{native} & \flag{neoverse-n1} \\
+\midrule
+None                                 & 3.96 & 3.88 & 4.09 \\
+\flag{-flto-loop-fusion}             & 2.35 & 1.64 & 2.41 \\
+with \flag{-fallow-store-data-races} & 2.22 & 1.46 & 2.34 \\
+\midrule
+The same before these changes        & 2.91 & 1.47 & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The last row is the third row as it was in the table above. The gain is
+on the target without AVX2, where 120 more loops are now vectorized, two
+elements at a time. On that target the time fell from about 2.0 to about
+1.9 seconds on the loaded machine, which is the Intel build's time.
+
+The AArch64 column was run under \texttt{qemu-aarch64} with an instruction
+counter: there are no times for it. With the old store cost the fused
+program executed $2.49 \times 10^{10}$ instructions there, and with the
+new $2.34$.
+
+\textbf{Code size.} The text of the fused program is 115 KB for
+\flag{corei7-avx} and 164 KB for \flag{native}, against 39 KB and 40 KB
+without the option.
 
 \subsection{In GCC: \flag{-flto-loop-fusion}}
 \label{sec:fusion-gcc}
@@ -1226,20 +1394,250 @@ program and on three tests, on x86-64 only.
 \begin{itemize}
 \item \textbf{It was developed on one program and run on nothing else.}
   Measure before and after.
-\item \textbf{Code size and link time were not measured.} Functions are
-  copied and more is inlined, across the whole program, not only where
-  loops are fused.
+\item \textbf{The program grows.} Functions are copied and more is
+  inlined, across the whole program, not only where loops are fused:
+  libquantum's text is three to four times as large
+  (Section~\ref{sec:fusion-later}). Link time was not measured.
 \item \textbf{Fusion is not always a gain.} Loops that each fit in the
   cache and together do not are better left apart, and the fusion pass
   does not judge that.
-\item \textbf{Without AVX2 the fused loops are not vectorized.} On
-  \flag{-march=corei7-avx} the gain is from fusion alone.
-\item Full link-time optimization only; x86-64 only.
+\item \textbf{Which loops wait for the link is decided file by file.} A
+  loop that becomes a neighbour of another only through link-time
+  inlining, and is neither the loop of a small routine nor one of a row
+  in its own function, is vectorized when its file is compiled and will
+  not be fused.
+\item Full link-time optimization only. Run on x86-64, and for AArch64
+  under an emulator; nothing was run on an AArch64 machine.
 \item The times are provisional, like the others in this document.
 \end{itemize}
 
-The tests are \path{llvm/test/Transforms/FlagVersioning/basic.ll},
-\path{llvm/test/Transforms/UnconditionalStores/basic.ll} and
-\path{clang/test/Driver/flto-loop-fusion.c}.
+The tests:
+
+\begin{itemize}
+\item \path{llvm/test/Transforms/FlagVersioning/basic.ll};
+\item \path{llvm/test/Transforms/UnconditionalStores/basic.ll};
+\item \path{llvm/test/Transforms/LoopDeferToLink/mark.ll};
+\item \path{llvm/test/Transforms/Inline/keep-callers-inlinable.ll};
+\item \path{strided-store-extract-cost.ll}, once in
+  \path{llvm/test/Transforms/LoopVectorize/X86/} and once in
+  \path{llvm/test/Transforms/LoopVectorize/AArch64/};
+\item \path{clang/test/Driver/flto-loop-fusion.c}.
+\end{itemize}
+
+\section{The loop advisor}
+\label{sec:advisor}
+
+The transformations of this document each help one kind of loop and do
+nothing for, or harm, another, and none of them judges that itself. The
+loop advisor is a report that does. It is made at link time, when the
+whole program is seen and before any loop has been changed, and it
+changes nothing.
+
+\subsection{What it reports}
+
+For array remapping, loop fusion, a least trip count for unrolled loops,
+and unconditional stores, it says whether the transformation can be
+applied and gives one of three verdicts, with the reason:
+
+\begin{center}
+\begin{tabular}{@{}p{34mm}p{114mm}@{}}
+\toprule
+Verdict & Meaning \\
+\midrule
+worth trying & It applies, and what is known of the loops matches the
+  cases in which it was measured to be a gain. \\
+not worth trying & It applies, but would not pay. Listed only with
+  \flag{-loop-advisor-all}. \\
+cannot tell & It applies, and what would decide is not known; usually a
+  number of iterations, which a profile would supply. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+``Worth trying'' is advice to measure, not a promise. The rules are the
+ones that the measurements in this document gave:
+
+\begin{center}
+\begin{tabular}{@{}p{34mm}p{114mm}@{}}
+\toprule
+Transformation & Worth trying when \\
+\midrule
+Array remapping & Every use of the arrays is understood (the test of the
+  pass itself, asked without changing anything), and at least one loop
+  sweeps the records in order, one record a step. \\
+Loop fusion & Loops of one function store to the same memory in the same
+  steps, or a function calls routines that are each one such loop one
+  after another; and the memory walked is larger than the second-level
+  cache. Not worth trying if it fits in the first-level cache; cannot
+  tell in between, or if the size is not known. \\
+A least trip count & The loop has a histogram of its trip counts, at
+  least half of its executions run fewer than 32 iterations, and no one
+  count is half of those: the rule of the unroller
+  (Section~\ref{sec:pgo}). \\
+Unconditional stores & A loop stores under a condition to memory that
+  every iteration loads, where the vectorizer cannot use a masked store.
+  Always ``cannot tell'': it was a gain only where the loop was then
+  vectorized. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With a profile the report also knows where the program spends its time.
+Loops that together are less than a hundredth of the instructions executed
+get ``not worth trying'', whatever else holds.
+
+\subsection{Options}
+
+\begin{center}
+\begin{tabular}{@{}p{56mm}p{20mm}p{72mm}@{}}
+\toprule
+Option & Of & Effect \\
+\midrule
+\flag{-flto-loop-advisor} & Clang & With \flag{-flto}: the link writes the
+  report to its standard error stream. When compiling, leaves the
+  vectorizing and unrolling of every loop to link time. Off by default. \\
+\flag{-flto-loop-advisor=}\emph{file} & Clang & The same, with the report
+  written to \emph{file}. \\
+\flag{-fno-lto-loop-advisor} & Clang & Cancels it. \\
+\flag{-lto-loop-advisor} & LLVM & Runs the pass in the full link-time
+  pipeline, before the loop transformations. \\
+\flag{-loop-advisor-output=}\emph{file} & LLVM & Where the report is
+  written. \\
+\flag{-loop-advisor-all} & LLVM & Lists every innermost loop, every
+  verdict including ``not worth trying'', and why an array cannot be
+  remapped. \\
+\flag{-loop-advisor-}\newline\flag{routine-size=}$n$ & LLVM & The most instructions in a
+  function for it to count as a routine that is one loop; 400 by
+  default. \\
+\flag{-passes=loop-advisor} & \texttt{opt} & The pass alone (a module
+  pass). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{How to use it}
+
+Give the option, with \flag{-flto}, to both the compilations and the link:
+
+\begin{lstlisting}
+clang -O3 -flto -flto-loop-advisor=report.txt -c a.c
+clang -O3 -flto -flto-loop-advisor=report.txt -c b.c
+clang -O3 -flto -flto-loop-advisor=report.txt -fuse-ld=lld a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Use a profile if there is one.} Add
+  \flag{-fprofile-use=}\emph{file} to the same commands. Without one, the
+  number of iterations is known only where it is constant, and most
+  verdicts on fusion are ``cannot tell''. For the advice on a least trip
+  count the profile must have trip count histograms
+  (\flag{-fprofile-loop-trip-histogram}, Section~\ref{sec:clang}).
+\item \textbf{The option changes how the program is compiled}, although
+  the report itself changes nothing: every loop is vectorized and
+  unrolled at link time, so that the report sees the loops as they were
+  written. Build without the option for anything but the report.
+\item \textbf{It needs full link-time optimization.} Without
+  \flag{-flto}, or with \flag{-flto=thin}, the compilation warns that the
+  option is ignored.
+\item It does not turn any transformation on. Each entry of the report
+  names the option to try.
+\end{itemize}
+
+\subsection{What a report looks like}
+
+For 519.lbm\_r, without a profile, shortened:
+
+\begin{lstlisting}
+Loop advisor: 20 innermost loops in ld-temp.o
+Caches: first level 32 KB, second level 256 KB
+Profile: none; how often loops run and how many iterations is known
+only where it is constant
+
+Array remapping: worth trying
+  2 arrays of 204 MB allocated in main: 1340000 records of 20 elements
+  of 8 bytes. Every use is understood.
+  19 loops sweep the records in order; with each element in an array
+  of its own they walk plain arrays.
+  Option: -farray-remapping.
+  loop: LBM_performStreamCollideTRT, loop at for.body
+    iterations: 1300000
+    walks memory in steps of 160 bytes, uses 156 of each
+    walks memory in steps of 160 bytes, uses 152 of each, stores
+    data walked: 396 MB
+  and 15 more that walk less data (-loop-advisor-all lists them)
+\end{lstlisting}
+
+For libquantum with a profile, one entry:
+
+\begin{lstlisting}
+Loop fusion: worth trying
+  10 loops in test_sum, in 2 groups; the loops of a group walk and
+  change the same memory in the same steps.
+  the loops walk 2.0 MB, more than the second-level cache (256 KB).
+  The function also makes 44 calls. Where they stand between the loops
+  and are made only when a global flag is set, -flto-loop-fusion makes
+  a version of the function without them.
+  Option: -flto-loop-fusion (loops are fused if they follow one another
+  and run the same number of times).
+  loop: test_sum, innermost loop 2
+    iterations: 131082 on average (profile)
+    walks memory in steps of 16 bytes, uses 8 of each, stores
+    data walked: 2.0 MB
+    share of the instructions executed: 3.1% (profile)
+\end{lstlisting}
+
+A loop is named by its function, by its source line if the program has
+debug information, and by the name of its first block or, where names
+were not kept, by its number among the innermost loops of the function.
+
+\subsection{What it was checked on}
+
+\begin{center}
+\begin{tabular}{@{}p{50mm}p{98mm}@{}}
+\toprule
+Program & Report \\
+\midrule
+519.lbm\_r & Array remapping: worth trying. The pass, run for real, makes
+  the program 2.5 times as fast. \\
+libquantum, no profile & Loop fusion: cannot tell, for the functions in
+  which the fusion pass fuses loops. \\
+libquantum, with a profile & Loop fusion: worth trying, for the same
+  functions; 2.0 MB walked. Fusion makes the program twice as fast. \\
+The profile benchmark of Section~\ref{sec:pgo}, with histograms & A least
+  trip count: worth trying, for the loop whose trip counts vary and not
+  for the one whose count is fixed. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Guidance and limits}
+
+\begin{itemize}
+\item \textbf{It was checked on the three programs it was written with.}
+  That it finds what was already known there says little about other
+  programs.
+\item \textbf{The rules are few and coarse.} The size of the caches comes
+  from the target (\flag{-march}); the memory walked is the number of
+  iterations times the step, for one execution of the loop.
+\item \textbf{It reports loops that the fusion pass will not fuse.} It
+  looks for loops over the same memory in one function, not for whether
+  they follow one another or run the same number of times. In 519.lbm\_r
+  it names six loops of \texttt{main} that run once.
+\item \textbf{Without a profile it cannot rule anything out for being
+  cold.}
+\item It needs the three branches of this work in one compiler, and is on
+  the branch that joins them (Section~\ref{sec:advisor-state}).
+\end{itemize}
+
+\subsection{State}
+\label{sec:advisor-state}
+
+The advisor, the marking of loops for the link, the two cost options, the
+inlining rule and the wide merged accesses are five commits on a branch,
+\texttt{loop-advisor}, that joins the three lines of work of this
+document: \texttt{unroll-binary-remainder}, \texttt{array-remapping} and
+\texttt{loop-fusion-lto}. The tests are
+\path{llvm/test/Transforms/LoopAdvisor/rows.ll} and \path{remapping.ll},
+and \path{clang/test/Driver/flto-loop-advisor.c}.
 
 \end{document}

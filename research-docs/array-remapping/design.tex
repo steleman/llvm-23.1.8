@@ -334,6 +334,48 @@ compilation then warns that it is ignored, and behaves as if it had not
 been given. A link with \flag{-flto=thin} ignores it without a warning of
 its own.
 
+\section{A target without masked stores}
+\label{sec:neon}
+
+This, too, was found by running the pass, for AArch64.
+
+The main loop of 519.lbm\_r tests whether a cell is an obstacle, and
+stores to the same 19 places of the other grid on both sides of the test.
+With AVX2 the vectorizer keeps the test as a mask and uses masked loads
+and stores; with SVE likewise. NEON has neither. There the vectorizer's
+cost for the remapped loop, two cells at a time, was 720 against 294 for
+one cell, and the loop stayed scalar. The new layout alone, without
+vectorization, is a loss: the program executed 369 instructions a cell
+where the old layout needs 332.
+
+The loop does not need masks. The vectorizer has two transformations of
+its plan for exactly this shape: stores to one address under
+complementary conditions become one unconditional store of a selected
+value, and loads that both sides make become one load. They did their
+work here. But the stores and loads had been planned as one operation for
+each element, because a conditional access on a target without masked
+ones is done that way, and they stayed so when they were no longer
+conditional. Of the 720, 190 were for 19 such stores and 108 for 18 such
+loads.
+
+The change is in those two transformations: an access that they make
+unconditional becomes a wide load or store if its addresses over the
+iterations follow one another, which is what it would have been without
+the test in the source. The stores are converted when all groups have
+been looked at, because the check that a store may be sunk past the
+accesses between knows the stores of other groups only in their first
+form. \flag{-vplan-widen-merged-mem-ops=0} turns the change off.
+
+With it the loop costs 458, is vectorized, and the program executes 263
+instructions a cell with the same result file. (These counts are from
+\texttt{qemu-aarch64} for \flag{-mcpu=neoverse-n1} over 10 time steps,
+and include start-up and the writing of the result. There are no times:
+no AArch64 machine was available.) Code for AVX2 is unchanged.
+
+The change is to the loop vectorizer and acts on every program. Three of
+LLVM's own tests of these transformations changed with it, and now expect
+one wide load where they expected two loads and two insertions.
+
 \section{What was considered and rejected}
 
 \begin{itemize}
@@ -520,8 +562,11 @@ reasons that have nothing to do with the layout:
   program would not have. \flag{-fno-trapping-math} removes the
   assumption.
 \item The loop needs 19 run-time checks that the two grids do not
-  overlap, and the vectorizer allows 15.
-  \flag{--param vect-max-version-for-alias-checks=32} raises the limit.
+  overlap, and the vectorizer allows 15. The limit was settable only as
+  \flag{--param vect-max-version-for-alias-checks=}$n$. A sixth patch
+  adds \flag{-fruntime-overlap-check=}$n$, an ordinary option that
+  overrides the parameter; with a limit of 19 or more the loop is
+  vectorized, with 18 or less it is not.
 \end{itemize}
 
 With both, the main loop is vectorized in the new layout and still not in
@@ -621,9 +666,10 @@ number of allocations, records, elements and uses.
 \label{sec:limits}
 
 \begin{itemize}
-\item \textbf{One program, one architecture.} Only 519.lbm\_r on x86-64
-  has been built with the pass. It has not been tried on AArch64 or
-  RISC-V, or on any other program.
+\item \textbf{One program.} Only 519.lbm\_r has been built with the
+  pass: for x86-64, where it was run and timed, and for AArch64, where it
+  was run under an emulator (Section~\ref{sec:neon}). It has not been
+  tried for RISC-V, or on any other program.
 \item \textbf{\texttt{malloc} with a constant size only.} Not
   \texttt{calloc}, \texttt{realloc}, C++ \texttt{new}, arrays whose size
   is computed at run time, global arrays or arrays on the stack. A size
