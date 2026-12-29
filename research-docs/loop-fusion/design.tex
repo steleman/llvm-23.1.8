@@ -528,6 +528,51 @@ what 63 of LLVM's tests of the cost model and the vectorizer expect, and
 its effect was measured on this program only. On the program without
 fusion it was a small loss: 4 percent more instructions.
 
+\subsection{With SVE: a masked store in place of a scatter}
+
+\emph{And with SVE?} On a processor with SVE the loops were vectorized
+too, but with NEON. For scalable vectors the vectorizer could load the
+states with one structure load, and could store them only with a scatter,
+which the AArch64 cost model prices at 10 an element, and 13 for
+\flag{neoverse-v2}. Those prices are set processor by processor and were
+left alone: there was no machine to measure a scatter on.
+
+There is a third way to store one field of every record, which the
+vectorizer has for fixed-width vectors and did not have for scalable
+ones: interleave the values with nothing for the field that is not
+stored, and store the wide vector under a mask that is false for that
+field. The store is contiguous, and the amplitudes next to the states are
+not written. For scalable vectors the mask is an interleaving of two
+masks, the mask of the block (or all true) for the members that are
+stored and all false for the others. The cost model of AArch64 gives the
+form a cost: a masked store of the wide vector, and the ZIPs. The code
+for one gate is
+
+\begin{lstlisting}
+ld2d  { z2.d, z3.d }, p0/z, [x10]   ; amplitudes and states apart
+and   z6.d, z2.d, z0.d
+cmpeq p3.d, p0/z, z6.d, #0
+eor   z6.d, z2.d, z1.d
+sel   z2.d, p3, z2.d, z6.d
+zip1  z4.d, z2.d, z0.d              ; states at every second place
+zip2  z2.d, z2.d, z0.d
+st1d  { z4.d }, p1, [x10]           ; p1, p2: every second element
+st1d  { z2.d }, p2, [x10, #1, mul vl]
+\end{lstlisting}
+
+with the two predicates set up before the loop. One other pass had to be
+taught about it: VectorCombine rewrote an interleaving of two constant
+masks as a bitcast of a vector of 2-bit integers, from which the backend
+cannot make a predicate.
+
+Whether this is better than NEON depends on the length of the vectors. A
+loop of four fused gates executes, for each record, 9.1 instructions with
+NEON; with this form 11.6 if the vectors have 128 bits and 5.6 if they
+have 256. The cost model comes to the same order: it chooses the form for
+\flag{neoverse-v1} (256 bits) and NEON for \flag{neoverse-v2} and
+\flag{neoverse-n2} (128 bits). \flag{-aarch64-sve-masked-gap-stores=0}
+takes the cost away again.
+
 \subsection{An inlining decision on the threshold}
 
 \emph{Does it work for AArch64?} The first link for AArch64 fused 10
@@ -651,12 +696,13 @@ Target & Before & After \\
 \flag{-march=corei7-avx} & 2.91 & 2.22 \\
 \flag{-march=native} (AVX2) & 1.47 & 1.46 \\
 \flag{-mcpu=neoverse-n1}, old and new store cost & 2.49 & 2.34 \\
+\flag{-mcpu=neoverse-v1}, 256-bit SVE, without and with the masked store & 1.76 & 1.16 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The AArch64 row is from \texttt{qemu-aarch64} with an instruction
-counter, both with the inlining rule; without the rule only 10 loops were
+The AArch64 rows are from \texttt{qemu-aarch64} with an instruction
+counter, all with the inlining rule; without the rule only 10 loops were
 fused there. No AArch64 machine was available, so there are no times for
 it. On \flag{-march=corei7-avx} the time on the loaded machine went from
 about 2.0 to about 1.9 seconds.
