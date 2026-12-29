@@ -52,7 +52,8 @@ the companion document, \texttt{design}.
 A second, separate line of work is described in
 Section~\ref{sec:remap}: \emph{array remapping}, a link-time
 transformation that lays a heap array of records out as a record of
-arrays, with its option \flag{-farray-remapping}. Unlike the options
+arrays, with its option \flag{-farray-remapping}, and the same
+transformation in GCC, \flag{-fremap-arrays}. Unlike the options
 above it gave a large gain on the program it was written for, but it has
 been tried on that one program only. Its design is in a document of its
 own, \path{research-docs/array-remapping/design}.
@@ -842,6 +843,100 @@ The pass found two arrays of 1,340,000 records of 20 doubles and rewrote
 450 loads and stores. The main loop lost its 76 gathers. First-level cache
 misses on loads rose from 7.6 million to 101.7 million, because the loop
 now walks about 40 streams of memory; last-level misses did not rise.
+
+\subsection{In GCC: \flag{-fremap-arrays}}
+\label{sec:remap-gcc}
+
+The same transformation exists for GCC 16.2.1, as one commit on top of
+that release with the large code model patches. The new file is
+\path{gcc/ipa-remap-arrays.cc}.
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-fremap-arrays} & Runs the pass. Off by default and not enabled at
+  any optimization level. \\
+\flag{-fno-remap-arrays} & Cancels it. \\
+\flag{-fdump-ipa-remap-arrays} & Writes what the pass did, or the reason
+  it did nothing with the statement that stopped it. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Use it with \flag{-flto}, and give it on the link command:
+
+\begin{lstlisting}
+gcc -O3 -flto -c a.c
+gcc -O3 -flto -c b.c
+gcc -O3 -flto -fremap-arrays a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{It needs no option at compile time.} GCC with \flag{-flto}
+  vectorizes at link time, so nothing has to be held back.
+\item \textbf{It works on one partition.} GCC splits a large program into
+  partitions at link time, and the pass does nothing unless everything it
+  has to follow is in the partition it runs in. A small program is one
+  partition; for a large one, \flag{-flto-partition=one} puts the whole
+  program in one.
+\item \textbf{The conditions are those given above for LLVM}, with one
+  addition: the address of a static pointer variable may be passed to a
+  function of the program that only loads and stores through it.
+\end{itemize}
+
+\textbf{Two options of GCC that matter with it.} On 519.lbm\_r GCC does
+not vectorize the main loop in the new layout until both are given. They
+are existing options, and neither is specific to this pass:
+
+\begin{center}
+\begin{tabular}{@{}p{80mm}p{68mm}@{}}
+\toprule
+Option & Why the loop needs it \\
+\midrule
+\flag{-fno-trapping-math} & The loop has a branch with floating-point
+  arithmetic in one arm; by default GCC will not execute it
+  unconditionally. This option changes no result unless the program
+  enables floating-point traps. \\
+\flag{--param}\newline
+\flag{vect-max-version-for-alias-checks=32} & The loop
+  needs 19 run-time checks for overlap; the default allows 15. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+When the loop is vectorized, GCC contracts multiplications and additions
+into fused operations by default, and that can change the last bits of the
+results compared with the scalar loop. The option
+\path{-ffp-contract=off} keeps them identical, at some cost in speed.
+
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, under a load
+average of about 34:
+
+\begin{center}
+\begin{tabular}{@{}p{64mm}rrr@{}}
+\toprule
+Build & Seconds & Cycles/cell & Instr./cell \\
+\midrule
+Original                                    & 4.44 & 209.6 & 342.1 \\
+\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
+With the two options: original              & 4.88 & 224.9 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The result file is identical with and without \flag{-fremap-arrays} in
+the first pair. The pass matches the source remapped by hand in both
+pairs. It was run on this one program and on three tests
+in \path{gcc/testsuite/gcc.dg/ipa/}, on x86-64 only.
+
+\textbf{Loop unrolling in GCC.} No option was added there. GCC's
+\flag{-funroll-loops} already enters the leftover iterations of a loop
+unrolled at run time through a sequence of peeled copies of the body
+selected by the remainder, which is the layout that this document calls
+the chain.
 
 \subsection{Guidance and limits}
 \label{sec:remap-limits}

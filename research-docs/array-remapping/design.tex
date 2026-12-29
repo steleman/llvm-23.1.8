@@ -19,7 +19,7 @@
 
 \title{Design Document\\[4pt]
 \large Array remapping: heap arrays of records laid out as records of
-arrays,\\ at link time, in LLVM and Clang}
+arrays,\\ at link time, in LLVM and Clang, and in GCC}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
 \date{28 December 2026}
@@ -48,6 +48,12 @@ why it runs only in full link-time optimization. It has been run on one
 program and on one architecture; Section~\ref{sec:limits} lists what it
 does not handle. The options are also described in the companion document,
 \texttt{flags\_and\_knobs}.
+
+The same transformation was then written for GCC 16.2.1, as
+\flag{-fremap-arrays}. Section~\ref{sec:gcc} describes what differs
+there. It gives the same result on 519.lbm\_r and matches the source
+remapped by hand, but GCC's vectorizer needs two further options before
+it uses the new layout, and gains less from it than LLVM's does.
 \end{abstract}
 
 \tableofcontents
@@ -447,6 +453,136 @@ On this machine the saving is far greater than that cost. A machine with a
 smaller cache, or one whose prefetcher follows fewer streams, could
 decide differently, and this was not measured.
 
+\section{The same transformation in GCC}
+\label{sec:gcc}
+
+The pass was written a second time for GCC 16.2.1, as
+\path{gcc/ipa-remap-arrays.cc} with the option \flag{-fremap-arrays}. The
+algorithm is the one described above. This section records what had to be
+different, and what GCC then does with the result.
+
+\subsection{Where it runs}
+
+It is a late interprocedural pass. With \flag{-flto}, GCC divides the
+program into partitions and such a pass sees one of them. The pass
+therefore needs no option to say that the whole program is present: it
+does nothing unless every function and variable that it has to follow is
+local to the partition it runs in. A small program such as 519.lbm\_r is
+one partition. The option has to be on the link command.
+
+GCC with \flag{-flto} does not vectorize until link time, so the problem
+of Section 6 does not exist there, and the option changes nothing at
+compile time.
+
+\subsection{Dividing without a division}
+
+In LLVM, scalar evolution describes an address as a recurrence, and
+dividing the recurrence by the size of a record is symbolic. GCC's pass
+works on the statements directly and has no such description to divide.
+It does two things in its place.
+
+\begin{itemize}
+\item \textbf{What a name is a multiple of.} For every integer name of a
+  function the pass computes the greatest number that it is known to be a
+  multiple of, by iterating to a fixed point over the statements: a
+  constant is a multiple of itself, a sum of the greatest common divisor
+  of its terms, a product of the product, and a loop variable of the
+  greatest common divisor of what flows into it. The loop variable of
+  519.lbm\_r, which starts at 0 and steps by 20, is a multiple of 20.
+\item \textbf{A second loop variable.} To get the record number, each name
+  in an address is divided exactly by building the quotient from the
+  statements that built the name: the quotient of a sum is the sum of the
+  quotients, and the quotient of a loop variable is a new loop variable
+  whose initial value and step are the quotients of the old ones. For
+  519.lbm\_r that is a variable that starts at 0 and steps by 1. No
+  division is left in the program.
+\end{itemize}
+
+\subsection{A pointer variable passed by address}
+
+GCC does not inline the function of 519.lbm\_r that allocates a grid, so
+at link time that function still stores the result of \texttt{malloc}
+through a parameter, and the callers pass the addresses of the two global
+pointer variables. The pass accepts this: a parameter that is the address
+of such a variable at every call, and that is only loaded and stored
+through, is followed like the variable itself. The LLVM pass does not
+need this case and does not have it.
+
+\subsection{What GCC's vectorizer needs}
+
+With the new layout GCC still does not vectorize the main loop, for two
+reasons that have nothing to do with the layout:
+
+\begin{itemize}
+\item The loop has a branch (a cell is an obstacle or it is not), and the
+  arithmetic in one arm is floating point. GCC assumes by default that
+  floating-point operations can trap, and will not execute them where the
+  program would not have. \flag{-fno-trapping-math} removes the
+  assumption.
+\item The loop needs 19 run-time checks that the two grids do not
+  overlap, and the vectorizer allows 15.
+  \flag{--param vect-max-version-for-alias-checks=32} raises the limit.
+\end{itemize}
+
+With both, the main loop is vectorized in the new layout and still not in
+the old one.
+
+\subsection{What was measured in GCC}
+
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, GCC 16.2.1, on
+the same machine under a load average of about 34.
+
+\begin{center}
+\begin{tabular}{@{}p{72mm}rrr@{}}
+\toprule
+Build & Seconds & Cycles per cell & Instructions per cell \\
+\midrule
+Original                                    & 4.44 & 209.6 & 342.1 \\
+\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
+Source remapped by hand                     & 3.33 & 150.2 & 339.0 \\
+\midrule
+With the two options above: original        & 4.88 & 224.9 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
+With the two options: remapped by hand      & 3.08 & 132.3 & 140.7 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item In both groups the pass matches the source remapped by hand.
+\item Without the two options the instruction count does not change: the
+  gain of 1.4 times comes from the layout of the memory alone.
+\item With them the instruction count falls from 334 to 140 for a cell,
+  but the time gains little more. LLVM reached 109 instructions for a
+  cell on this loop.
+\end{itemize}
+
+\textbf{Results.} Built with \flag{-O3 -march=native -flto}, the program
+with \flag{-fremap-arrays} writes the same result file as the program
+without it, byte for byte, for 20 and for 60 time steps. When the main
+loop is vectorized the result file differs from the scalar one in the last
+bits. That is GCC's contraction of multiplications and additions into
+fused operations, which it applies differently to vector and scalar code,
+and not the pass: the files of the pass and of the source remapped by hand
+are identical to each other, and with \flag{-ffp-contract=off} all three
+builds give the same file.
+
+\subsection{Tests and state}
+
+Three tests in \path{gcc/testsuite/gcc.dg/ipa/}:
+\path{remap-arrays-1.c} (records of three doubles with a margin, a static
+pointer, functions that are not inlined), \path{remap-arrays-2.c} (two
+arrays that change places) and \path{remap-arrays-3.c} (four arrays that
+must be left alone). Each runs its program and checks what the pass said.
+They pass in GCC's test harness.
+
+The rest of GCC's test suite was not run with the pass, apart from one run
+of the group that these tests are in. The pass was run on x86-64 only. It
+has the limits of Section~\ref{sec:limits}, and does not split loads and
+stores of vectors, which do not occur at that point in GCC. The work is
+one commit on top of GCC 16.2.1 with the large code model patches, kept as
+a patch; it is not in a public repository yet.
+
 \section{Tests}
 \label{sec:tests}
 
@@ -523,7 +659,11 @@ result, the same instruction count, and 2.5 times the speed of the
 ordinary build on the machine used. Its conditions are narrow, and it has
 been tried on one program.
 
-The work is on a local branch, \texttt{array-remapping}, in two commits,
+The GCC version of the pass reaches the same layout and the same result.
+There the gain on this machine is 1.4 times, and what limits it is GCC's
+vectorizer, not the layout.
+
+The LLVM work is on the branch \texttt{array-remapping}, in two commits,
 \texttt{8cdefa7badd5} (the pass) and \texttt{5912f8a23583} (the Clang
 option), each also kept as a patch.
 
