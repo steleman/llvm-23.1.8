@@ -49,6 +49,16 @@ static cl::opt<bool>
                                    " callsites processed by inliner but decided"
                                    " to be not inlined"));
 
+// For -flto-loop-fusion: routines are inlined where they are called in a
+// row, and what is inlined into a routine first must not make it too large
+// for that.  The decision is taken from whether inlining would stop the
+// caller from being inlined in two or more places, and not from a comparison
+// of costs, which a difference of a few units between targets turns over.
+static cl::opt<bool> KeepCallersInlinable(
+    "inline-keep-callers-inlinable", cl::init(false), cl::Hidden,
+    cl::desc("Do not inline into a function what would stop it from being "
+             "inlined into two or more of its callers"));
+
 static cl::opt<bool> EnableInlineDeferral("inline-deferral", cl::init(false),
                                           cl::Hidden,
                                           cl::desc("Enable deferred inlining"));
@@ -176,7 +186,8 @@ std::optional<llvm::InlineCost> static getDefaultInlineAdvice(
   };
   return llvm::shouldInline(
       CB, CalleeTTI, GetInlineCost, ORE,
-      Params.EnableDeferral.value_or(EnableInlineDeferral));
+      Params.EnableDeferral.value_or(EnableInlineDeferral) ||
+          KeepCallersInlinable);
 }
 
 std::unique_ptr<InlineAdvice>
@@ -349,6 +360,9 @@ shouldBeDeferred(Function *Caller, TargetTransformInfo &CalleeTTI,
 
   if (!InliningPreventsSomeOuterInline)
     return false;
+
+  if (KeepCallersInlinable && NumCallerUsers >= 2)
+    return true;
 
   // If all outer calls to Caller would get inlined, the cost for the last
   // one is set very low by getInlineCost, in anticipation that Caller will

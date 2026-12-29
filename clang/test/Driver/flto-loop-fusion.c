@@ -44,11 +44,13 @@
 // WAIT-NOT: "-vectorize-slp"
 // LINK: "-plugin-opt=-lto-loop-fusion"
 // LINK: "-plugin-opt=-inline-keep-recursion-apart"
+// LINK: "-plugin-opt=-inline-keep-callers-inlinable"
 // LINK: "-plugin-opt=-x86-fold-extract-into-store-cost"
 // NOLINK-NOT: "-plugin-opt=-lto-loop-fusion"
 // RACES: "-plugin-opt=-lto-loop-fusion-unconditional-stores"
 // NORACES-NOT: "-plugin-opt=-lto-loop-fusion-unconditional-stores"
 // ARM: "-plugin-opt=-lto-loop-fusion"
+// ARM: "-plugin-opt=-aarch64-fold-extract-into-store-cost"
 // ARM-NOT: x86-fold-extract-into-store-cost
 // MARK-NOT: "-fno-unroll-loops"
 // MARK: "-mllvm" "-defer-candidate-loops-to-link"

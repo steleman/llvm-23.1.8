@@ -1161,6 +1161,8 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
         Args.MakeArgString(Twine(PluginOptPrefix) + "-lto-loop-fusion"));
     CmdArgs.push_back(Args.MakeArgString(Twine(PluginOptPrefix) +
                                          "-inline-keep-recursion-apart"));
+    CmdArgs.push_back(Args.MakeArgString(Twine(PluginOptPrefix) +
+                                         "-inline-keep-callers-inlinable"));
     // Fused loops over records store to data that is not contiguous. Where
     // there are no scatters such a store is done element by element, and
     // the vectorizer is told what that costs: the store takes the element
@@ -1168,6 +1170,9 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
     if (ToolChain.getTriple().isX86())
       CmdArgs.push_back(Args.MakeArgString(
           Twine(PluginOptPrefix) + "-x86-fold-extract-into-store-cost"));
+    else if (ToolChain.getTriple().isAArch64())
+      CmdArgs.push_back(Args.MakeArgString(
+          Twine(PluginOptPrefix) + "-aarch64-fold-extract-into-store-cost"));
     if (Args.hasFlag(options::OPT_fallow_store_data_races,
                      options::OPT_fno_allow_store_data_races, false))
       CmdArgs.push_back(

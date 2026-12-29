@@ -34,6 +34,11 @@ using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "aarch64tti"
 
+static cl::opt<bool> FoldExtractIntoStore(
+    "aarch64-fold-extract-into-store-cost", cl::init(false), cl::Hidden,
+    cl::desc("In the cost model, take an element that is extracted only to "
+             "be stored from the vector register by the store itself"));
+
 static cl::opt<bool> EnableFalkorHWPFUnrollFix("enable-falkor-hwpf-unroll-fix",
                                                cl::init(true), cl::Hidden);
 
@@ -4326,6 +4331,14 @@ InstructionCost AArch64TTIImpl::getVectorInstrCostHelper(
     if (Index == 0 && !Val->getScalarType()->isIntegerTy())
       return 0;
 
+    // An element that is extracted only to be stored needs no move to a
+    // general register: the low element is stored from the register as a
+    // scalar (STR), and another one with ST1 of a single lane.
+    if (FoldExtractIntoStore && VIC == TTI::VectorInstrContext::Store &&
+        Opcode == Instruction::ExtractElement &&
+        Val->getScalarSizeInBits() != 1 && CostKind != TTI::TCK_CodeSize)
+      return Index == 0 ? 0 : 1;
+
     // This is recognising a LD1 single-element structure to one lane of one
     // register instruction. I.e., if this is an `insertelement` instruction,
     // and its second operand is a load, then we will generate a LD1, which
@@ -4524,6 +4537,12 @@ InstructionCost AArch64TTIImpl::getScalarizationOverhead(
     TTI::VectorInstrContext VIC) const {
   if (isa<ScalableVectorType>(Ty))
     return InstructionCost::getInvalid();
+  // Elements that are extracted to be stored: each as the store finds it.
+  if (FoldExtractIntoStore && VIC == TTI::VectorInstrContext::Store &&
+      Extract && !Insert && CostKind != TTI::TCK_CodeSize &&
+      Ty->getScalarSizeInBits() != 1)
+    return BaseT::getScalarizationOverhead(Ty, DemandedElts, Insert, Extract,
+                                           CostKind, ForPoisonSrc, VL, VIC);
   if (Ty->getElementType()->isFloatingPointTy())
     return BaseT::getScalarizationOverhead(Ty, DemandedElts, Insert, Extract,
                                            CostKind);
