@@ -1,0 +1,670 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+  frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2mm,
+  xrightmargin=2mm,aboveskip=8pt,belowskip=8pt,showstringspaces=false}
+\newcommand{\flag}[1]{\texttt{#1}}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\title{Design Document\\[4pt]
+\large Array remapping: heap arrays of records laid out as records of
+arrays,\\ at link time, in LLVM and Clang, and in GCC}
+\author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
+Claude Fable 5.2 (Anthropic)}
+\date{28 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This document records the design of a prototype on LLVM 23.1.8:
+a link-time pass called \texttt{array-remapping}, and a Clang option,
+\flag{-farray-remapping}, that turns it on. The pass finds heap arrays that a program
+uses as arrays of records, and lays them out again so that each field of
+the records is an array of its own. The program's source is not changed. A
+loop over the records then reads and writes a few arrays one element at a
+time, and the loop vectorizer can use plain vector loads and stores where
+it needed gathers.
+
+The pass was written for the benchmark 519.lbm\_r. Built with it, the
+program writes the same result file and its 60 time steps take 1.28
+seconds where they took 3.19: 2.5 times faster, and the same as a version
+of the source that was remapped by hand.
+
+The pass changes nothing unless it can account for every use of the arrays
+in the whole program. That is the whole of its safety argument, and it is
+why it runs only in full link-time optimization. It has been run on one
+program and on one architecture; Section~\ref{sec:limits} lists what it
+does not handle. The options are also described in the companion document,
+\texttt{flags\_and\_knobs}.
+
+The same transformation was then written for GCC 16.2.1, as
+\flag{-fremap-arrays}. Section~\ref{sec:gcc} describes what differs
+there. It gives the same result on 519.lbm\_r and matches the source
+remapped by hand, but GCC's vectorizer needs two further options before
+it uses the new layout, and gains less from it than LLVM's does.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Problem}
+
+519.lbm\_r simulates a fluid on a grid of $100 \times 100 \times 130$
+cells. A cell has 20 values of type \texttt{double}: 19 distribution
+functions and a word of flags. The program keeps two such grids in two
+heap arrays and addresses value $e$ of cell $(x,y,z)$ with a macro:
+
+\begin{lstlisting}
+#define CALC_INDEX(x,y,z,e) ((e)+N_CELL_ENTRIES*((x)+ \
+                             (y)*SIZE_X+(z)*SIZE_X*SIZE_Y))
+\end{lstlisting}
+
+so the 20 values of a cell are next to one another: an array of records.
+The main loop visits the cells in order. For each it reads the 20 values
+of the cell from one grid and writes 19 values into the other grid, each
+into a \emph{different neighbouring cell}:
+
+\begin{lstlisting}
+for (i = 0; i < 20 * CELLS; i += 20) {
+    ... src[i + C], src[i + N], src[i + S], ...        /* one cell */
+    dst[i + C]                 = ...;
+    dst[i + N + 20 * SIZE_X]   = ...;   /* the cell to the north */
+    dst[i + S - 20 * SIZE_X]   = ...;   /* the cell to the south */
+    ...
+}
+\end{lstlisting}
+
+No iteration reads what another has written: the loop has no dependence
+that is carried from one iteration to the next. It can be vectorized. But
+to do four cells at once, the vectorizer needs value $e$ of four
+consecutive cells in one vector register, and in this layout they are 160
+bytes apart. It has two ways to get them there, and both are slow: a
+gather, or a load of whole cells followed by shuffles. The compiled main
+loop of the ordinary build contains 76 gathers.
+
+If instead each of the 20 values had an array of its own, value $e$ of
+four consecutive cells would be four consecutive doubles, and one vector
+load would fetch them. This is the classical change from an array of
+structures to a structure of arrays. In the source it is a change to one
+macro and to the step of the loop; a programmer can make it, and
+Section~\ref{sec:measured} measures that. The question here is whether the
+compiler can make it without the programmer.
+
+\section{The transformation}
+
+Let an allocation hold $F$ records of $K$ elements each, every element of
+$s$ bytes. Element $e$ of record $c$ is at byte offset
+\[
+  s\,(K c + e)
+\]
+from the start of the allocation. The pass moves it to
+\[
+  s\,(F e + c).
+\]
+For $0 \le c < F$ and $0 \le e < K$ this is a one-to-one mapping of the
+$F K$ elements of the allocation onto themselves: a permutation. The size
+of the allocation does not change, nothing is copied at run time, and no
+memory is added. The allocation is simply used differently, by every
+instruction that touches it.
+
+For 519.lbm\_r, $s = 8$, $K = 20$ and $F = 1{,}340{,}000$: the 1,300,000
+cells of the grid and a margin of 20,000 cells on either side, which the
+program allocates so that the writes into neighbouring cells at the two
+ends of the grid stay inside the allocation.
+
+The margin shows why the mapping is stated from the start of the
+allocation. The program does not keep the pointer that \texttt{malloc}
+returned: it adds the margin to it and keeps that. So the pointers that
+the loops use point into the middle of the allocation, and record numbers
+relative to them can be negative. The rule the pass uses is:
+
+\begin{itemize}
+\item a pointer that is $R$ records into the allocation becomes a pointer
+  that is $R$ \emph{elements} into it;
+\item an access at $c$ records and $b$ bytes from such a pointer, with $b$
+  less than the size of a record, is to element $e = \lfloor b / s
+  \rfloor$, and goes to $s\,(F e + c) + (b \bmod s)$ bytes from the
+  remapped pointer.
+\end{itemize}
+
+Seen from the start of the allocation this is the permutation above,
+whatever $R$ is. The pass never needs to know $R$.
+
+\section{Why the whole program}
+
+The transformation is correct only if \emph{every} read and write of the
+memory uses the new layout. One instruction that still uses the old one
+reads the wrong element. So the pass has to find every use of the arrays,
+and that needs the whole program:
+
+\begin{itemize}
+\item in 519.lbm\_r the arrays are allocated in one function, their
+  addresses kept in two global variables, exchanged by a third function
+  after every time step, and read and written in six more, in two source
+  files;
+\item a compilation of one source file cannot know what the other file
+  does with a pointer that it is given.
+\end{itemize}
+
+A transformation that only looked at the loop, and reordered its accesses
+there, would have to copy the data into the new layout before the loop and
+back after it, which costs more than it saves. The layout has to change
+for the lifetime of the array.
+
+Hence full link-time optimization, where one module holds the program and
+the linker has said which symbols the outside can see. The pass uses
+exactly that information: functions and variables with internal linkage
+are known completely, and anything else is not.
+
+\section{The pass}
+
+The pass is \path{llvm/lib/Transforms/IPO/ArrayRemapping.cpp}, about 740
+lines. It works in four steps, and any failure in the first three leaves
+the module untouched.
+
+\subsection{Step 1: tracking}
+
+The pass starts from a call of \texttt{malloc} whose size is a constant,
+and closes the set of pointer values that may point into that memory over
+their uses. Each use must be one of these:
+
+\begin{center}
+\begin{tabular}{@{}p{58mm}p{92mm}@{}}
+\toprule
+Use & What follows \\
+\midrule
+Pointer arithmetic, a PHI, a select & The result is tracked too. \\
+A load or a store through the pointer, of a value that is not a pointer &
+  An \emph{access}, to be remapped. \\
+A store of the pointer into a global variable with internal linkage, or
+  into an alloca & The variable is a \emph{slot}: it must only ever be
+  loaded and stored, and every pointer loaded from it is tracked. \\
+An argument of a function with internal linkage whose address is not
+  taken & The parameter is tracked, in that function. \\
+A return from such a function & Every call of it is tracked. \\
+A comparison & The other operand must be tracked or null. \\
+\texttt{free} & Allowed. \\
+Lifetime and assume-like intrinsics & Ignored. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Anything else ends the attempt: a call of a function that is not in the
+program, a conversion of the pointer to an integer, \texttt{memset} or
+\texttt{memcpy}, a volatile or atomic access, a load of a pointer out of
+the array, a store into a variable that the outside can see.
+
+The closure also runs the other way. Whatever \emph{meets} a tracked
+pointer must be one: the other values that come into a PHI, the other
+values stored into a slot, the arguments at the other calls of a function.
+Each must be tracked, or null, or lead back to another \texttt{malloc} of
+a constant size, which then joins the group and is remapped with it. All
+allocations of a group must have the same size, since they share the code
+that uses them and so must share $F$. In 519.lbm\_r the two grids meet in
+the exchange after each time step and form one group.
+
+\subsection{Step 2: addresses}
+
+For every use the pass asks scalar evolution for the address, and takes it
+apart into
+\[
+  \text{address} = \text{base} + \text{constant} + \text{varying part}.
+\]
+The base must be a tracked value that is not itself arithmetic: an
+argument, a pointer loaded from a slot, an allocation, a PHI. The constant
+is collected from wherever scalar evolution left it, including the start
+of a recurrence: the address \texttt{\{1600008,+,160\}} is the constant
+1,600,008 and the varying part \texttt{\{0,+,160\}}.
+
+When a base is a PHI or a select, the values that come into it are made
+uses of their own, so that they too are counted in elements. This is how
+the exchange of the two grids is handled when it has become a pair of PHIs
+in a loop.
+
+\subsection{Step 3: the record}
+
+The pass is not told what a record is. It works it out:
+
+\begin{itemize}
+\item The size of an element, $s$, is the largest size of any access.
+\item The size of a record is the greatest number that divides the varying
+  part of every address, every constant by which a pointer is moved other
+  than for an access, and the size of the allocation.
+\end{itemize}
+
+For the varying parts this needs the greatest constant that an expression
+is known to be a multiple of. Scalar evolution has such a query, but only
+for powers of two: it reports 32 for a stride of 160. The pass therefore
+computes it itself, over sums, products and recurrences.
+
+For 519.lbm\_r the result is 160 bytes, 20 elements, without the pass
+having seen the number 20 anywhere.
+
+The attempt ends here if a record would be fewer than two elements, if a
+varying part is not a whole number of records, if a pointer is moved by a
+part of a record, or if an access lies across two elements.
+
+\subsection{Step 4: rewriting}
+
+Every use gets a new address, computed from its base with the rule of
+Section 2 and expanded into instructions by the scalar evolution
+expander. The old arithmetic is deleted when nothing else uses it.
+
+\textbf{Vectors.} A vectorizer that ran earlier may have made one load or
+store of several neighbouring elements of a record. They are no longer
+neighbours. Such an access is replaced by one load or store for each
+element, with the vector built or taken apart around them.
+
+\textbf{Promises.} Before rewriting, the pass removes what the module
+claims about the pointers that is no longer true. An element's address is
+aligned as an element is and no better, so larger alignments on accesses,
+parameters, call arguments, return values and loaded pointers are reduced
+or removed. Attributes that name ranges of bytes are removed. The pointer
+that \texttt{malloc} returns keeps its alignment: it does not move.
+
+After a group is remapped, the analyses of every function are invalidated
+and the pass goes on to the next allocation.
+
+\section{Where it runs}
+
+The pass is in the full link-time pipeline, behind the option
+\flag{-array-remapping}, which is off by default. It runs after the
+program has been internalized, after inlining, and after the pass that
+breaks up allocas, and before the loop optimizations:
+
+\begin{itemize}
+\item \emph{After inlining}, because by then the small functions that
+  allocate, exchange and free the arrays are part of their callers, and
+  the slots are easy to follow.
+\item \emph{Before the loop optimizations}, because they are what the new
+  layout is for.
+\end{itemize}
+
+An instruction combining pass runs after it to tidy the new arithmetic.
+
+\section{Vectorization has to wait}
+
+This was not foreseen and was found by running the pass.
+
+Clang vectorizes loops when it compiles a source file, before link time.
+For 519.lbm\_r it vectorizes the main loop for the old layout, with
+gathers. When the pass then runs at link time it finds pointer arithmetic
+on vectors of addresses, which it does not handle, and declines. Even if
+it handled them, the result would be a loop that gathers from addresses
+that have become consecutive, and the vectorizer does not run a second
+time on a loop that is already vectorized.
+
+So the option does two things:
+
+\begin{center}
+\begin{tabular}{@{}p{30mm}p{120mm}@{}}
+\toprule
+When & \flag{-farray-remapping} with \flag{-flto} \\
+\midrule
+Compiling & The loop vectorizer and the SLP vectorizer are not run, unless
+  \flag{-fvectorize} or \flag{-fslp-vectorize} ask for them. \\
+Linking & \flag{-array-remapping} is passed to the link-time optimizer,
+  where the vectorizers run as they always do, after the pass. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Leaving vectorization to link time did no harm on its own: without the
+pass, the program built that way was slightly faster than the ordinary
+link-time build in the one comparison made.
+
+The pass can still split vector accesses (Section 4.4). That is for
+straight-line code that an earlier pass vectorized, and for objects that
+were compiled without the option.
+
+Without full link-time optimization the option cannot work. The
+compilation then warns that it is ignored, and behaves as if it had not
+been given. A link with \flag{-flto=thin} ignores it without a warning of
+its own.
+
+\section{What was considered and rejected}
+
+\begin{itemize}
+\item \textbf{Reordering the accesses within the loop only.} Described in
+  Section 3: it needs a copy in and a copy out.
+\item \textbf{A pass at compile time.} It cannot see the other source
+  files.
+\item \textbf{Asking the programmer for the record}, with an attribute or
+  a pragma. The record can be inferred, and an annotation that is wrong
+  would silently break the program.
+\item \textbf{Recognizing the source pattern in Clang}, the macro or the
+  loop. The pass works on addresses, so it does not matter how the source
+  wrote them.
+\item \textbf{Handling the vectorized code that arrives at link time.}
+  Replaced by not vectorizing before link time.
+\item \textbf{Turning each field into its own allocation.} That changes
+  the number of allocations, what \texttt{free} is given, and what
+  happens when one of them fails. One allocation used differently changes
+  none of these.
+\end{itemize}
+
+AMD's compiler, AOCC, which is built on LLVM and Clang, has a
+transformation with this name. AOCC is closed source. This is an
+independent implementation, designed from the problem itself: neither
+AOCC's source nor its output was consulted, and no claim is made about how
+the two compare.
+
+\section{Correctness}
+
+The argument has three parts.
+
+\begin{enumerate}
+\item \emph{Every use is found.} The memory comes from \texttt{malloc}, so
+  at first only the call's result points to it. Step 1 follows that value
+  everywhere it can go and refuses the program if it goes anywhere that
+  is not understood. Nothing outside the tracked set can hold a pointer
+  into the memory.
+\item \emph{Every use is changed consistently.} Each tracked pointer is a
+  whole number of records from the start of its allocation, because the
+  pass refuses programs that move one by anything else. Each access is to
+  one element of one record. The rule of Section 2 is then the same
+  permutation at every access.
+\item \emph{The permutation stays inside the allocation.} A program whose
+  accesses are within its allocation uses record numbers from 0 to
+  $F - 1$ and elements from 0 to $K - 1$; the new offsets are within the
+  same allocation and no two coincide.
+\end{enumerate}
+
+Two things the argument rests on should be said. It assumes that the
+program does not read or write outside its allocation, which the language
+already requires. And it assumes that the program does not depend on the
+\emph{order} of elements within the memory in some way that does not show
+as a use of a pointer; all the ways known to the authors (writing the
+array to a file, comparing it with \texttt{memcmp}, converting pointers to
+integers) are uses that Step 1 refuses.
+
+What was checked in practice:
+
+\begin{itemize}
+\item 519.lbm\_r, 20 and 60 time steps: the result file (15.6 MB) is
+  identical, byte for byte, to that of the same program built without the
+  pass.
+\item Four regression tests of the pass (Section~\ref{sec:tests}), one of
+  them a list of programs that must be left alone.
+\item The module verifier passes after the pass.
+\item The existing tests of the pipelines and of link-time optimization
+  (312) pass with the pass in the tree.
+\end{itemize}
+
+One fault was found and fixed during the work: the pass examined
+instructions after it had deleted them. It showed as a crash in the
+linker, not as a wrong result.
+
+\section{What was measured}
+\label{sec:measured}
+
+519.lbm\_r, reference grid, 60 time steps, on an Intel Core i9-13900K,
+pinned to one performance core. All builds are
+\flag{-O3 -march=native}. The machine was running other work at the time
+(load average about 20), so the times are provisional; the instruction
+counts do not depend on the load.
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Build & Seconds & Cycles per cell & Instructions per cell \\
+\midrule
+Ordinary                              & 3.18 & 155.7 & 350.3 \\
+\flag{-flto}                          & 3.19 & 155.1 & 349.3 \\
+\flag{-flto -farray-remapping}        & 1.28 &  58.7 & 109.3 \\
+Source remapped by hand, \flag{-flto} & 1.33 &  61.3 & 109.2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The pass and the hand-remapped source arrive at the same number of
+instructions for a cell. The compiled main loops differ as follows:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+In the function that holds the main loop & \flag{-flto} &
+  \flag{-flto -farray-remapping} \\
+\midrule
+Instructions                          & 1550 & 1149 \\
+Gathers                               &   76 &    0 \\
+Shuffles, inserts and extracts        &   37 &    2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The new layout is not free. The loop now walks about 40 streams of memory
+at once where it walked two, and the count of first-level cache misses on
+loads rose from 7.6 million to 101.7 million over the run. The
+last-level misses did not rise (0.32 million before, 0.24 million after).
+On this machine the saving is far greater than that cost. A machine with a
+smaller cache, or one whose prefetcher follows fewer streams, could
+decide differently, and this was not measured.
+
+\section{The same transformation in GCC}
+\label{sec:gcc}
+
+The pass was written a second time for GCC 16.2.1, as
+\path{gcc/ipa-remap-arrays.cc} with the option \flag{-fremap-arrays}. The
+algorithm is the one described above. This section records what had to be
+different, and what GCC then does with the result.
+
+\subsection{Where it runs}
+
+It is a late interprocedural pass. With \flag{-flto}, GCC divides the
+program into partitions and such a pass sees one of them. The pass
+therefore needs no option to say that the whole program is present: it
+does nothing unless every function and variable that it has to follow is
+local to the partition it runs in. A small program such as 519.lbm\_r is
+one partition. The option has to be on the link command.
+
+GCC with \flag{-flto} does not vectorize until link time, so the problem
+of Section 6 does not exist there, and the option changes nothing at
+compile time.
+
+\subsection{Dividing without a division}
+
+In LLVM, scalar evolution describes an address as a recurrence, and
+dividing the recurrence by the size of a record is symbolic. GCC's pass
+works on the statements directly and has no such description to divide.
+It does two things in its place.
+
+\begin{itemize}
+\item \textbf{What a name is a multiple of.} For every integer name of a
+  function the pass computes the greatest number that it is known to be a
+  multiple of, by iterating to a fixed point over the statements: a
+  constant is a multiple of itself, a sum of the greatest common divisor
+  of its terms, a product of the product, and a loop variable of the
+  greatest common divisor of what flows into it. The loop variable of
+  519.lbm\_r, which starts at 0 and steps by 20, is a multiple of 20.
+\item \textbf{A second loop variable.} To get the record number, each name
+  in an address is divided exactly by building the quotient from the
+  statements that built the name: the quotient of a sum is the sum of the
+  quotients, and the quotient of a loop variable is a new loop variable
+  whose initial value and step are the quotients of the old ones. For
+  519.lbm\_r that is a variable that starts at 0 and steps by 1. No
+  division is left in the program.
+\end{itemize}
+
+\subsection{A pointer variable passed by address}
+
+GCC does not inline the function of 519.lbm\_r that allocates a grid, so
+at link time that function still stores the result of \texttt{malloc}
+through a parameter, and the callers pass the addresses of the two global
+pointer variables. The pass accepts this: a parameter that is the address
+of such a variable at every call, and that is only loaded and stored
+through, is followed like the variable itself. The LLVM pass does not
+need this case and does not have it.
+
+\subsection{What GCC's vectorizer needs}
+
+With the new layout GCC still does not vectorize the main loop, for two
+reasons that have nothing to do with the layout:
+
+\begin{itemize}
+\item The loop has a branch (a cell is an obstacle or it is not), and the
+  arithmetic in one arm is floating point. GCC assumes by default that
+  floating-point operations can trap, and will not execute them where the
+  program would not have. \flag{-fno-trapping-math} removes the
+  assumption.
+\item The loop needs 19 run-time checks that the two grids do not
+  overlap, and the vectorizer allows 15.
+  \flag{--param vect-max-version-for-alias-checks=32} raises the limit.
+\end{itemize}
+
+With both, the main loop is vectorized in the new layout and still not in
+the old one.
+
+\subsection{What was measured in GCC}
+
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, GCC 16.2.1, on
+the same machine under a load average of about 34.
+
+\begin{center}
+\begin{tabular}{@{}p{72mm}rrr@{}}
+\toprule
+Build & Seconds & Cycles per cell & Instructions per cell \\
+\midrule
+Original                                    & 4.44 & 209.6 & 342.1 \\
+\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
+Source remapped by hand                     & 3.33 & 150.2 & 339.0 \\
+\midrule
+With the two options above: original        & 4.88 & 224.9 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
+With the two options: remapped by hand      & 3.08 & 132.3 & 140.7 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item In both groups the pass matches the source remapped by hand.
+\item Without the two options the instruction count does not change: the
+  gain of 1.4 times comes from the layout of the memory alone.
+\item With them the instruction count falls from 334 to 140 for a cell,
+  but the time gains little more. LLVM reached 109 instructions for a
+  cell on this loop.
+\end{itemize}
+
+\textbf{Results.} Built with \flag{-O3 -march=native -flto}, the program
+with \flag{-fremap-arrays} writes the same result file as the program
+without it, byte for byte, for 20 and for 60 time steps. When the main
+loop is vectorized the result file differs from the scalar one in the last
+bits. That is GCC's contraction of multiplications and additions into
+fused operations, which it applies differently to vector and scalar code,
+and not the pass: the files of the pass and of the source remapped by hand
+are identical to each other, and with \flag{-ffp-contract=off} all three
+builds give the same file.
+
+\subsection{Tests and state}
+
+Three tests in \path{gcc/testsuite/gcc.dg/ipa/}:
+\path{remap-arrays-1.c} (records of three doubles with a margin, a static
+pointer, functions that are not inlined), \path{remap-arrays-2.c} (two
+arrays that change places) and \path{remap-arrays-3.c} (four arrays that
+must be left alone). Each runs its program and checks what the pass said.
+They pass in GCC's test harness.
+
+The rest of GCC's test suite was not run with the pass, apart from one run
+of the group that these tests are in. The pass was run on x86-64 only. It
+has the limits of Section~\ref{sec:limits}, and does not split loads and
+stores of vectors, which do not occur at that point in GCC. The work is
+one commit on top of GCC 16.2.1 with the large code model patches, kept as
+a patch; it is not in a public repository yet.
+
+\section{Tests}
+\label{sec:tests}
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{88mm}@{}}
+\toprule
+Test & What it checks \\
+\midrule
+\path{llvm/test/Transforms/ArrayRemapping/records.ll} & Records of three
+  doubles, a margin, a global slot, an internal function, \texttt{free};
+  alignment promises dropped \\
+\path{.../swap.ll} & Two allocations exchanged through PHIs in a loop,
+  one with a margin \\
+\path{.../vector.ll} & A vector load and a vector store split into
+  elements \\
+\path{.../unchanged.ll} & Seven programs that are left alone, each for a
+  different reason \\
+\path{clang/test/Driver/farray-remapping.c} & What the driver passes when
+  compiling and linking, and the warning \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+To see why the pass declines on a program, in a build of LLVM with
+assertions:
+
+\begin{lstlisting}
+clang -O3 -flto -fuse-ld=lld -farray-remapping \
+      -Wl,-mllvm,-debug-only=array-remapping ...
+\end{lstlisting}
+
+It prints one line with the reason and the instruction, or on success the
+number of allocations, records, elements and uses.
+
+\section{Limitations and open questions}
+\label{sec:limits}
+
+\begin{itemize}
+\item \textbf{One program, one architecture.} Only 519.lbm\_r on x86-64
+  has been built with the pass. It has not been tried on AArch64 or
+  RISC-V, or on any other program.
+\item \textbf{\texttt{malloc} with a constant size only.} Not
+  \texttt{calloc}, \texttt{realloc}, C++ \texttt{new}, arrays whose size
+  is computed at run time, global arrays or arrays on the stack. A size
+  known only at run time would work with $F$ as a value computed at run
+  time; it was not needed here.
+\item \textbf{No bulk operations.} A \texttt{memset} or \texttt{memcpy}
+  of the array, even of all of it, ends the attempt.
+\item \textbf{All elements the same size.} A record of mixed types, such
+  as a C structure of a double and two ints, is refused or treated as
+  elements of the largest size, depending on how it is accessed.
+\item \textbf{No judgement of profit.} The pass remaps every group it can.
+  It does not ask whether the loops over the arrays would gain, and for a
+  program that reads whole records at random places the new layout is
+  worse: one cache miss for a record becomes one for each element.
+\item \textbf{Full link-time optimization only}, with LLVM's linker or a
+  linker plugin. Not ThinLTO.
+\item \textbf{The cost in cache misses was measured on one machine.}
+\item \textbf{Debug information} for the arrays is not updated; a debugger
+  shows the old layout.
+\item \textbf{The times are provisional}, taken on a loaded machine.
+\end{itemize}
+
+\section{Summary}
+
+A heap array of records can be laid out as a record of arrays by the
+compiler, without a change to the source, when the whole program is
+visible and every use of the array can be accounted for. The pass does
+this by following pointers from the allocation, taking each address apart
+with scalar evolution, inferring the record from the strides, and
+rewriting every address with one permutation. On 519.lbm\_r it reproduces
+what a programmer gets by changing the indexing macro by hand: the same
+result, the same instruction count, and 2.5 times the speed of the
+ordinary build on the machine used. Its conditions are narrow, and it has
+been tried on one program.
+
+The GCC version of the pass reaches the same layout and the same result.
+There the gain on this machine is 1.4 times, and what limits it is GCC's
+vectorizer, not the layout.
+
+The LLVM work is on the branch \texttt{array-remapping}, in two commits,
+\texttt{8cdefa7badd5} (the pass) and \texttt{5912f8a23583} (the Clang
+option), each also kept as a patch.
+
+\end{document}

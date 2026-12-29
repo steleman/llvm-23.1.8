@@ -4783,6 +4783,32 @@ def fno_lto_loop_fusion : Flag<["-"], "fno-lto-loop-fusion">, Group<f_Group>,
   Visibility<[ClangOption]>,
   HelpText<"Do not fuse the loops of routines that are called one after "
            "another (default)">;
+def farray_remapping : Flag<["-"], "farray-remapping">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"With -flto, lay out heap arrays that the program uses as arrays "
+           "of records as records of arrays">,
+  DocBrief<[{Lay out a heap array that the program uses as an array of
+records, element E of record C at index K * C + E, with the elements E of
+all the records next to one another. A loop over the records that reads and
+writes the same few elements of each then walks a few arrays one element at
+a time and can be vectorized.
+
+The whole program has to be seen for this, so the option has an effect only
+with full link-time optimization, -flto, and has to be given both when
+compiling and when linking. When compiling it leaves the vectorization of
+loops to link time, where the new layout is in place, unless -fvectorize or
+-fslp-vectorize ask for it earlier. When linking it runs the
+transformation.
+
+An array is laid out again only if every use of it in the program is
+understood: it is allocated with malloc with a size that is a constant,
+its address is kept in local variables or in variables with internal
+linkage that hold nothing else, it is passed only to functions of the
+program, and it is read and written an element at a time at addresses that
+step by whole records. Otherwise the program is left as it is.}]>;
+def fno_array_remapping : Flag<["-"], "fno-array-remapping">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Do not lay out arrays of records as records of arrays (default)">;
 def ffinite_loops: Flag<["-"],  "ffinite-loops">, Group<f_Group>,
   HelpText<"Assume all non-trivial loops are finite.">, Visibility<[ClangOption, CC1Option]>;
 def fno_finite_loops: Flag<["-"], "fno-finite-loops">, Group<f_Group>,
