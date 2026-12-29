@@ -5900,6 +5900,11 @@ bool VectorCombine::foldInterleaveIntrinsics(Instruction &I) {
   auto *ExtVTy = VectorType::getExtendedElementVectorType(VTy);
   unsigned Width = VTy->getElementType()->getIntegerBitWidth();
 
+  // Two masks interleaved are a mask, and stay one: a vector of i2 is not a
+  // type that a predicate can be made from.
+  if (Width == 1)
+    return false;
+
   // Just in case the cost of interleave2 intrinsic and bitcast are both
   // invalid, in which case we want to bail out, we use <= rather
   // than < here. Even they both have valid and equal costs, it's probably

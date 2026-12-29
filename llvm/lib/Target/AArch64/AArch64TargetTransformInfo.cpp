@@ -34,6 +34,12 @@ using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "aarch64tti"
 
+static cl::opt<bool> SVEMaskedGapStores(
+    "aarch64-sve-masked-gap-stores", cl::init(true), cl::Hidden,
+    cl::desc("Give a cost to a scalable store of some of the members of an "
+             "interleave group, done as a masked store of the interleaved "
+             "vector"));
+
 static cl::opt<bool> FoldExtractIntoStore(
     "aarch64-fold-extract-into-store-cost", cl::init(false), cl::Hidden,
     cl::desc("In the cost model, take an element that is extracted only to "
@@ -5468,6 +5474,27 @@ InstructionCost AArch64TTIImpl::getInterleavedMemoryOpCost(
   // VF.
   if (!VecTy->isScalableTy() && (UseMaskForCond || UseMaskForGaps))
     return InstructionCost::getInvalid();
+
+  // A store of some of the members of a group, for scalable vectors: the
+  // members are interleaved, with nothing for the ones that are not stored,
+  // and the wide vector is stored under a mask that is false for those.
+  // This is contiguous masked stores and ZIPs, and no scatter.
+  if (UseMaskForGaps && Opcode == Instruction::Store &&
+      VecTy->isScalableTy() && SVEMaskedGapStores) {
+    ElementCount EC = VecVTy->getElementCount();
+    if (!EC.isKnownMultipleOf(Factor))
+      return InstructionCost::getInvalid();
+    auto *SubVecTy = VectorType::get(VecVTy->getElementType(),
+                                     EC.divideCoefficientBy(Factor));
+    if (SubVecTy->getElementCount() == ElementCount::getScalable(1))
+      return InstructionCost::getInvalid();
+    InstructionCost MemCost = getMemIntrinsicInstrCost(
+        MemIntrinsicCostAttributes(Intrinsic::masked_store, VecTy, Alignment,
+                                   AddressSpace),
+        CostKind);
+    InstructionCost LegalizationCost = getTypeLegalizationCost(SubVecTy).first;
+    return MemCost + (Factor * LegalizationCost) + (Factor * Log2_64(Factor));
+  }
 
   if (!UseMaskForGaps && Factor <= TLI->getMaxSupportedInterleaveFactor()) {
     ElementCount EC = VecVTy->getElementCount();

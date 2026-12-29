@@ -4366,8 +4366,9 @@ static Value *interleaveVectors(IRBuilderBase &Builder, ArrayRef<Value *> Vals,
 //        <0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11>    ; Interleave R,G,B elements
 //   store <12 x i32> %interleaved.vec              ; Write 4 tuples of R,G,B
 void VPInterleaveRecipe::execute(VPTransformState &State) {
-  assert((!needsMaskForGaps() || !State.VF.isScalable()) &&
-         "Masking gaps for scalable vectors is not yet supported.");
+  assert((!needsMaskForGaps() || !State.VF.isScalable() ||
+          isa<StoreInst>(getInterleaveGroup()->getInsertPos())) &&
+         "Masking gaps of loads for scalable vectors is not yet supported.");
   const InterleaveGroup<Instruction> *Group = getInterleaveGroup();
   Instruction *Instr = Group->getInsertPos();
 
@@ -4380,14 +4381,23 @@ void VPInterleaveRecipe::execute(VPTransformState &State) {
   VPValue *Addr = getAddr();
   Value *ResAddr = State.get(Addr, VPLane(0));
 
-  auto CreateGroupMask = [&BlockInMask, &State,
-                          &InterleaveFactor](Value *MaskForGaps) -> Value * {
+  auto CreateGroupMask = [&BlockInMask, &State, &InterleaveFactor,
+                          Group](Value *MaskForGaps) -> Value * {
     if (State.VF.isScalable()) {
-      assert(!MaskForGaps && "Interleaved groups with gaps are not supported.");
       assert(InterleaveFactor <= 8 &&
              "Unsupported deinterleave factor for scalable vectors");
-      auto *ResBlockInMask = State.get(BlockInMask);
-      SmallVector<Value *> Ops(InterleaveFactor, ResBlockInMask);
+      // The mask of a member that is there is the mask of the block, or all
+      // true; that of a gap is all false. \p MaskForGaps only says here
+      // that there are gaps.
+      auto *MaskTy = VectorType::get(
+          Type::getInt1Ty(State.Builder.getContext()), State.VF);
+      Value *Present = BlockInMask ? State.get(BlockInMask)
+                                   : Constant::getAllOnesValue(MaskTy);
+      SmallVector<Value *> Ops;
+      for (unsigned I = 0; I < InterleaveFactor; ++I)
+        Ops.push_back(MaskForGaps && !Group->getMember(I)
+                          ? Constant::getNullValue(MaskTy)
+                          : Present);
       return interleaveVectors(State.Builder, Ops, "interleaved.mask");
     }
 

@@ -2644,10 +2644,11 @@ bool LoopVectorizationCostModel::interleavedAccessCanBeWidened(
   if (Group->isReverse())
     return false;
 
-  // TODO: Support interleaved access that requires a gap mask for scalable VFs.
-  bool NeedsMaskForGaps = LoadAccessWithGapsRequiresEpilogMasking ||
-                          StoreAccessWithGapsRequiresMasking;
-  if (VF.isScalable() && NeedsMaskForGaps)
+  // For scalable VFs a store with gaps is one masked store of the
+  // interleaved vector, with a mask that is false for the members that are
+  // not stored.
+  // TODO: Support loads that require a gap mask for scalable VFs.
+  if (VF.isScalable() && LoadAccessWithGapsRequiresEpilogMasking)
     return false;
 
   return Config.isLegalMaskedLoadOrStore(I, VF);

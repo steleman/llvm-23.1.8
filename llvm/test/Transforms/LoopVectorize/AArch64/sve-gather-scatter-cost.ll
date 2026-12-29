@@ -115,8 +115,10 @@ for.cond.cleanup:
   ret void
 }
 
+; A store to every second element is not a scatter: it is a masked store of
+; the interleaved vector, with a mask that leaves the other elements alone.
 ; CHECK: LV: Checking a loop in 'scatter_nxv4i32_stride2'
-; CHECK: Cost of 81 for VF vscale x 4: WIDEN store ir<%arrayidx2>, ir<%0>
+; CHECK: Cost of 8 for VF vscale x 4: INTERLEAVE-GROUP with factor 2, ir<%arrayidx2>
 define void @scatter_nxv4i32_stride2(ptr noalias nocapture readonly %a, ptr noalias nocapture readonly %b, i64 %n) #0 {
 entry:
   br label %for.body
