@@ -61,6 +61,11 @@
 
 using namespace llvm;
 
+static cl::opt<bool> FoldExtractIntoStore(
+    "x86-fold-extract-into-store-cost", cl::init(false), cl::Hidden,
+    cl::desc("In the cost model, take an element that is extracted only to "
+             "be stored from the vector register by the store itself"));
+
 #define DEBUG_TYPE "x86tti"
 
 //===----------------------------------------------------------------------===//
@@ -4999,6 +5004,17 @@ InstructionCost X86TTIImpl::getVectorInstrCost(
     }
 
     MVT MScalarTy = LT.second.getScalarType();
+
+    // An element that is extracted only to be stored needs no instruction of
+    // its own where the store can take it from the vector register: the low
+    // element with movss/movsd/movd/movq, and the high 64-bit element of a
+    // 128-bit lane with movhps/movhpd. What it cost to get at a high lane
+    // is still counted.
+    if (FoldExtractIntoStore && Opcode == Instruction::ExtractElement &&
+        VIC == TTI::VectorInstrContext::Store && ST->hasSSE2() &&
+        (Index == 0 || (Index == 1 && MScalarTy.getSizeInBits() == 64)))
+      return RegisterFileMoveCost;
+
     auto IsCheapPInsrPExtrInsertPS = [&]() {
       // Assume pinsr/pextr XMM <-> GPR is relatively cheap on all targets.
       // Inserting f32 into index0 is just movss.
@@ -5240,7 +5256,8 @@ InstructionCost X86TTIImpl::getScalarizationOverhead(
           Cost += getShuffleCost(TTI::SK_ExtractSubvector, Ty, Ty, {}, CostKind,
                                  I * NumEltsPerLane, LaneTy);
           Cost += BaseT::getScalarizationOverhead(
-              LaneTy, LaneEltMask, /*Insert*/ false, Extract, CostKind);
+              LaneTy, LaneEltMask, /*Insert*/ false, Extract, CostKind,
+              /*ForPoisonSrc=*/true, {}, VIC);
         }
 
         return Cost;
@@ -5249,7 +5266,8 @@ InstructionCost X86TTIImpl::getScalarizationOverhead(
 
     // Fallback to default extraction.
     Cost += BaseT::getScalarizationOverhead(Ty, DemandedElts, /*Insert*/ false,
-                                            Extract, CostKind);
+                                            Extract, CostKind,
+                                            /*ForPoisonSrc=*/true, {}, VIC);
   }
 
   return Cost;

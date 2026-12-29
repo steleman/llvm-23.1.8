@@ -15,6 +15,9 @@
 // RUN: %clang -### --target=x86_64-unknown-linux-gnu -fuse-ld=lld -flto -flto-loop-fusion %s 2>&1 | FileCheck %s --check-prefix=LINK
 // RUN: %clang -### --target=x86_64-unknown-linux-gnu -fuse-ld=lld -flto %s 2>&1 | FileCheck %s --check-prefix=NOLINK
 
+// The cost of storing vector elements one by one is an x86 matter.
+// RUN: %clang -### --target=aarch64-unknown-linux-gnu -fuse-ld=lld -flto -flto-loop-fusion %s 2>&1 | FileCheck %s --check-prefix=ARM
+
 // Stores that the program did not make are allowed only when asked for.
 // RUN: %clang -### --target=x86_64-unknown-linux-gnu -fuse-ld=lld -flto -flto-loop-fusion -fallow-store-data-races %s 2>&1 | FileCheck %s --check-prefixes=LINK,RACES
 // RUN: %clang -### --target=x86_64-unknown-linux-gnu -fuse-ld=lld -flto -flto-loop-fusion %s 2>&1 | FileCheck %s --check-prefix=NORACES
@@ -36,6 +39,9 @@
 // WAIT-NOT: "-vectorize-slp"
 // LINK: "-plugin-opt=-lto-loop-fusion"
 // LINK: "-plugin-opt=-inline-keep-recursion-apart"
+// LINK: "-plugin-opt=-x86-fold-extract-into-store-cost"
 // NOLINK-NOT: "-plugin-opt=-lto-loop-fusion"
 // RACES: "-plugin-opt=-lto-loop-fusion-unconditional-stores"
 // NORACES-NOT: "-plugin-opt=-lto-loop-fusion-unconditional-stores"
+// ARM: "-plugin-opt=-lto-loop-fusion"
+// ARM-NOT: x86-fold-extract-into-store-cost
