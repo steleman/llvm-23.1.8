@@ -32,6 +32,11 @@ Intel compiler in 2020, runs about twice as fast as the same source built
 with Clang or GCC today. This document records how the cause was found,
 what it is, and a prototype on LLVM 23.1.8 that does the same.
 
+The source of libquantum 0.2.4 that was used, the same that the Intel
+compiler built in 2020, is at
+\url{https://github.com/steleman/libquantum-0.2.4}. The options reference
+has the commands to build and run it with and without the transformation.
+
 The cause is loop fusion. The program applies quantum gates one after
 another, and each gate is a loop over the whole register. The Intel
 compiler inlines the gates into their callers and runs a row of them as
