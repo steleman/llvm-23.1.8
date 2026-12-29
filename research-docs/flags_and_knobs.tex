@@ -61,9 +61,10 @@ own, \path{research-docs/array-remapping/design}.
 
 A third is described in Section~\ref{sec:fusion}: fusing the loops of
 routines that are called in a row, at link time, with the options
-\flag{-flto-loop-fusion} and \flag{-fallow-store-data-races}. It made the
-simulator libquantum twice as fast, level with the Intel compiler's build,
-and has been tried on that one program only.
+\flag{-flto-loop-fusion} and \flag{-fallow-store-data-races}, and the
+same option in GCC. It made the simulator libquantum twice as fast, level
+with the Intel compiler's build, and has been tried on that one program
+only.
 
 The cycle counts and times in this document were taken on a heavily loaded
 machine and are provisional; they are to be measured again on an idle one.
@@ -1118,6 +1119,87 @@ Intel compiler, 2020 build           & 1.93 s &        \\
 Seven functions are given a version, 61 loops are fused, and 130 stores
 are made unconditional with the second option.
 
+\subsection{In GCC: \flag{-flto-loop-fusion}}
+\label{sec:fusion-gcc}
+
+The same exists for GCC 16.2.1, as three commits on top of that release
+with the large code model patches and \flag{-fremap-arrays}. GCC had no
+loop fusion pass; one was written.
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-flto-loop-fusion} & Turns on the inlining rules, flag versioning
+  and loop fusion described below. Off by default and not enabled at any
+  optimization level. \\
+\flag{-fno-lto-loop-fusion} & Cancels it. \\
+\flag{-fdump-ipa-flag-versioning} & Writes, for every function that tests
+  flags, the version that was made or the statement that prevented one. \\
+\flag{-fdump-tree-lfuse-details} & Writes which loops were fused, and for
+  every other loop why not. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Give it, with \flag{-flto}, to both the compilations and the link, and put
+the program in one partition:
+
+\begin{lstlisting}
+gcc -O3 -flto -flto-loop-fusion -c a.c
+gcc -O3 -flto -flto-loop-fusion -c b.c
+gcc -O3 -flto -flto-partition=one -flto-loop-fusion a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{It is needed at compile time} because the inlining limit
+  that it raises is recorded for each function when its file is compiled.
+\item \textbf{\flag{-flto-partition=one}.} Flag versioning and fusion act
+  within one link-time partition and find nothing to do if the flags and
+  the functions are spread over several.
+\item \textbf{Do not mix object files} made by this compiler with ones
+  made by an unchanged GCC 16.2.1 in one link-time-optimized link: the
+  information that GCC writes for each function has one more fact.
+\end{itemize}
+
+What the option does:
+
+\begin{enumerate}
+\item \emph{Inlining.} A routine that has a loop of its own and is small
+  is inlined wherever it is called. A function of that size that is called
+  from several places is not made larger by inlining into it. Small means
+  within the parameter \path{max-inline-insns-auto}, which is 60 with the
+  option.
+\item \emph{Flag versioning,} as in LLVM: a version of a function for the
+  case in which the static integer variables that it tests have the values
+  they were initialized with.
+\item \emph{Loop fusion.} Two innermost loops that follow one another, run
+  the same number of times and do not depend on one another across
+  iterations become one.
+\end{enumerate}
+
+\flag{-fallow-store-data-races} is an existing option of GCC. It was tried
+with fusion and made no difference on libquantum.
+
+libquantum, \texttt{shor 291 371}, \flag{-O3 -flto}, under a load average
+of about 30; the output is the same in every build:
+
+\begin{center}
+\begin{tabular}{@{}p{70mm}rr@{}}
+\toprule
+Options & \flag{-march=corei7-avx} & \flag{-march=native} \\
+\midrule
+None                                 & 3.83 s & 4.09 s \\
+\flag{-flto-loop-fusion}             & 2.29 s & 2.04 s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+84 loops are fused. GCC does not vectorize the fused loops, so its gain is
+from fusion alone. The executable grows from 48 KB to 135 KB. It was run
+on this one program and on two tests, on x86-64 only.
+
 \subsection{Guidance and limits}
 
 \begin{itemize}
@@ -1131,8 +1213,7 @@ are made unconditional with the second option.
   does not judge that.
 \item \textbf{Without AVX2 the fused loops are not vectorized.} On
   \flag{-march=corei7-avx} the gain is from fusion alone.
-\item Full link-time optimization only; x86-64 only; no version for GCC
-  yet.
+\item Full link-time optimization only; x86-64 only.
 \item The times are provisional, like the others in this document.
 \end{itemize}
 

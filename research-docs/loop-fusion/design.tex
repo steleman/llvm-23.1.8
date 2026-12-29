@@ -18,7 +18,7 @@
 
 \title{Design Document\\[4pt]
 \large Fusing the loops of routines that are called in a row,\\
-at link time, in LLVM and Clang}
+at link time, in LLVM and Clang, and in GCC}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
 \date{29 December 2026}
@@ -53,8 +53,13 @@ build takes 1.93. On the older processor target that the Intel build was
 made for, the prototype reaches 2.66 seconds: the loops are fused there
 too, but LLVM does not vectorize the result.
 
-The prototype has been run on this one program. The options are also
-described in the companion document, \texttt{flags\_and\_knobs}.
+The same was then done for GCC 16.2.1, which had no loop fusion pass:
+Section~\ref{sec:gcc}. There the run takes 2.04 seconds where it took
+4.09. GCC does not vectorize the fused loops, so it gains from fusion
+alone.
+
+Both have been run on this one program. The options are also described in
+the companion document, \texttt{flags\_and\_knobs}.
 \end{abstract}
 
 \tableofcontents
@@ -463,6 +468,174 @@ Instructions are in units of $10^{10}$.
   not pursued.
 \end{itemize}
 
+\section{The same in GCC}
+\label{sec:gcc}
+
+The work was then done a second time for GCC 16.2.1, with an option of the
+same name. GCC has no general loop fusion pass, so
+more had to be written; on the other hand two of LLVM's four obstacles do
+not exist there. This section records what is different.
+
+\subsection{What GCC already does}
+
+\begin{itemize}
+\item \textbf{The loops are untouched at link time.} GCC with \flag{-flto}
+  vectorizes and unrolls at link time only, so nothing has to be held back
+  when compiling.
+\item \textbf{The decoherence routine is already split.} GCC's function
+  splitting takes ``if the flag is set, do something large'' apart on its
+  own, and the test is inlined.
+\end{itemize}
+
+\subsection{Keeping the gates inlinable}
+
+GCC did not inline the gates either, for a reason of its own: the
+error-correcting variant of each gate is called from one place only, and
+GCC inlines a function that is called once into its caller whatever its
+size. The gate was then too large for its 50 callers. Raising the
+inliner's limits did not help: with higher limits GCC inlined whole large
+functions into one another, and in one experiment a gate was inlined
+18,928 times.
+
+Three rules, all only with the option:
+
+\begin{itemize}
+\item A function that is within the size limit for inlining and is called
+  from several places is not made larger than the limit by inlining into
+  it.
+\item A routine that has a loop of its own and is within the limit is
+  inlined wherever it is called, without regard to the limits on the
+  growth of the caller and of the whole program. For this the summary that
+  GCC keeps of every function, and writes into the object files for
+  link-time optimization, has a new fact: the function contains a loop. A
+  function that only calls such routines is small too, before they are
+  inlined into it, and must not qualify.
+\item The size limit itself, \flag{--param max-inline-insns-auto}, is 60
+  with the option, where \flag{-O3} has 30.
+\end{itemize}
+
+The gates are then inlined at all 359 call sites.
+
+\subsection{Flag versioning}
+
+The pass is \path{gcc/ipa-flag-versioning.cc}, a late interprocedural pass.
+It is the design of Section 4.3 with two differences.
+
+\begin{itemize}
+\item \textbf{One partition.} At link time GCC divides a program into
+  partitions, and a late pass sees one. The pass treats a variable or a
+  function that another partition shares as visible outside, so it is
+  right in any case, but it only finds flags when the program is in one
+  partition. With the gates inlined, libquantum is two partitions by
+  default; \flag{-flto-partition=one} is needed.
+\item \textbf{No inlining after it.} In GCC no inliner runs after a late
+  pass, so a version cannot have the small versions of what it calls
+  inlined into it. That is why the inlining rules above have to get every
+  gate inlined beforehand. A version that only returns a constant is still
+  replaced by the constant.
+\end{itemize}
+
+Six functions of libquantum enter a version. In the versions of
+\texttt{test\_sum} and \texttt{muxfa\_inv} no call is left.
+
+\subsection{The fusion pass}
+
+\path{gcc/tree-loop-fuse.cc} is new. It handles the one form that the
+versions have, which in GCC is already clean: one guard for a whole row of
+loops, and between two loops a block with a few computations.
+
+\begin{lstlisting}
+P1:  ...                 before the first loop
+H1:  phis                its header
+     ...
+E1:  if (more) -> H1, else -> B
+B:   ...                 computations, no join
+H2:  phis                header of the second loop
+     ...
+E2:  if (more) -> H2, else -> out
+\end{lstlisting}
+
+What is in \texttt{B} is moved to \texttt{P1}; the phis of \texttt{H2} are
+moved to \texttt{H1}; \texttt{E1} goes on into \texttt{H2} without a test;
+and \texttt{E2} goes back to \texttt{H1}. This is repeated until no pair
+is left, so a row of nine loops becomes one.
+
+The two loops are fused only if all of this holds:
+
+\begin{itemize}
+\item both are innermost, with one exit, tested at the end;
+\item they run the same number of times;
+\item nothing that the first loop computes is used after it;
+\item what stands between them does not use what the first computes and
+  touches no memory that the first touches, so that it can be done before
+  it;
+\item for every store in one loop and every load or store in the other,
+  the two are at the same address in each iteration (the same base, start
+  and constant step, the step no smaller than what is accessed), or they
+  cannot be to the same memory at all.
+\end{itemize}
+
+The last condition is the rule of Section 4.5 for loops that walk the same
+addresses in step; here it is the whole of the dependence test.
+
+The pass runs before GCC's partial redundancy elimination, which then
+removes the repeated loads from the fused body.
+
+\subsection{What was measured in GCC}
+
+\texttt{shor 291 371}, GCC 16.2.1, \flag{-O3 -flto}, and with the option
+also \flag{-flto-partition=one}; the same machine, under a load average of
+about 30. The output is the same in every build.
+
+\begin{center}
+\begin{tabular}{@{}p{66mm}rrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{\flag{-march=corei7-avx}} &
+   \multicolumn{2}{c}{\flag{-march=native}} \\
+Options & Seconds & Instr. & Seconds & Instr. \\
+\midrule
+None                                 & 3.83 & 4.96 & 4.09 & 3.98 \\
+\flag{-flto-loop-fusion}             & 2.29 & 3.43 & 2.04 & 2.29 \\
+with \flag{-fallow-store-data-races} & 2.44 & 3.43 & 2.07 & 2.29 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Instructions are in units of $10^{10}$.
+
+\begin{itemize}
+\item 84 loops are fused.
+\item GCC does not vectorize the fused loops, on either target: its gain
+  is from fusion alone. That puts it ahead of Clang on the older target
+  (2.29 against 2.60 seconds) and behind it with AVX2 (2.04 against 1.88).
+  Why GCC leaves them scalar has not been looked into yet.
+\item \flag{-fallow-store-data-races}, which GCC already has, makes no
+  difference here.
+\item The executable grows from 48 KB to 135 KB.
+\end{itemize}
+
+\subsection{Tests and state}
+
+Two tests, each of which runs its program and checks what the pass said.
+Both pass in GCC's test harness.
+
+\begin{itemize}
+\item \path{gcc.dg/ipa/flag-versioning-1.c}: a function that gets a
+  version, and one that sets the flag and must not.
+\item \path{gcc.dg/tree-ssa/loop-fuse-1.c}: three loops that become one,
+  and three pairs that must stay apart: one that depends on a later
+  iteration, one whose first loop computes a value used afterwards, and
+  one with different trip counts.
+\end{itemize}
+
+The rest of GCC's test suite has not been run with these changes. The
+change to the function summary alters what GCC writes into object files
+for link-time optimization: objects made by this compiler and by an
+unchanged GCC 16.2.1 must not be mixed in one link. The work is three
+commits on top of GCC 16.2.1 with the large code model patches and
+\flag{-fremap-arrays}, kept as patches; it is not in a public repository
+yet.
+
 \section{Limitations and open questions}
 
 \begin{itemize}
@@ -482,8 +655,9 @@ Instructions are in units of $10^{10}$.
   whatever it may. Fusing loops that each fit in the cache and together
   do not would cost time.
 \item \textbf{x86-64 only.} Nothing was run on AArch64 or RISC-V.
-\item \textbf{GCC.} GCC has no general loop fusion pass. A version of
-  this work for GCC is planned and not begun.
+\item \textbf{GCC} leaves the fused loops scalar, needs the program in
+  one link-time partition, and its test suite has not been run with the
+  changes.
 \item \textbf{The times are provisional.}
 \end{itemize}
 
@@ -498,7 +672,10 @@ original form until link time. The result matches the Intel build on a
 current processor, with unchanged output, on the one program it was tried
 on.
 
-The work is on the branch \texttt{loop-fusion-lto}, in four commits, each
-also kept as a patch.
+GCC, given a fusion pass and the same flag versioning, gets the gain of
+fusion as well, without the vectorization.
+
+The LLVM work is on the branch \texttt{loop-fusion-lto}, in four commits,
+each also kept as a patch. The GCC work is three commits kept as patches.
 
 \end{document}
