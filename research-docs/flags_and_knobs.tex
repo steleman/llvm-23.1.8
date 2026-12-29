@@ -175,25 +175,53 @@ are higher than a longer run would show. GCC was not built for AArch64.
 
 \subsection{libquantum: loop fusion at link time}
 
+The source is libquantum 0.2.4 as it was built with the Intel compiler in
+2020, unmodified:
+\begin{center}
+\url{https://github.com/steleman/libquantum-0.2.4}
+\end{center}
+
 \begin{lstlisting}
+git clone https://github.com/steleman/libquantum-0.2.4
+cd libquantum-0.2.4
+./configure
+sed -i 's/srandom(time(0));/srandom(1);/' shor.c
+SRC="classic.c complex.c decoherence.c expn.c gates.c matrix.c \
+     measure.c oaddn.c objcode.c omuln.c qec.c qft.c qureg.c \
+     version.c shor.c"
+
 # Clang, before
-clang -O3 -march=native -flto -fuse-ld=lld \
-      *.c -lm -o shor
+clang -I. -O3 -march=native -flto -fuse-ld=lld \
+      $SRC -lm -o shor
 # Clang, after
-clang -O3 -march=native -flto -fuse-ld=lld \
+clang -I. -O3 -march=native -flto -fuse-ld=lld \
       -flto-loop-fusion -fallow-store-data-races \
-      *.c -lm -o shor
+      $SRC -lm -o shor
 
 # GCC, before
-gcc -O3 -march=native -flto \
-    *.c -lm -o shor
+gcc -I. -O3 -march=native -flto \
+    $SRC -lm -o shor
 # GCC, after
-gcc -O3 -march=native -flto -flto-partition=one \
+gcc -I. -O3 -march=native -flto -flto-partition=one \
     -flto-loop-fusion -fstore-loaded-memory \
-    *.c -lm -o shor
+    $SRC -lm -o shor
+
+time ./shor 291 371
 \end{lstlisting}
 
 \begin{itemize}
+\item \textbf{\texttt{./configure}} writes \path{config.h}, \path{quantum.h}
+  and \path{types.h}, which the sources include. Its makefile is not used.
+\item \textbf{The \texttt{sed} line fixes the random seed.} The program
+  seeds its random numbers from the clock, so its output differs from run
+  to run; with the seed fixed, the output of every build can be compared.
+  This is the only change to the source. The run ends with the lines
+  ``Possible period is 16.'' and ``291 = 3 * 97''.
+\item \textbf{The list of files matters.} The directory has other
+  programs (\path{grover.c}, \path{quobdump.c} and others), so
+  ``\texttt{*.c}'' does not link. The whole of the library and the program
+  has to be in the one link, because the transformation needs to see
+  every routine.
 \item \flag{-fallow-store-data-races} (Clang) and
   \flag{-fstore-loaded-memory} (GCC) let the fused loops store back what
   they loaded. They are safe for this program, which has one thread and
@@ -203,9 +231,6 @@ gcc -O3 -march=native -flto -flto-partition=one \
   Section~\ref{sec:fusion-later}).
 \item GCC needs \flag{-flto-partition=one}: its passes for this run on one
   partition of the program at a time.
-\item ``\texttt{*.c}'' is the library and the program \texttt{shor}, run
-  as \texttt{shor 291 371}. The random seed has to be fixed in the source
-  for runs to be comparable.
 \end{itemize}
 
 \begin{center}\small
@@ -1357,7 +1382,8 @@ made unconditional.
 
 \subsection{What was measured}
 
-libquantum 0.2.4, the program \texttt{shor 291 371}, built with
+libquantum 0.2.4 (\url{https://github.com/steleman/libquantum-0.2.4}),
+the program \texttt{shor 291 371}, built with
 \flag{clang -O3 -flto}, on the machine of Section~\ref{sec:measured},
 under a load average of about 36. The output is the same in every build.
 
