@@ -2382,6 +2382,8 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
     }
     MPM.addPass(createModuleToFunctionPassAdaptor(
         std::move(FusePM), PTO.EagerlyInvalidateAnalyses));
+  }
+
   // Lay heap arrays of records out as records of arrays.  The whole program
   // is here, the small functions that allocate and pass the arrays around
   // are inlined, and the loops over them are still to be optimized, which

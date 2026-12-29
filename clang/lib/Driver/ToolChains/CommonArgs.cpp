@@ -3548,6 +3548,14 @@ bool tools::shouldEnableVectorizerAtOLevel(const ArgList &Args, bool isSlpVec) {
 bool tools::loopsAreLeftToLinkTime(const ArgList &Args) {
   if (!Args.hasFlag(options::OPT_flto_loop_fusion,
                     options::OPT_fno_lto_loop_fusion, false))
+    return false;
+  const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
+                                   options::OPT_fno_lto);
+  return LTO && (LTO->getOption().matches(options::OPT_flto) ||
+                 (LTO->getOption().matches(options::OPT_flto_EQ) &&
+                  StringRef(LTO->getValue()) == "full"));
+}
+
 /// With -farray-remapping and full link-time optimization, loops are
 /// vectorized at link time, when the arrays have their new layout: code
 /// that is vectorized for the old one stands in the way of both.
