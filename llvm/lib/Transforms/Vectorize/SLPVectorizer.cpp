@@ -27804,6 +27804,11 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
                                 OptimizationRemarkEmitter *ORE_) {
   if (!RunSLPVectorization)
     return false;
+  // The body of a loop that may be fused at link time keeps its shape.
+  if (deferCandidateLoopsToLink())
+    for (const Loop *L : LI_->getLoopsInPreorder())
+      if (isLoopDeferredToLink(L))
+        return false;
   SE = SE_;
   TTI = TTI_;
   TLI = TLI_;

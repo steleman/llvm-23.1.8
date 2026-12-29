@@ -325,6 +325,19 @@ LLVM_ABI TransformationMode hasLICMVersioningTransformation(const Loop *L);
 /// Set input string into loop metadata by keeping other values intact.
 /// If the string is already in loop metadata update value if it is
 /// different.
+/// The loop attribute that marks a loop which may be fused at link time
+/// (see LoopDeferToLink.h).
+inline constexpr const char *LoopDeferToLinkAttribute =
+    "llvm.loop.defer_to_link";
+
+/// Whether \p L, or a loop inside it, is marked as left for the link and
+/// this compilation was asked to leave such loops alone
+/// (-defer-candidate-loops-to-link).
+LLVM_ABI bool isLoopDeferredToLink(const Loop *L);
+
+/// Whether -defer-candidate-loops-to-link was given.
+LLVM_ABI bool deferCandidateLoopsToLink();
+
 LLVM_ABI void addStringMetadataToLoop(Loop *TheLoop, const char *MDString,
                                       unsigned V = 0);
 

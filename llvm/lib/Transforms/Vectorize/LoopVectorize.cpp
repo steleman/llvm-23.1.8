@@ -7883,6 +7883,12 @@ bool LoopVectorizePass::processLoop(Loop *L) {
                     << L->getHeader()->getParent()->getName() << "' from "
                     << L->getLocStr() << "\n");
 
+  if (isLoopDeferredToLink(L)) {
+    LLVM_DEBUG(dbgs() << "LV: Not vectorizing: the loop is left for the "
+                         "link, where it may be fused.\n");
+    return false;
+  }
+
   LoopVectorizeHints Hints(L, InterleaveOnlyWhenForced, *ORE, TTI);
 
   LLVM_DEBUG(

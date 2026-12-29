@@ -42,6 +42,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -51,6 +52,18 @@ using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "loop-utils"
+
+static cl::opt<bool> DeferCandidateLoopsToLink(
+    "defer-candidate-loops-to-link", cl::init(false), cl::Hidden,
+    cl::desc("Mark the loops that may be fused at link time, and do not "
+             "vectorize or unroll them in this compilation"));
+
+bool llvm::deferCandidateLoopsToLink() { return DeferCandidateLoopsToLink; }
+
+bool llvm::isLoopDeferredToLink(const Loop *L) {
+  return DeferCandidateLoopsToLink &&
+         getBooleanLoopAttribute(L, LoopDeferToLinkAttribute);
+}
 
 static const char *LLVMLoopDisableNonforced = "llvm.loop.disable_nonforced";
 static const char *LLVMLoopDisableLICM = "llvm.licm.disable";

@@ -3561,26 +3561,48 @@ bool tools::shouldEnableVectorizerAtOLevel(const ArgList &Args, bool isSlpVec) {
   return false;
 }
 
-/// With -flto-loop-fusion and full link-time optimization, loops are
-/// vectorized and unrolled at link time, when they have been fused: a loop
-/// that is vectorized or unrolled before no longer has the shape of the
-/// loop next to it.
-/// The same holds for the report of -flto-loop-advisor, which is of the
-/// loops as they were written.
-bool tools::loopsAreLeftToLinkTime(const ArgList &Args) {
-  const Arg *Advisor = Args.getLastArg(options::OPT_flto_loop_advisor,
-                                       options::OPT_flto_loop_advisor_EQ,
-                                       options::OPT_fno_lto_loop_advisor);
-  bool Advises =
-      Advisor && !Advisor->getOption().matches(options::OPT_fno_lto_loop_advisor);
-  if (!Advises && !Args.hasFlag(options::OPT_flto_loop_fusion,
-                                options::OPT_fno_lto_loop_fusion, false))
-    return false;
+/// Whether the compilation is for full link-time optimization.
+bool tools::isFullLTO(const ArgList &Args) {
   const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
                                    options::OPT_fno_lto);
   return LTO && (LTO->getOption().matches(options::OPT_flto) ||
                  (LTO->getOption().matches(options::OPT_flto_EQ) &&
                   StringRef(LTO->getValue()) == "full"));
+}
+
+static bool advisesOnLoops(const ArgList &Args) {
+  const Arg *Advisor = Args.getLastArg(options::OPT_flto_loop_advisor,
+                                       options::OPT_flto_loop_advisor_EQ,
+                                       options::OPT_fno_lto_loop_advisor);
+  return Advisor &&
+         !Advisor->getOption().matches(options::OPT_fno_lto_loop_advisor);
+}
+
+/// With full link-time optimization, every loop is vectorized and unrolled
+/// at link time and not before
+///  - for the report of -flto-loop-advisor, which is of the loops as they
+///    were written;
+///  - with -flto-loop-fusion together with -farray-remapping: any loop may
+///    walk an array that gets a new layout.
+bool tools::loopsAreLeftToLinkTime(const ArgList &Args) {
+  if (!isFullLTO(Args))
+    return false;
+  return advisesOnLoops(Args) ||
+         (Args.hasFlag(options::OPT_flto_loop_fusion,
+                       options::OPT_fno_lto_loop_fusion, false) &&
+          Args.hasFlag(options::OPT_farray_remapping,
+                       options::OPT_fno_array_remapping, false));
+}
+
+/// With -flto-loop-fusion alone, only the loops that may be fused are left
+/// for the link: a loop that is vectorized or unrolled before no longer has
+/// the shape of the loop next to it. The compilation marks them.
+bool tools::candidateLoopsAreLeftToLinkTime(const ArgList &Args) {
+  return isFullLTO(Args) && !loopsAreLeftToLinkTime(Args) &&
+         Args.hasFlag(options::OPT_flto_loop_fusion,
+                      options::OPT_fno_lto_loop_fusion, false) &&
+         !Args.hasFlag(options::OPT_farray_remapping,
+                       options::OPT_fno_array_remapping, false);
 }
 
 /// With -farray-remapping and full link-time optimization, loops are

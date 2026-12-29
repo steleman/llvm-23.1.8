@@ -1257,6 +1257,11 @@ tryToUnrollLoop(Loop *L, DominatorTree &DT, LoopInfo *LI, ScalarEvolution &SE,
                     << L->getHeader()->getParent()->getName() << "] Loop %"
                     << L->getHeader()->getName()
                     << " (depth=" << L->getLoopDepth() << ")\n");
+  if (isLoopDeferredToLink(L)) {
+    LLVM_DEBUG(dbgs().indent(1) << "Not unrolling: the loop is left for the "
+                                   "link, where it may be fused.\n");
+    return LoopUnrollResult::Unmodified;
+  }
   TransformationMode TM = hasUnrollTransformation(L);
   if (TM & TM_Disable) {
     LLVM_DEBUG(dbgs().indent(1) << "Not unrolling: transformation disabled by "
