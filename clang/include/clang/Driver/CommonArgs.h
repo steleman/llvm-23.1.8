@@ -316,6 +316,10 @@ void handleInterchangeLoopsArgs(const llvm::opt::ArgList &Args,
                                 llvm::opt::ArgStringList &CmdArgs);
 
 /// Enable -fvectorize based on the optimization level selected.
+/// Whether -flto-loop-fusion leaves the vectorizing and unrolling of loops
+/// to link time.
+bool loopsAreLeftToLinkTime(const llvm::opt::ArgList &Args);
+
 void handleVectorizeLoopsArgs(const llvm::opt::ArgList &Args,
                               llvm::opt::ArgStringList &CmdArgs);
 

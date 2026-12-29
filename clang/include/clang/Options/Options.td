@@ -4729,6 +4729,60 @@ def funroll_loops : Flag<["-"], "funroll-loops">, Group<f_Group>,
   HelpText<"Turn on loop unroller">, Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>;
 def fno_unroll_loops : Flag<["-"], "fno-unroll-loops">, Group<f_Group>,
   HelpText<"Turn off loop unroller">, Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>;
+def flto_loop_fusion : Flag<["-"], "flto-loop-fusion">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"With -flto, fuse the loops of routines that are called one after "
+           "another">,
+  DocBrief<[{When a function calls several routines in a row and each is a
+loop over the same data, run them as one loop: the data is walked once
+where it was walked once for each routine.
+
+The whole program has to be seen for this, so the option has an effect only
+with full link-time optimization, -flto, and has to be given both when
+compiling and when linking. When compiling it leaves the vectorization and
+unrolling of loops to link time, where the fused loops are, unless
+-fvectorize, -fslp-vectorize or -funroll-loops ask for them. When linking:
+
+- a routine that tests a flag and does something large when it is set is
+  inlined as its test, and functions that call each other back are not
+  inlined into one another, so that routines made of a loop stay small
+  enough to inline where they are called;
+- a function with several loops gets a second version for the case in which
+  global flags that it tests have the values they were initialized with,
+  entered when they do, in which the tests and what they guard are gone.
+  A flag here is an integer variable with internal linkage whose address is
+  not taken. The version is made only if nothing left in it can change a
+  flag;
+- loops that then stand next to one another and run the same number of
+  times are fused.
+
+The generated code is larger: functions are duplicated and more is
+inlined.}]>;
+def fallow_store_data_races : Flag<["-"], "fallow-store-data-races">,
+  Group<f_Group>, Visibility<[ClangOption]>,
+  HelpText<"With -flto-loop-fusion, let a fused loop store what it loaded "
+           "where the program stored under a condition">,
+  DocBrief<[{Allow the compiler to make a store that a loop does under a
+condition unconditional, when the same iteration has loaded the same
+memory: where the condition is false, the value that was loaded is stored
+back. The body of the loop is then free of branches and can be vectorized
+on targets without masked stores.
+
+This writes memory that the program as written did not write. The result
+is wrong if another thread writes that memory at the same time, or if the
+memory can be read but not written. Use it only for programs for which
+neither can happen.
+
+The option has an effect only together with -flto-loop-fusion, on the
+loops that were fused, and has to be given when linking. It is named after
+the option of GCC that permits the same.}]>;
+def fno_allow_store_data_races : Flag<["-"], "fno-allow-store-data-races">,
+  Group<f_Group>, Visibility<[ClangOption]>,
+  HelpText<"Do not introduce stores that the program did not make (default)">;
+def fno_lto_loop_fusion : Flag<["-"], "fno-lto-loop-fusion">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Do not fuse the loops of routines that are called one after "
+           "another (default)">;
 def ffinite_loops: Flag<["-"],  "ffinite-loops">, Group<f_Group>,
   HelpText<"Assume all non-trivial loops are finite.">, Visibility<[ClangOption, CC1Option]>;
 def fno_finite_loops: Flag<["-"], "fno-finite-loops">, Group<f_Group>,

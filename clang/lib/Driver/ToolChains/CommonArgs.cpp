@@ -1151,6 +1151,23 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
   else if (IsThinLTO && IsOSAIX)
     CmdArgs.push_back(Args.MakeArgString(Twine("-bdbg:thinlto")));
 
+  // Fusing the loops of routines that are called in a row needs the whole
+  // program in one module: full link-time optimization.  Without it the
+  // option is ignored, which the compilation has a warning for.
+  if (Args.hasFlag(options::OPT_flto_loop_fusion,
+                   options::OPT_fno_lto_loop_fusion, false) &&
+      !IsThinLTO) {
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine(PluginOptPrefix) + "-lto-loop-fusion"));
+    CmdArgs.push_back(Args.MakeArgString(Twine(PluginOptPrefix) +
+                                         "-inline-keep-recursion-apart"));
+    if (Args.hasFlag(options::OPT_fallow_store_data_races,
+                     options::OPT_fno_allow_store_data_races, false))
+      CmdArgs.push_back(
+          Args.MakeArgString(Twine(PluginOptPrefix) +
+                             "-lto-loop-fusion-unconditional-stores"));
+  }
+
   // Matrix intrinsic lowering happens at link time with ThinLTO. Enable
   // LowerMatrixIntrinsicsPass, which is transitively called by
   // buildThinLTODefaultPipeline under EnableMatrix.
@@ -3516,9 +3533,25 @@ bool tools::shouldEnableVectorizerAtOLevel(const ArgList &Args, bool isSlpVec) {
   return false;
 }
 
+/// With -flto-loop-fusion and full link-time optimization, loops are
+/// vectorized and unrolled at link time, when they have been fused: a loop
+/// that is vectorized or unrolled before no longer has the shape of the
+/// loop next to it.
+bool tools::loopsAreLeftToLinkTime(const ArgList &Args) {
+  if (!Args.hasFlag(options::OPT_flto_loop_fusion,
+                    options::OPT_fno_lto_loop_fusion, false))
+    return false;
+  const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
+                                   options::OPT_fno_lto);
+  return LTO && (LTO->getOption().matches(options::OPT_flto) ||
+                 (LTO->getOption().matches(options::OPT_flto_EQ) &&
+                  StringRef(LTO->getValue()) == "full"));
+}
+
 void tools::handleVectorizeLoopsArgs(const ArgList &Args,
                                      ArgStringList &CmdArgs) {
-  bool EnableVec = shouldEnableVectorizerAtOLevel(Args, false);
+  bool EnableVec = shouldEnableVectorizerAtOLevel(Args, false) &&
+                   !loopsAreLeftToLinkTime(Args);
   if (Args.hasFlag(options::OPT_fvectorize, options::OPT_fno_vectorize,
                    EnableVec))
     CmdArgs.push_back("-vectorize-loops");
@@ -3526,7 +3559,8 @@ void tools::handleVectorizeLoopsArgs(const ArgList &Args,
 
 void tools::handleVectorizeSLPArgs(const ArgList &Args,
                                    ArgStringList &CmdArgs) {
-  bool EnableSLPVec = shouldEnableVectorizerAtOLevel(Args, true);
+  bool EnableSLPVec = shouldEnableVectorizerAtOLevel(Args, true) &&
+                      !loopsAreLeftToLinkTime(Args);
   if (Args.hasFlag(options::OPT_fslp_vectorize, options::OPT_fno_slp_vectorize,
                    EnableSLPVec))
     CmdArgs.push_back("-vectorize-slp");

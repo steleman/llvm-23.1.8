@@ -7302,8 +7302,14 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                   options::OPT_fno_finite_loops);
 
   Args.AddLastArg(CmdArgs, options::OPT_fwritable_strings);
-  Args.AddLastArg(CmdArgs, options::OPT_funroll_loops,
-                  options::OPT_fno_unroll_loops);
+  // With -flto-loop-fusion loops are unrolled at link time, when they have
+  // been fused, unless unrolling is asked for.
+  if (loopsAreLeftToLinkTime(Args) &&
+      !Args.hasArg(options::OPT_funroll_loops, options::OPT_fno_unroll_loops))
+    CmdArgs.push_back("-fno-unroll-loops");
+  else
+    Args.AddLastArg(CmdArgs, options::OPT_funroll_loops,
+                    options::OPT_fno_unroll_loops);
   Args.AddLastArg(CmdArgs, options::OPT_floop_interchange,
                   options::OPT_fno_loop_interchange);
   Args.addOptInFlag(CmdArgs, options::OPT_fexperimental_loop_fusion,
@@ -8010,6 +8016,13 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   handleVectorizeLoopsArgs(Args, CmdArgs);
   handleVectorizeSLPArgs(Args, CmdArgs);
+  if (Args.hasFlag(options::OPT_flto_loop_fusion,
+                   options::OPT_fno_lto_loop_fusion, false) &&
+      !loopsAreLeftToLinkTime(Args))
+    D.Diag(diag::warn_drv_lto_loop_fusion_needs_full_lto);
+  // Its work is done at link time; nothing to do here but to take it.
+  Args.ClaimAllArgs(options::OPT_fallow_store_data_races);
+  Args.ClaimAllArgs(options::OPT_fno_allow_store_data_races);
 
   StringRef VecWidth = parseMPreferVectorWidthOption(D.getDiags(), Args);
   if (!VecWidth.empty())
