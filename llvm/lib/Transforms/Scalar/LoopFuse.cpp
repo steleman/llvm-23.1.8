@@ -53,6 +53,7 @@
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Verifier.h"
@@ -567,10 +568,16 @@ private:
       // If not, go to the next list.
       // If no suitable list is found, start another list and add it to
       // FusionCandidates.
+      // The loops of a level do not come in the order in which they run, so
+      // L may also be the loop in front of a list.
       bool FoundAdjacent = false;
       for (auto &CurrCandList : FusionCandidates) {
-        if (isStrictlyAdjacent(CurrCandList.back(), CurrCand)) {
-          CurrCandList.push_back(CurrCand);
+        bool Behind = isStrictlyAdjacent(CurrCandList.back(), CurrCand);
+        if (Behind || isStrictlyAdjacent(CurrCand, CurrCandList.front())) {
+          if (Behind)
+            CurrCandList.push_back(CurrCand);
+          else
+            CurrCandList.push_front(CurrCand);
           FoundAdjacent = true;
           NumFusionCandidates++;
 #ifndef NDEBUG
@@ -591,6 +598,23 @@ private:
         NewCandList.push_back(CurrCand);
         FusionCandidates.push_back(NewCandList);
       }
+    }
+
+    // Lists that were begun apart and whose ends have come to meet.
+    bool Joined = true;
+    while (Joined) {
+      Joined = false;
+      for (auto I = FusionCandidates.begin();
+           I != FusionCandidates.end() && !Joined; ++I)
+        for (auto J = FusionCandidates.begin(); J != FusionCandidates.end();
+             ++J) {
+          if (I == J || !isStrictlyAdjacent(I->back(), J->front()))
+            continue;
+          I->splice(I->end(), *J);
+          FusionCandidates.erase(J);
+          Joined = true;
+          break;
+        }
     }
   }
 
@@ -1102,6 +1126,35 @@ private:
 
   /// Return true if the dependences between @p I0 (in @p L0) and @p I1 (in
   /// @p L1) allow loop fusion of @p L0 and @p L1.
+  /// Do \p I0 in the first loop and \p I1 in the second access addresses
+  /// that start at the same place and move by the same constant step, which
+  /// is no smaller than what either accesses?
+  bool sameAddressesInStep(const FusionCandidate &FC0,
+                           const FusionCandidate &FC1, Instruction &I0,
+                           Instruction &I1) {
+    Value *Ptr0 = getLoadStorePointerOperand(&I0);
+    Value *Ptr1 = getLoadStorePointerOperand(&I1);
+    if (!Ptr0 || !Ptr1)
+      return false;
+    auto *AR0 = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Ptr0));
+    auto *AR1 = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Ptr1));
+    if (!AR0 || !AR1 || AR0->getLoop() != FC0.L || AR1->getLoop() != FC1.L ||
+        !AR0->isAffine() || !AR1->isAffine() ||
+        AR0->getStart() != AR1->getStart() ||
+        AR0->getStepRecurrence(SE) != AR1->getStepRecurrence(SE))
+      return false;
+    auto *Step = dyn_cast<SCEVConstant>(AR0->getStepRecurrence(SE));
+    if (!Step || Step->getAPInt().isZero())
+      return false;
+    const DataLayout &DL = I0.getDataLayout();
+    TypeSize Size0 = DL.getTypeStoreSize(getLoadStoreType(&I0));
+    TypeSize Size1 = DL.getTypeStoreSize(getLoadStoreType(&I1));
+    if (Size0.isScalable() || Size1.isScalable())
+      return false;
+    uint64_t Stride = Step->getAPInt().abs().getLimitedValue();
+    return Size0.getFixedValue() <= Stride && Size1.getFixedValue() <= Stride;
+  }
+
   bool dependencesAllowFusion(const FusionCandidate &FC0,
                               const FusionCandidate &FC1, Instruction &I0,
                               Instruction &I1) {
@@ -1110,6 +1163,16 @@ private:
       LLVM_DEBUG(dbgs() << "Check dep: " << I0 << " vs " << I1 << "\n");
     }
 #endif
+    // Two accesses that walk the same addresses in step, one in each loop,
+    // touch the same memory only in the same iteration, and the fused loop
+    // keeps their order within an iteration.  Dependence analysis does not
+    // see this when the start is computed in an enclosing loop.
+    if (sameAddressesInStep(FC0, FC1, I0, I1)) {
+      LLVM_DEBUG(dbgs() << "Safe to fuse: the same addresses in step\n");
+      NumDA++;
+      return true;
+    }
+
     auto DepResult = DI.depends(&I0, &I1);
     if (!DepResult)
       return true;
