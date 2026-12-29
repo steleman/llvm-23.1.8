@@ -34,6 +34,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -712,6 +713,13 @@ bool PartialInlinerImpl::shouldPartialInline(
     CallBase &CB, FunctionCloner &Cloner, BlockFrequency WeightedOutliningRcost,
     OptimizationRemarkEmitter &ORE) const {
   using namespace ore;
+
+  // A function that calls its caller back would make the caller call
+  // itself, and a function that calls itself is not inlined anywhere.
+  for (const Instruction &I : instructions(*Cloner.OrigFunc))
+    if (auto *Inner = dyn_cast<CallBase>(&I))
+      if (Inner->getCalledFunction() == CB.getCaller())
+        return false;
 
   Function *Callee = CB.getCalledFunction();
   assert(Callee == Cloner.ClonedFunc);

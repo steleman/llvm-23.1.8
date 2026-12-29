@@ -60,6 +60,7 @@
 #include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/IPO/GlobalOpt.h"
+#include "llvm/Transforms/IPO/FlagVersioning.h"
 #include "llvm/Transforms/IPO/GlobalSplit.h"
 #include "llvm/Transforms/IPO/HotColdSplitting.h"
 #include "llvm/Transforms/IPO/IROutliner.h"
@@ -137,6 +138,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SpeculativeExecution.h"
 #include "llvm/Transforms/Scalar/TailRecursionElimination.h"
+#include "llvm/Transforms/Scalar/UnconditionalStores.h"
 #include "llvm/Transforms/Scalar/WarnMissedTransforms.h"
 #include "llvm/Transforms/Utils/AddDiscriminators.h"
 #include "llvm/Transforms/Utils/AssignGUID.h"
@@ -309,6 +311,24 @@ static cl::opt<AttributorRunOption> AttributorRun(
                           "enable call graph SCC attributor-light runs"),
                clEnumValN(AttributorRunOption::NONE, "none",
                           "disable attributor runs")));
+
+static cl::opt<bool> EnableLTOLoopFusion(
+    "lto-loop-fusion", cl::init(false), cl::Hidden,
+    cl::desc("In link-time optimization, fuse the loops of routines that "
+             "are called in a row, after making versions of functions for "
+             "flags that are unset"));
+
+static cl::opt<bool> LTOLoopFusionUnconditionalStores(
+    "lto-loop-fusion-unconditional-stores", cl::init(false), cl::Hidden,
+    cl::desc("With -lto-loop-fusion, make a store that an innermost loop "
+             "does under a condition unconditional when the iteration has "
+             "loaded the same memory. This writes memory that the program "
+             "did not write: wrong if another thread writes it at the same "
+             "time, or if it cannot be written"));
+
+static cl::opt<int> LTOLoopFusionInlineThreshold(
+    "lto-loop-fusion-inline-threshold", cl::init(325), cl::Hidden,
+    cl::desc("The least inlining threshold with -lto-loop-fusion"));
 
 static cl::opt<bool> EnableSampledInstr(
     "enable-sampled-instrumentation", cl::init(false), cl::Hidden,
@@ -2197,14 +2217,22 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   // valuable as the inliner doesn't currently care whether it is inlining an
   // invoke or a call.
   // Run the inliner now.
+  InlineParams LTOInlineParams = ::getInlineParamsFromOptLevel(Level);
+  if (EnableLTOLoopFusion) {
+    // A routine that tests a flag and does something large when it is set
+    // is inlined as its test, and the routines made of a loop between such
+    // tests are then small enough to inline where they are called in a row.
+    MPM.addPass(PartialInlinerPass());
+    LTOInlineParams.DefaultThreshold =
+        std::max<int>(LTOInlineParams.DefaultThreshold,
+                      LTOLoopFusionInlineThreshold);
+  }
   if (EnableModuleInliner) {
-    MPM.addPass(ModuleInlinerPass(::getInlineParamsFromOptLevel(Level),
-                                  UseInlineAdvisor,
+    MPM.addPass(ModuleInlinerPass(LTOInlineParams, UseInlineAdvisor,
                                   ThinOrFullLTOPhase::FullLTOPostLink));
   } else {
     MPM.addPass(ModuleInlinerWrapperPass(
-        ::getInlineParamsFromOptLevel(Level),
-        /* MandatoryFirst */ true,
+        LTOInlineParams, /* MandatoryFirst */ true,
         InlineContext{ThinOrFullLTOPhase::FullLTOPostLink,
                       InlinePass::CGSCCInliner}));
   }
@@ -2269,6 +2297,67 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   // Run a few AA driver optimizations here and now to cleanup the code.
   MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM),
                                                 PTO.EagerlyInvalidateAnalyses));
+
+  // Fuse the loops of routines that were called in a row.  The tests of
+  // flags that stand between them go first: a function gets a version for
+  // the flags being unset.  Then the loops are brought into one form, with
+  // one guard for a row of them, fused, and what the fused loop loads and
+  // stores more than once is cleaned up.
+  if (EnableLTOLoopFusion) {
+    MPM.addPass(FlagVersioningPass());
+    MPM.addPass(RequireAnalysisPass<GlobalsAA, Module>());
+    FunctionPassManager FusePM;
+    FusePM.addPass(EarlyCSEPass());
+    FusePM.addPass(InstCombinePass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(GVNPass());
+    FusePM.addPass(InstCombinePass());
+    FusePM.addPass(JumpThreadingPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(JumpThreadingPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(LoopSimplifyPass());
+    {
+      LoopPassManager LPM;
+      LPM.addPass(LoopRotatePass());
+      LPM.addPass(IndVarSimplifyPass());
+      FusePM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM)));
+    }
+    FusePM.addPass(createFunctionToLoopPassAdaptor(
+        LICMPass(PTO.LicmMssaOptCap, PTO.LicmMssaNoAccForPromotionCap,
+                 /*AllowSpeculation=*/true),
+        /*UseMemorySSA=*/true));
+    FusePM.addPass(GVNPass());
+    FusePM.addPass(InstCombinePass());
+    FusePM.addPass(JumpThreadingPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(LoopSimplifyPass());
+    FusePM.addPass(LoopFusePass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(LoopSimplifyPass());
+    // The loops that were fused each kept a counter.
+    FusePM.addPass(createFunctionToLoopPassAdaptor(IndVarSimplifyPass()));
+    FusePM.addPass(InstCombinePass());
+    FusePM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+    FusePM.addPass(GVNPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(InstCombinePass());
+    FusePM.addPass(DSEPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(GVNPass());
+    FusePM.addPass(SimplifyCFGPass());
+    FusePM.addPass(DSEPass());
+    FusePM.addPass(InstCombinePass());
+    // What a fused loop stores under a condition, to memory that it has
+    // loaded, it may store always, if that is allowed: its body is then
+    // one block.
+    if (LTOLoopFusionUnconditionalStores) {
+      FusePM.addPass(UnconditionalStoresPass());
+      FusePM.addPass(InstCombinePass());
+    }
+    MPM.addPass(createModuleToFunctionPassAdaptor(
+        std::move(FusePM), PTO.EagerlyInvalidateAnalyses));
+  }
 
   MPM.addPass(
       createModuleToPostOrderCGSCCPassAdaptor(PostOrderFunctionAttrsPass()));

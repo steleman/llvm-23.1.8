@@ -69,6 +69,11 @@ using namespace llvm;
 STATISTIC(NumInlined, "Number of functions inlined");
 STATISTIC(NumDeleted, "Number of functions deleted because all callers found");
 
+static cl::opt<bool> KeepRecursionApart(
+    "inline-keep-recursion-apart", cl::init(false), cl::Hidden,
+    cl::desc("Do not inline a function into one that it is mutually "
+             "recursive with, so that the caller stays inlinable"));
+
 static cl::opt<int> IntraSCCCostMultiplier(
     "intra-scc-cost-multiplier", cl::init(2), cl::Hidden,
     cl::desc(
@@ -326,6 +331,13 @@ PreservedAnalyses InlinerPass::run(LazyCallGraph::SCC &InitialC,
       // and thus hidden from the full inline history.
       LazyCallGraph::Node &CalleeN = *CG.lookup(Callee);
       LazyCallGraph::SCC *CalleeSCC = CG.lookupSCC(CalleeN);
+      // A function that calls another that calls it back becomes, with the
+      // other inlined into it, a function that calls itself, and such a
+      // function is not inlined anywhere.  Left apart, it may be.
+      if (KeepRecursionApart && CalleeSCC == C && &CalleeN != &N) {
+        setInlineRemark(*CB, "kept apart from a function it recurses with");
+        continue;
+      }
       if (CalleeSCC == C && UR.InlinedInternalEdges.count({&N, C})) {
         LLVM_DEBUG(dbgs() << "Skipping inlining internal SCC edge from a node "
                              "previously split out of this SCC by inlining: "
