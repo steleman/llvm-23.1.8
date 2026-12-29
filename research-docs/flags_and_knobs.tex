@@ -66,6 +66,10 @@ same option in GCC. It made the simulator libquantum twice as fast, level
 with the Intel compiler's build, and has been tried on that one program
 only.
 
+\textbf{To reproduce the two large results}, 519.lbm\_r and libquantum,
+start with Section~\ref{sec:repro}: it has the numbers before and after,
+for x86-64 and AArch64, and the exact commands.
+
 Section~\ref{sec:advisor} describes the \emph{loop advisor}, the option
 \flag{-flto-loop-advisor}: a report, made at link time, of which loops of a
 program each of these transformations can be applied to and whether it is
@@ -79,6 +83,145 @@ the load.
 
 \tableofcontents
 \newpage
+
+\section{The two results, and how to reproduce them}
+\label{sec:repro}
+
+Two of the transformations in this document gave large gains, each on one
+program. This section has the numbers, before and after, and the exact
+commands. \textbf{Every option shown matters.} With one missing, the
+compiler does nothing different and says nothing, or only warns.
+
+\subsection{What has to be right}
+
+\begin{itemize}
+\item \textbf{The compiler of the branch \texttt{loop-advisor}} for Clang
+  (it has all of the loop work), and GCC 16.2.1 with the six patches of
+  this work for GCC. A stock compiler rejects the options.
+\item \textbf{The option on every compilation and on the link.} It does
+  its work at link time, and tells the compilations to leave loops for
+  the link.
+\item \textbf{Full link-time optimization: \flag{-flto}.} Not
+  \flag{-flto=thin}, and not without it.
+\item \textbf{Clang: link with lld, \flag{-fuse-ld=lld}.} The options are
+  passed to the linker's link-time optimizer.
+\item \textbf{The whole program in the link.} A library that takes the
+  arrays, or that calls the routines, and is not compiled the same way,
+  makes the pass decline.
+\item \textbf{\flag{-O3}}, and a target with vectors:
+  \flag{-march=native} on x86-64, \flag{-mcpu=} on AArch64.
+\end{itemize}
+
+To see whether it happened, add \flag{-Wl,-mllvm,-stats} to the Clang link
+(a compiler built with assertions prints, among others,
+\texttt{array-remapping} and \texttt{loop-fusion} lines), or ask for the
+advisor's report first (Section~\ref{sec:advisor}).
+
+\subsection{519.lbm\_r: array remapping}
+
+\begin{lstlisting}
+# Clang, before
+clang -O3 -march=native -flto -fuse-ld=lld -DSPEC \
+      lbm.c main.c -lm -o lbm_r
+# Clang, after
+clang -O3 -march=native -flto -fuse-ld=lld -DSPEC \
+      -farray-remapping \
+      lbm.c main.c -lm -o lbm_r
+
+# GCC, before
+gcc -O3 -march=native -flto -DSPEC \
+    -fno-trapping-math -fruntime-overlap-check=32 \
+    lbm.c main.c -lm -o lbm_r
+# GCC, after
+gcc -O3 -march=native -flto -DSPEC \
+    -fno-trapping-math -fruntime-overlap-check=32 \
+    -fremap-arrays \
+    lbm.c main.c -lm -o lbm_r
+\end{lstlisting}
+
+For AArch64 put \flag{-mcpu=neoverse-n1}, or the processor at hand, in the
+place of \flag{-march=native}. With GCC the two vectorizer options are
+needed as well: without them the new layout is there but the main loop is
+not vectorized (Section~\ref{sec:remap-gcc}). They are given in the
+``before'' build too, so that the table compares like with like.
+
+\begin{center}\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Seconds} & \multicolumn{2}{c}{Instructions per cell} \\
+Target & Compiler & Before & After & Before & After \\
+\midrule
+x86-64, \flag{-march=native} (AVX2) & Clang & 4.07 & 1.72 & 349 & 109 \\
+                                    & GCC   & 3.08 & 1.97 & 335 & 141 \\
+\midrule
+AArch64, \flag{-mcpu=neoverse-n1} (NEON) & Clang & --- & --- & 332 & 263 \\
+AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 358 & 180 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The result file is identical before and after in every row. x86-64: 60
+time steps, one core, the machine under a load average of about 17, so
+the seconds are provisional. AArch64: 10 time steps under
+\texttt{qemu-aarch64}, which counts instructions and gives no times; the
+counts include start-up and the writing of the result, which is why they
+are higher than a longer run would show. GCC was not built for AArch64.
+
+\subsection{libquantum: loop fusion at link time}
+
+\begin{lstlisting}
+# Clang, before
+clang -O3 -march=native -flto -fuse-ld=lld \
+      *.c -lm -o shor
+# Clang, after
+clang -O3 -march=native -flto -fuse-ld=lld \
+      -flto-loop-fusion -fallow-store-data-races \
+      *.c -lm -o shor
+
+# GCC, before
+gcc -O3 -march=native -flto \
+    *.c -lm -o shor
+# GCC, after
+gcc -O3 -march=native -flto -flto-partition=one \
+    -flto-loop-fusion -fstore-loaded-memory \
+    *.c -lm -o shor
+\end{lstlisting}
+
+\begin{itemize}
+\item \flag{-fallow-store-data-races} (Clang) and
+  \flag{-fstore-loaded-memory} (GCC) let the fused loops store back what
+  they loaded. They are safe for this program, which has one thread and
+  writes only its own memory, and \textbf{not safe in general}: read the
+  caution in Section~\ref{sec:fusion} before using them elsewhere. Without
+  them most of the gain is still there (the middle rows of the tables in
+  Section~\ref{sec:fusion-later}).
+\item GCC needs \flag{-flto-partition=one}: its passes for this run on one
+  partition of the program at a time.
+\item ``\texttt{*.c}'' is the library and the program \texttt{shor}, run
+  as \texttt{shor 291 371}. The random seed has to be fixed in the source
+  for runs to be comparable.
+\end{itemize}
+
+\begin{center}\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Seconds} & \multicolumn{2}{c}{Instructions, $10^{10}$} \\
+Target & Compiler & Before & After & Before & After \\
+\midrule
+x86-64, \flag{-march=native} (AVX2) & Clang & 3.23 & 1.70 & 3.89 & 1.46 \\
+                                    & GCC   & 3.57 & 1.82 & 3.98 & 1.31 \\
+x86-64, \flag{-march=corei7-avx}    & Clang & 3.76 & 2.32 & 3.97 & 2.22 \\
+                                    & GCC   & 3.03 & 2.17 & 4.96 & 2.69 \\
+\midrule
+AArch64, \flag{-mcpu=neoverse-n1} (NEON) & Clang & --- & --- & 4.09 & 2.34 \\
+AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 2.18 & 1.16 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The output is identical before and after in every row. The conditions are
+those of the table above. The Intel compiler's build of 2020, for
+\flag{corei7-avx}, runs in about 1.9 seconds on this machine.
 
 \section{Scope}
 
