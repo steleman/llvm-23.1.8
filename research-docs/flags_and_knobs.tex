@@ -1,0 +1,1143 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+  frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2mm,
+  xrightmargin=2mm,aboveskip=8pt,belowskip=8pt,showstringspaces=false}
+\newcommand{\flag}[1]{\texttt{#1}}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\title{Flags and Knobs\\[4pt]
+\large Prototype loop optimizations in LLVM and Clang:\\
+the remainder of runtime-unrolled loops, array remapping,\\
+and loop fusion at link time}
+\author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
+Claude Fable 5.2 (Anthropic)}
+\date{29 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This document describes the options that a line of prototype work
+adds to LLVM's loop unroller and the Clang driver options that reach them.
+The work is on LLVM 23.1.8. It concerns what happens to the iterations that
+are left over when a loop whose trip count is known only at run time is
+unrolled. Four things were prototyped: two new layouts for those
+iterations; a least trip count below which the unrolled copy is not used;
+and a histogram of loop trip counts in an instrumentation profile, from
+which the unroller chooses between these for each loop. All are off by
+default.
+
+The two layouts were measured and \emph{did not prove to be a general gain};
+one of them is a loss for trip counts that vary. The least trip count helps
+one kind of loop and hurts another. None of these options should be turned
+on across a program. Their use should be decided loop by loop, on the
+evidence of a profile. Section~\ref{sec:pgo} describes the option that
+does this from a profile, and Section~\ref{sec:guidance} gives the
+guidance.
+
+How each piece is built, why, and what was considered and rejected is in
+the companion document, \texttt{design}.
+
+A second, separate line of work is described in
+Section~\ref{sec:remap}: \emph{array remapping}, a link-time
+transformation that lays a heap array of records out as a record of
+arrays, with its option \flag{-farray-remapping}, and the same
+transformation in GCC, \flag{-fremap-arrays}. Unlike the options
+above it gave a large gain on the program it was written for, but it has
+been tried on that one program only. Its design is in a document of its
+own, \path{research-docs/array-remapping/design}.
+
+A third is described in Section~\ref{sec:fusion}: fusing the loops of
+routines that are called in a row, at link time, with the options
+\flag{-flto-loop-fusion} and \flag{-fallow-store-data-races}. It made the
+simulator libquantum twice as fast, level with the Intel compiler's build,
+and has been tried on that one program only.
+
+The cycle counts and times in this document were taken on a heavily loaded
+machine and are provisional; they are to be measured again on an idle one.
+The counts of mispredictions, branches and instructions do not depend on
+the load.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Scope}
+
+The work is on a local branch, \texttt{unroll-binary-remainder}, of a fork
+of LLVM 23.1.8. It has six commits, each also kept as a patch:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Patch & Commit & Subject \\
+\midrule
+0001 & \texttt{98d25b0e045a} & \flag{-unroll-remainder-binary} \\
+0002 & \texttt{e433406ada32} & \flag{-unroll-remainder-table} \\
+0003 & \texttt{9161bdfe76d5} & \flag{-unroll-runtime-min-trip} \\
+0004 & \texttt{4f9f3a309054} & Clang driver options \\
+0005 & \texttt{04ae1111c967} & Trip count histograms, and unrolling by them \\
+0006 & \texttt{bebe5a6dcd4b} & \flag{-fprofile-loop-trip-histogram} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Nothing has been pushed or proposed upstream. The changes are in:
+
+\begin{itemize}
+\item \path{llvm/lib/Transforms/Utils/LoopUnrollRuntime.cpp} and
+  \path{LoopUnroll.cpp};
+\item \path{llvm/lib/Transforms/Instrumentation/LoopTripCountProfile.cpp}
+  (new) and \path{llvm/lib/Passes/PassBuilderPipelines.cpp};
+\item \path{llvm/include/llvm/Transforms/Utils/UnrollLoop.h};
+\item \path{clang/include/clang/Options/Options.td} and
+  \path{clang/lib/Driver/ToolChains/Clang.cpp};
+\item tests (Section~\ref{sec:tests}).
+\end{itemize}
+
+\section{Background}
+
+When the trip count $n$ of a loop is not known at compile time, LLVM can
+still unroll it by a factor $N$ (\emph{runtime unrolling}). The unrolled
+copy runs $\lfloor n/N\rfloor$ times and a \emph{remainder} runs the
+$r = n \bmod N$ iterations that are left, behind the loop (epilog) or in
+front of it (prolog):
+
+\begin{lstlisting}
+if (n >= N)
+  for (i = 0; i < n - r; i += N) { body; body; ... body; }   // N copies
+for (; i < n; ++i) body;                                     // remainder
+\end{lstlisting}
+
+Whether runtime unrolling happens at all, and by how much, is decided by
+the target and by options that are not the subject of this document
+(\flag{-unroll-runtime}, \flag{-unroll-count}, the thresholds). LLVM's
+default factor is 8; AArch64 mostly uses 4.
+
+By default the remainder is a loop. LLVM has one option, which predates
+this work, to unroll it as well.
+
+\section{Options of LLVM's loop unroller}
+
+These are options of \texttt{opt}, and of Clang through \flag{-mllvm}. All
+are hidden options (\texttt{cl::Hidden}).
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{62mm}p{14mm}p{22mm}p{48mm}@{}}
+\toprule
+Option & Default & Origin & Effect \\
+\midrule
+\flag{-unroll-remainder} & target & LLVM, existing &
+  Unroll the remainder: $N-1$ iterations with a test after each \\
+\flag{-unroll-remainder-binary} & off & this work &
+  With the above: split the remainder by the bits of $r$ \\
+\flag{-unroll-remainder-table} & off & this work &
+  With the above: enter a row of $N-1$ iterations through a switch \\
+\flag{-unroll-runtime-min-trip=}$M$ & 0 (none) & this work &
+  Use the unrolled copy only if $n \ge M$ \\
+\flag{-pgo-loop-trip-histogram} & off & this work &
+  Record, and read, a histogram of loop trip counts in an instrumentation
+  profile \\
+\flag{-unroll-runtime-use-trip-histogram} & on & this work &
+  Let the histogram of a loop choose the two above for it \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{\flag{-unroll-remainder} (existing): a chain of tests}
+\label{sec:chain}
+
+The remainder becomes $N-1$ copies of the body in a row, with a test after
+each that leaves when $r$ iterations are done. This document calls that the
+\emph{chain}.
+
+\begin{lstlisting}
+body; if (r == 1) goto done;
+body; if (r == 2) goto done;
+...
+body;                          // copy N-1
+done:
+\end{lstlisting}
+
+RISC-V turns this on for all loops it unrolls at run time, and AArch64 for
+some. The generic default and x86 leave the remainder a loop.
+
+\subsection{\flag{-unroll-remainder-binary}: by the bits of the remainder}
+
+Requires \flag{-unroll-remainder} and a factor that is a power of two, at
+least 4. The remainder is taken by the bits of $r$: $N/2$ iterations if
+$r \ge N/2$, then $N/4$, and so on to one. There is no loop and no test
+inside a block.
+
+\begin{lstlisting}
+if (r >= N/2) { body; ... body; }   // N/2 copies
+if (r % (N/2) >= N/4) { body; ... } // N/4 copies
+...
+if (r % 2) body;
+\end{lstlisting}
+
+The number of copies is the same as for the chain, $N-1$. The number of
+guards is $\log_2 N$, plus a test after each block for whether anything is
+left.
+
+It is built from what the unroller has. The remainder loop is itself
+unrolled at run time by $N/2$, with its own remainder, which is taken the
+same way. A loop that is unrolled at run time by $C$ and cannot run for
+$2C$ iterations runs its unrolled body at most once; the unroller is told
+to remove the backedge in that case (Section~\ref{sec:internal}). If a
+level cannot be split, the remainder falls back to the chain.
+
+\subsection{\flag{-unroll-remainder-table}: through a switch}
+
+Requires \flag{-unroll-remainder}, a factor of at least 3, and a remainder
+loop with one exit, at its latch, and no loop inside; other loops fall
+back. The remainder becomes a row of $N-1$ copies with no test in it,
+entered through one \texttt{switch} at the copy from which $r$ copies are
+left. This is the layout known as Duff's device.
+
+\begin{lstlisting}
+switch (r) {
+case N-1: body;
+...
+case 2:   body;
+case 1:   body;
+}
+\end{lstlisting}
+
+The values that the loop carries from one iteration to the next meet in a
+PHI at the top of each copy: the value from the copy above, or the value
+the loop would have started with. Integer induction variables are not
+carried. The row always ends at the same iteration, so in each copy such a
+variable is a constant away from its final value, which is computed once
+before the switch.
+
+If both this option and \flag{-unroll-remainder-binary} are given, the
+table is tried first.
+
+\subsection{\flag{-unroll-runtime-min-trip=}$M$: a least trip count}
+
+With $M$ above the unroll factor $N$, the unrolled copy runs only if the
+loop has at least $M$ iterations. A shorter loop is run by the remainder
+loop, all of it:
+
+\begin{lstlisting}
+if (n >= M)                                    // was: n >= N
+  for (i = 0; i < n - r; i += N) { body; ... body; }
+for (; i < n; ++i) body;     // n iterations if n < M, else r
+\end{lstlisting}
+
+Consequences that follow from the remainder running more than $N-1$
+iterations:
+
+\begin{itemize}
+\item The remainder is placed behind the loop, whatever the unroller would
+  have chosen, and stays a loop: \flag{-unroll-remainder} and the two
+  layouts above are ignored for that loop.
+\item The unroller's assumption that the remainder runs at least once is
+  not emitted, since a short loop can have a multiple of $N$ iterations.
+\end{itemize}
+
+The option has no effect if $M \le N$, or if $M$ is not a value of the type
+of the loop's trip count (for example 300 for an 8-bit counter).
+
+\section{Choosing from a profile}
+\label{sec:pgo}
+
+The measurements of Section~\ref{sec:measured} say that what suits a short
+loop depends on whether its trip count varies. An instrumentation profile
+does not say that: from the weights of the latch the unroller gets the
+\emph{mean} trip count, and twenty iterations every time looks the same
+as one to forty.
+
+\subsection{\flag{-pgo-loop-trip-histogram}}
+
+This option adds a histogram of the trip counts of every innermost loop to
+an instrumentation profile. It uses the edge counters that the profile
+has: \textbf{the profile format, the profile runtime and
+\texttt{llvm-profdata} are unchanged.} Two passes do it.
+
+\textbf{\texttt{loop-trip-profile-insert}} counts the iterations of the
+loop and puts, on every way out of it, a switch on that count with an
+empty block for each bucket:
+
+\begin{lstlisting}
+header:
+  %tc = phi i64 [ 0, %entering ], [ %tc.next, %latch ]
+  ...
+latch:
+  %tc.next = add i64 %tc, 1
+  br i1 %again, label %header, label %tc.exit
+tc.exit:
+  %tc.bucket = ...                 ; the count; 32 for 32..63; 33 for 64+
+  switch i64 %tc.bucket, label %tc.over [ i64 0, label %tc.0  ...
+                                          i64 32, label %tc.32 ]
+tc.0:   br label %tc.join          ; 34 empty blocks
+\end{lstlisting}
+
+It runs just before the edges are instrumented in the build that makes the
+profile, and just before the profile is read in the build that uses it, so
+that the two have the same control flow. The instrumentation then counts
+each edge out of the switch like any other edge.
+
+\textbf{\texttt{loop-trip-profile-collect}} runs just after the profile is
+read. The counts on the switch are the histogram. It attaches them to the
+loop and removes the switch, its blocks and the counter.
+
+The histogram is loop metadata with 34 counts: how often the loop ran its
+latch 0, 1, \ldots, 31 times, 32 to 63 times, and 64 times or more. For a
+loop in rotated form that is its trip count.
+
+\begin{lstlisting}
+!1 = !{!"llvm.loop.trip_histogram", i64 0, i64 664, i64 638, ..., i64 0}
+\end{lstlisting}
+
+\textbf{Constraints.}
+\begin{itemize}
+\item The option must be given to \emph{both} builds. A profile made with
+  it does not fit a build without it, and the reverse: the control flow
+  differs, the compiler warns that it has changed, and the counts of the
+  functions concerned are ignored.
+\item Only innermost loops with a single latch are counted, and only ways
+  out that are ordinary branches.
+\item It is not applied to context-sensitive instrumentation.
+\item The instrumented program is slower: every exit of an innermost loop
+  goes through a switch. How much slower was not measured.
+\item The histogram is attached before inlining and loop rotation and
+  travels with the loop's metadata. A pass that makes a new loop without
+  copying that metadata loses it.
+\end{itemize}
+
+\subsection{\flag{-unroll-runtime-use-trip-histogram}}
+
+On by default, and without effect on a loop that has no histogram. For a
+loop that has one, the runtime unroller chooses as follows, counting only
+the executions in which the loop ran at all:
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{78mm}p{68mm}@{}}
+\toprule
+Histogram & Choice for the loop \\
+\midrule
+At least half of the executions ran fewer than 32 iterations, and no one
+trip count has half of those &
+A least trip count of 32, as \flag{-unroll-runtime-min-trip=32} \\
+One trip count below 32 has nine executions in ten, and the unroll factor
+is a power of two, at least 4 &
+The remainder unrolled and split by bits, as
+\flag{-unroll-remainder-binary} \\
+Anything else & As without a histogram \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The table layout is never chosen: nothing measured speaks for it. If
+\flag{-unroll-runtime-min-trip}, \flag{-unroll-remainder-binary} or
+\flag{-unroll-remainder-table} is given, it applies to every loop and no
+histogram is consulted. The remainder loop does not inherit the histogram,
+which describes the loop as it was.
+
+The thresholds (a half, nine in ten, 32) are first guesses that fit the
+measurements made so far. They have not been tuned.
+
+\section{Clang driver options}
+\label{sec:clang}
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{84mm}@{}}
+\toprule
+Clang option & Passed to the compilation as \\
+\midrule
+\flag{-funroll-remainder} & \flag{-mllvm -unroll-remainder} \\
+\flag{-funroll-remainder=chain} & \flag{-mllvm -unroll-remainder} \\
+\flag{-funroll-remainder=binary} &
+  \flag{-mllvm -unroll-remainder} \flag{-mllvm -unroll-remainder-binary} \\
+\flag{-funroll-remainder=table} &
+  \flag{-mllvm -unroll-remainder} \flag{-mllvm -unroll-remainder-table} \\
+\flag{-fno-unroll-remainder} & \flag{-mllvm -unroll-remainder=false} \\
+\flag{-funroll-runtime-min-trip=}$n$ &
+  \flag{-mllvm -unroll-runtime-min-trip=}$n$ \\
+\flag{-fprofile-loop-trip-histogram} &
+  \flag{-mllvm -pgo-loop-trip-histogram} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item Of \flag{-funroll-remainder}, \flag{-funroll-remainder=} and
+  \flag{-fno-unroll-remainder}, the last on the command line decides.
+\item \flag{-fno-unroll-remainder} also overrides a target that asks for
+  the remainder to be unrolled.
+\item A value other than \texttt{chain}, \texttt{binary} or \texttt{table},
+  or a least trip count that is not a number, is an error:
+  \texttt{invalid value 'duff' in '-funroll-remainder=duff'}.
+\item \flag{-fprofile-loop-trip-histogram} is given together with
+  \flag{-fprofile-generate} and again with \flag{-fprofile-use}:
+\begin{lstlisting}
+clang -O2 -fprofile-generate -fprofile-loop-trip-histogram a.c -o a.gen
+./a.gen && llvm-profdata merge default*.profraw -o a.profdata
+clang -O2 -fprofile-use=a.profdata -fprofile-loop-trip-histogram a.c -o a
+\end{lstlisting}
+\item The options appear in \texttt{clang --help} and in the generated
+  option reference, with the caution of Section~\ref{sec:guidance}.
+\end{itemize}
+
+\textbf{Limits of the hooks.}
+
+\begin{itemize}
+\item \flag{-funroll-remainder=} and \flag{-funroll-runtime-min-trip=}
+  apply to every loop of the translation unit that is unrolled at run
+  time. The only per-loop control is the profile, through
+  \flag{-fprofile-loop-trip-histogram}; there is no pragma.
+\item They are passed with \flag{-mllvm}, so they reach the optimizer of
+  the compilation and \emph{not} the optimizer of a link-time optimization.
+\item They do not turn runtime unrolling on. On a target or at an
+  optimization level where no loop is unrolled at run time they do nothing.
+\end{itemize}
+
+\section{An internal hook: \texttt{FoldSingleTrip}}
+\label{sec:internal}
+
+\texttt{UnrollLoopOptions}, the argument of \texttt{llvm::UnrollLoop}, has a
+new field:
+
+\begin{lstlisting}
+bool FoldSingleTrip = false;
+\end{lstlisting}
+
+With \texttt{Runtime} set, if the loop cannot run for as many as
+$2\times\mathtt{Count}$ iterations (by ScalarEvolution's constant maximum
+trip count), its unrolled body runs at most once behind the guard that
+runtime unrolling puts in front of it. The backedge is then removed and the
+loop is treated as completely unrolled: \texttt{Count} copies in a row. The
+check is made by \texttt{UnrollLoop}, so a caller that sets the field where
+it does not hold gets an ordinary runtime-unrolled loop, not wrong code.
+Only the binary layout sets it.
+
+\section{What was measured}
+\label{sec:measured}
+
+\textbf{Machine.} Intel Core i9-13900K, pinned to one performance core.
+During all measurements the machine was running other builds at a load
+average of about 33 on 32 threads.
+
+\textbf{Kernels.} Five small loops: a hash that chains through every
+iteration and cannot be vectorized; \texttt{y[i] += a*x[i]}; pairs of
+interleaved floats to one; three interleaved bytes to three; and a sum with
+a select. Each is called 4096 times per repetition with a trip count from
+one of four mixes: 1000, 20, uniform in 1 to 31, uniform in 1 to 200. The
+trip counts of the uniform mixes are drawn anew for every repetition.
+
+\textbf{Correctness.} Seven loop shapes (carried values, several live-outs,
+stores, a pointer counting down, a second exit, a step of 3, a triangular
+nest) were unrolled by 2 to 32 with each layout, with the remainder behind
+and in front of the loop, and with least trip counts from 3 to 300. For
+every trip count from 0 to 200 the results equal those of the loops as
+written: 45 configurations, with the IR, LoopInfo, the dominator tree and
+ScalarEvolution verified.
+
+\subsection{Remainder layouts}
+
+Unrolled by 32, trip counts uniform in 1 to 31, per call. The ranges are
+over the five kernels.
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Remainder & Mispredictions & Branches & Instructions & Cycles (provisional) \\
+\midrule
+loop & 1.0 & 26 & 147--323 & 59--94 \\
+chain (\flag{-unroll-remainder}) & 1.04 & 26 & 128--300 & 58--91 \\
+binary & 2.2 & 15 & 118--293 & 78--140 \\
+table & 0.98 & 12 & 115--276 & 63--109 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Binary} executes fewer branches and instructions than the
+  chain and \emph{twice the mispredictions}. Each bit of an unpredictable
+  trip count is a coin toss, so $\log_2 N$ guards mispredict about half the
+  time each, where a chain of tests mispredicts once, at its exit. It is
+  slower than the chain for such trip counts on all five kernels.
+\item \textbf{Table} has the single misprediction of the chain, half its
+  branches and 1 to 18 per cent fewer instructions. In cycles it was ahead
+  of the chain on two kernels (6 and 14 per cent) and behind on three (5,
+  13 and 20 per cent). That is not a gain.
+\item For a fixed trip count (20) none of the layouts mispredicts, and they
+  are within a few per cent of one another; binary has the fewest
+  instructions.
+\item For long loops (1000) the remainder does not matter.
+\end{itemize}
+
+What a short loop of unpredictable length pays for is its one
+misprediction, a quarter or more of the 60 to 90 cycles of a call. No
+layout of the remainder removes it.
+
+\subsection{Least trip count}
+
+Unrolled by 8 with a remainder loop. Mispredictions and instructions per
+call; ranges over the five kernels.
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Trip counts & Loop as written & Unrolled by 8 & Unrolled, $M=32$ \\
+\midrule
+1 to 31 & 1.0 \quad 146--312 & 1.7 \quad 118--296 & 1.0 \quad 152--318 \\
+20 & 0.0 \quad 165--380 & 0.0 \quad 134--357 & 0.0 \quad 177--386 \\
+1 to 200 & 1.0 \quad 648--1748 & 1.9 \quad 407--1511 & 1.9 \quad 408--1519 \\
+1000 & 1.0 \quad 6048--17040 & \multicolumn{2}{c}{1.0 \quad 3428--14426 (identical)} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item A loop unrolled at run time has two exits to mispredict, that of the
+  unrolled copy and that of the remainder, where the loop as written has
+  one. For short loops of varying length, $M=32$ removes the second for
+  about a fifth more instructions.
+\item For a short loop of fixed length there is nothing to remove, and it
+  only costs the instructions.
+\item For long loops it does nothing.
+\end{itemize}
+
+Cycle counts for this option were not usable: identical code measured 30
+per cent apart. At some 15 to 20 cycles a misprediction, the first case
+should gain and the second lose.
+
+\subsection{Choosing from a profile}
+
+One program with three copies of the hash loop, called with trip counts of
+1 to 31 that vary, of 20 every time, and of 500 to 1499. It was built with
+\flag{-O2}, with an ordinary instrumentation profile, and with a profile
+that has histograms; all three print the same result. The profile runtime
+was built from the \texttt{compiler-rt} sources of the tree.
+
+The histograms that came back: about 645 executions in each of the buckets
+1 to 31 for the first loop, 20\,000 in bucket 20 for the second, and
+20\,000 in the last bucket for the third. The unroller, which unrolls
+these loops by 4 on x86-64, then gave the first a least trip count of 32
+and the second a remainder split by bits, and left the third alone.
+
+Per call:
+
+\begin{center}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Trip counts & Build & Mispredictions & Branches & Instructions &
+  Cycles (prov.) \\
+\midrule
+1 to 31 & \flag{-O2} & 1.66 & 17.4 & 117.1 & 70.1 \\
+        & profile & 1.68 & 19.4 & 118.1 & 71.7 \\
+        & histograms & 1.00 & 30.0 & 146.0 & 69.9 \\
+20 & profile & 0.00 & 19.0 & 121.0 & 81.4 \\
+   & histograms & 0.00 & 19.0 & 121.0 & 81.6 \\
+500 to 1499 & profile & 1.78 & 265.1 & 3804.8 & 4068 \\
+            & histograms & 1.78 & 265.1 & 3804.7 & 4055 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item For the loop of varying short length, four mispredictions in ten are
+  gone, for a quarter more instructions. In cycles that was 2 per cent in
+  this run and 10 per cent in an earlier one, both under load. The gain in
+  time is small at best for this kernel: its iterations form one
+  dependence chain, which unrolling does not shorten, and that chain is
+  most of the time of a call.
+\item For the loop of 20 iterations the split remainder was chosen but
+  never runs: 20 is a multiple of the unroll factor, 4. The code is
+  larger and the counts are identical.
+\item The long loop is unchanged.
+\end{itemize}
+
+\subsection{\texttt{-O2}, \texttt{-O3} and \texttt{-march=native}}
+
+\flag{-O3} produced the same machine code as \flag{-O2} for all five
+kernels, for the baseline x86-64 target and for \flag{-march=native}.
+
+With \flag{-march=native} (AVX2) the vectorizer vectorizes the interleaved
+kernels with shuffles, 18 in the pairs kernel and 44 in the three-byte
+one. Cycles per call (provisional), vectorized against the best of the
+scalar variants (as written, unrolled by 8, unrolled by 32):
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Kernel & 1000 & 20 & 1 to 31 \\
+\midrule
+hash (not vectorizable) & 3898 / 3890 & 54 / 53 & 81 / 62 \\
+axpy & 166 / 1061 & 21 / 34 & 74 / 66 \\
+pairs (18 shuffles) & 327 / 1350 & 34 / 40 & 78 / 72 \\
+three bytes (44 shuffles) & 1391 / 2585 & 52 / 70 & 96 / 115 \\
+count & 637 / 1311 & 34 / 44 & 90 / 85 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+On this processor vectorization with shuffles is still about twice as fast
+as scalar unrolled code for long loops. For the baseline target, where the
+vectorizer leaves two of the kernels scalar, \flag{-O2} was 27 to 44 per
+cent behind unrolling by 8 or 32 on those two. For trip counts of 1 to 31,
+\flag{-O2} was behind the best scalar variant on four of the five kernels.
+
+\section{Guidance}
+\label{sec:guidance}
+
+\textbf{None of the three options in the table below should be enabled
+for a whole program.} The measurements give no reason to expect a gain in
+general, and show a loss in identifiable cases.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{56mm}p{44mm}p{50mm}@{}}
+\toprule
+Option & May help & Hurts \\
+\midrule
+\flag{-funroll-remainder=binary} &
+  Short loops whose trip count is fixed or well predicted &
+  Short loops whose trip count varies: about twice the mispredictions \\
+\flag{-funroll-remainder=table} &
+  Unclear: fewer branches and instructions, no gain in time measured &
+  Was slower on three of five kernels \\
+\flag{-funroll-runtime-min-trip=} &
+  Short loops whose trip count varies &
+  Short loops of fixed length; loops just under the threshold lose the
+  unrolled copy \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Their use should be \textbf{guided by profile data, case by case}.
+
+The direct way is \flag{-fprofile-loop-trip-histogram}
+(Section~\ref{sec:pgo}), which makes the choice for each loop from its own
+trip counts and leaves loops alone for which the profile gives no reason.
+It is itself a prototype: its thresholds are untuned, and on the one
+program measured it removed mispredictions without a clear gain in time.
+Measure before relying on it.
+
+By hand, with the options that apply to every loop:
+
+\begin{enumerate}
+\item From a profile, find the loops that are hot, are unrolled at run
+  time, and usually run for few iterations. Whether the trip count varies
+  from one execution to the next decides which option could apply.
+\item Because the options act on a whole translation unit, apply one only
+  to the file that holds such a loop, or move the loop to a file of its
+  own.
+\item Measure the result on the workload. Do not rely on counts of
+  instructions or branches: both prototype layouts improve those counts
+  without improving the time.
+\end{enumerate}
+
+\section{Tests and reproduction}
+\label{sec:tests}
+
+\begin{itemize}
+\item \path{llvm/test/Transforms/LoopUnroll/runtime-unroll-remainder-binary.ll}:
+  chain, binary and table layouts, remainder behind and in front.
+\item \path{llvm/test/Transforms/LoopUnroll/runtime-unroll-min-trip.ll}:
+  the least trip count, including a trip count type too narrow for it.
+\item \path{llvm/test/Transforms/LoopUnroll/runtime-unroll-trip-histogram.ll}:
+  the choice from a histogram, for four histograms, and the options that
+  override it.
+\item \path{llvm/test/Transforms/PGOProfile/loop-trip-histogram-insert.ll}:
+  the pass that inserts the switches, and its place in the pipeline.
+\item \path{llvm/test/Transforms/PGOProfile/loop-trip-histogram-collect.ll}:
+  the pass that makes the histogram of them.
+\item \path{clang/test/Driver/funroll-remainder.c}: every driver option,
+  their order, and the two errors.
+\item The existing tests of \texttt{Transforms/LoopUnroll} and
+  \texttt{LoopUnrollAndJam} and \texttt{PGOProfile} pass unchanged, which
+  shows that the defaults are untouched: with the new tests, 409 pass and
+  the rest are unsupported in this configuration.
+\end{itemize}
+
+The measurements are made by \texttt{unroll-bench/run.sh}:
+
+\begin{lstlisting}
+run.sh check                   # correctness: 45 configurations
+run.sh count                   # mispredictions, branches, instructions
+run.sh cycles [-march=native]  # cycles per call against -O2
+MINTRIP="32 64" run.sh cycles  # the least trip count
+run.sh pgo                     # -O2, a profile, a profile with histograms
+run.sh time                    # ns per element
+run.sh all                     # all of them, into a results file
+\end{lstlisting}
+
+\section{Open items}
+
+These concern the unrolling options. Those of array remapping are in
+Section~\ref{sec:remap-limits}.
+
+\begin{itemize}
+\item \textbf{Measure again on an idle machine.} Every cycle count and time
+  here was taken under load. \texttt{run.sh all} repeats them.
+\item Only x86-64 was measured. AArch64 and RISC-V, where the chain is
+  already the default for some or all loops, were not.
+\item No link-time-optimization support for the Clang options, and no
+  per-loop control other than the profile.
+\item The choice from a histogram was measured on one program. Its
+  thresholds are untuned, the cost of the instrumentation was not
+  measured, and it has not been tried on a real application.
+\item Sample-based profiles carry no histogram.
+\item The table layout leaves dead instructions (the remainder loop's
+  counter and test) for later passes to remove, and recomputes the
+  dominator tree of the function.
+\end{itemize}
+
+\section{Array remapping}
+\label{sec:remap}
+
+This section is about a different optimization from the rest of the
+document, on a different branch, \texttt{array-remapping}, of the same
+fork. It has two commits, each also kept as a patch:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Patch & Commit & Subject \\
+\midrule
+0001 & \texttt{8cdefa7badd5} & The pass, and \flag{-array-remapping} \\
+0002 & \texttt{5912f8a23583} & \flag{-farray-remapping} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The changes are in:
+
+\begin{itemize}
+\item \path{llvm/lib/Transforms/IPO/ArrayRemapping.cpp} (new);
+\item \path{llvm/lib/Passes/PassBuilderPipelines.cpp};
+\item \path{clang/include/clang/Options/Options.td};
+\item \path{clang/lib/Driver/ToolChains/CommonArgs.cpp} and
+  \path{Clang.cpp}.
+\end{itemize}
+
+\subsection{What it does}
+
+A heap array that a program uses as an array of records of $K$ elements,
+with element $e$ of record $c$ at index $K c + e$, is laid out again with
+element $e$ of all $F$ records together, at index $F e + c$. The source is
+not changed and nothing is copied at run time: the same allocation is used
+differently by every instruction that touches it. A loop over the records
+that reads and writes the same elements of each then walks a few arrays
+one element at a time, and can be vectorized with plain vector loads and
+stores where it needed gathers.
+
+Every use of the array in the whole program has to be found and changed,
+so this is done in full link-time optimization, and only when every use is
+understood. Otherwise the program is left exactly as it was.
+
+\subsection{Options}
+
+\begin{center}
+\begin{tabular}{@{}p{50mm}p{22mm}p{76mm}@{}}
+\toprule
+Option & Of & Effect \\
+\midrule
+\flag{-farray-remapping} & Clang & With \flag{-flto}: when compiling,
+  leaves loop and SLP vectorization to link time; when linking, turns the
+  pass on. Off by default. \\
+\flag{-fno-array-remapping} & Clang & Cancels it. \\
+\flag{-array-remapping} & LLVM & Adds the pass to the full link-time
+  pipeline. Hidden, off by default. Reached as
+  \flag{-plugin-opt=-array-remapping} by the linker. \\
+\flag{-passes=array-remapping} & \texttt{opt} & Runs the pass alone on a
+  module, for tests. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{How to use it}
+
+Give the option, with \flag{-flto}, to \emph{both} the compilations and the
+link:
+
+\begin{lstlisting}
+clang -O3 -flto -farray-remapping -c a.c
+clang -O3 -flto -farray-remapping -c b.c
+clang -O3 -flto -farray-remapping -fuse-ld=lld a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{At compile time it holds vectorization back.} Loops that are
+  vectorized for the old layout cannot be remapped well, and are not
+  vectorized again. The vectorizers run at link time, after the pass.
+  \flag{-fvectorize} or \flag{-fslp-vectorize}, given explicitly, bring
+  them back at compile time; the pass will then usually decline.
+\item \textbf{It needs full link-time optimization.} Without \flag{-flto},
+  or with \flag{-flto=thin}, the compilation warns that the option is
+  ignored and behaves as if it were absent:
+
+\begin{lstlisting}
+warning: '-farray-remapping' has an effect only with full link-time
+optimization ('-flto'); ignored [-Woption-ignored]
+\end{lstlisting}
+
+  A link on its own with \flag{-flto=thin} ignores it silently.
+\item \textbf{If it was given only at link time}, the pass runs on code
+  that is already vectorized, and will usually decline.
+\end{itemize}
+
+\subsection{When the pass applies}
+
+All of these must hold for a group of arrays; if one does not, nothing is
+changed:
+
+\begin{itemize}
+\item each array is allocated with \texttt{malloc} with a size that is a
+  constant, and arrays that share code have the same size;
+\item its address is kept only in local variables, or in global variables
+  with internal linkage that hold nothing else;
+\item it is passed only to functions of the program that the outside
+  cannot call, and to \texttt{free};
+\item it is read and written only by loads and stores of values that are
+  not pointers, each within one element; not by \texttt{memset},
+  \texttt{memcpy} or the like;
+\item every address is a whole number of records from where its pointer
+  is, plus a constant; the record must be at least two elements.
+\end{itemize}
+
+The pass infers the record and the element from the addresses. It is not
+told them, and there is no option to set them.
+
+To see what it decided, in a build of LLVM with assertions, add these to
+the link. The first prints the reason when the pass declines; the second
+prints the counters \texttt{NumRemapped} (groups of arrays) and
+\texttt{NumAccesses} (loads and stores).
+
+\begin{lstlisting}
+-Wl,-mllvm,-debug-only=array-remapping
+-Wl,-mllvm,-stats
+\end{lstlisting}
+
+\subsection{What was measured}
+
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native}, on the machine of
+Section~\ref{sec:measured}, under a load average of about 20. The result
+file is identical in all four builds.
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Build & Seconds & Cycles per cell & Instructions per cell \\
+\midrule
+Ordinary                              & 3.18 & 155.7 & 350.3 \\
+\flag{-flto}                          & 3.19 & 155.1 & 349.3 \\
+\flag{-flto -farray-remapping}        & 1.28 &  58.7 & 109.3 \\
+Source remapped by hand, \flag{-flto} & 1.33 &  61.3 & 109.2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The pass found two arrays of 1,340,000 records of 20 doubles and rewrote
+450 loads and stores. The main loop lost its 76 gathers. First-level cache
+misses on loads rose from 7.6 million to 101.7 million, because the loop
+now walks about 40 streams of memory; last-level misses did not rise.
+
+\subsection{In GCC: \flag{-fremap-arrays}}
+\label{sec:remap-gcc}
+
+The same transformation exists for GCC 16.2.1, as one commit on top of
+that release with the large code model patches. The new file is
+\path{gcc/ipa-remap-arrays.cc}.
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-fremap-arrays} & Runs the pass. Off by default and not enabled at
+  any optimization level. \\
+\flag{-fno-remap-arrays} & Cancels it. \\
+\flag{-fdump-ipa-remap-arrays} & Writes what the pass did, or the reason
+  it did nothing with the statement that stopped it. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Use it with \flag{-flto}, and give it on the link command:
+
+\begin{lstlisting}
+gcc -O3 -flto -c a.c
+gcc -O3 -flto -c b.c
+gcc -O3 -flto -fremap-arrays a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{It needs no option at compile time.} GCC with \flag{-flto}
+  vectorizes at link time, so nothing has to be held back.
+\item \textbf{It works on one partition.} GCC splits a large program into
+  partitions at link time, and the pass does nothing unless everything it
+  has to follow is in the partition it runs in. A small program is one
+  partition; for a large one, \flag{-flto-partition=one} puts the whole
+  program in one.
+\item \textbf{The conditions are those given above for LLVM}, with one
+  addition: the address of a static pointer variable may be passed to a
+  function of the program that only loads and stores through it.
+\end{itemize}
+
+\textbf{Two options of GCC that matter with it.} On 519.lbm\_r GCC does
+not vectorize the main loop in the new layout until both are given. They
+are existing options, and neither is specific to this pass:
+
+\begin{center}
+\begin{tabular}{@{}p{80mm}p{68mm}@{}}
+\toprule
+Option & Why the loop needs it \\
+\midrule
+\flag{-fno-trapping-math} & The loop has a branch with floating-point
+  arithmetic in one arm; by default GCC will not execute it
+  unconditionally. This option changes no result unless the program
+  enables floating-point traps. \\
+\flag{--param}\newline
+\flag{vect-max-version-for-alias-checks=32} & The loop
+  needs 19 run-time checks for overlap; the default allows 15. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+When the loop is vectorized, GCC contracts multiplications and additions
+into fused operations by default, and that can change the last bits of the
+results compared with the scalar loop. The option
+\path{-ffp-contract=off} keeps them identical, at some cost in speed.
+
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, under a load
+average of about 34:
+
+\begin{center}
+\begin{tabular}{@{}p{64mm}rrr@{}}
+\toprule
+Build & Seconds & Cycles/cell & Instr./cell \\
+\midrule
+Original                                    & 4.44 & 209.6 & 342.1 \\
+\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
+With the two options: original              & 4.88 & 224.9 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The result file is identical with and without \flag{-fremap-arrays} in
+the first pair. The pass matches the source remapped by hand in both
+pairs. It was run on this one program and on three tests
+in \path{gcc/testsuite/gcc.dg/ipa/}, on x86-64 only.
+
+\textbf{Loop unrolling in GCC.} No option was added there. GCC's
+\flag{-funroll-loops} already enters the leftover iterations of a loop
+unrolled at run time through a sequence of peeled copies of the body
+selected by the remainder, which is the layout that this document calls
+the chain.
+
+\subsection{Guidance and limits}
+\label{sec:remap-limits}
+
+\begin{itemize}
+\item \textbf{The pass does not judge profit.} It remaps every group of
+  arrays that it can. That suits loops which sweep the records in order.
+  A program that reads whole records at scattered places would be made
+  slower: one cache miss for a record becomes one for each element.
+  Measure before and after.
+\item \textbf{The option changes where vectorization happens for the whole
+  program}, including the code that has nothing to do with the arrays. In
+  the one comparison made that did no harm.
+\item It has been run on one program, on x86-64 only.
+\item \texttt{calloc}, \texttt{realloc}, C++ \texttt{new}, sizes computed
+  at run time, global and stack arrays, and ThinLTO are not handled.
+\item Debug information is not updated: a debugger shows the old layout.
+\item The times are provisional, like the others in this document.
+\end{itemize}
+
+The tests are four files in
+\path{llvm/test/Transforms/ArrayRemapping/}, and
+\path{clang/test/Driver/farray-remapping.c}.
+
+\section{Loop fusion at link time}
+\label{sec:fusion}
+
+A third line of work, on the branch \texttt{loop-fusion-lto} of the same
+fork, in four commits. Its design is in
+\path{research-docs/loop-fusion/design}.
+
+\subsection{What it does}
+
+When a function calls several routines in a row and each of them is a loop
+over the same data, the loops are run as one: the data is walked once
+where it was walked once for each routine. This is what makes the Intel
+compiler's build of the simulator libquantum twice as fast as Clang's and
+GCC's.
+
+For the loops to become one, the routines have to be inlined, nothing may
+stand between their loops, and the loops must still have the form they
+were written in. The option arranges all three, at link time.
+
+\subsection{Clang options}
+
+\begin{center}
+\begin{tabular}{@{}p{56mm}p{92mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-flto-loop-fusion} & With \flag{-flto}: when compiling, leaves the
+  vectorizing and unrolling of loops to link time; when linking, turns the
+  fusion on. Off by default. \\
+\flag{-fno-lto-loop-fusion} & Cancels it. \\
+\flag{-fallow-store-data-races} & With \flag{-flto-loop-fusion}, at link
+  time: lets a fused loop store back what it loaded where the program
+  stored only under a condition. Off by default. See the caution below. \\
+\flag{-fno-allow-store-data-races} & Cancels it. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Give them, with \flag{-flto}, to both the compilations and the link:
+
+\begin{lstlisting}
+clang -O3 -flto -flto-loop-fusion -c a.c
+clang -O3 -flto -flto-loop-fusion -c b.c
+clang -O3 -flto -flto-loop-fusion -fuse-ld=lld a.o b.o -o prog
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{At compile time it holds loop transformations back.} A loop
+  that is vectorized or unrolled when its file is compiled no longer
+  matches the loop next to it. \flag{-fvectorize}, \flag{-fslp-vectorize}
+  and \flag{-funroll-loops}, given explicitly, bring them back at compile
+  time; fusion will then usually not happen.
+\item \textbf{It needs full link-time optimization.} Without \flag{-flto},
+  or with \flag{-flto=thin}, the compilation warns that the option is
+  ignored.
+\end{itemize}
+
+\textbf{Caution: \flag{-fallow-store-data-races}.} This option changes
+what memory the program writes. Where the source says ``if a condition
+holds, store'', and the same loop iteration has loaded that memory, the
+compiler may store always: the new value if the condition holds, the value
+it loaded if not. The result is wrong if another thread writes that memory
+at the same time, and the program faults if the memory can be read but not
+written. Use it only for programs for which neither can happen. It acts
+only on the loops that were fused. It has the name of GCC's option for the
+same permission.
+
+\subsection{Options of LLVM}
+
+What the Clang options pass to the link-time optimizer, and two passes
+that can be run alone:
+
+\begin{center}
+\begin{tabular}{@{}p{70mm}p{78mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-lto-loop-fusion} & Adds the stages below to the full link-time
+  pipeline. \\
+\flag{-inline-keep-recursion-apart} & The inliner does not inline a
+  function into one that it is mutually recursive with. \\
+\flag{-lto-loop-fusion-}\newline\flag{unconditional-stores} & Runs the
+  \texttt{unconditional-stores} pass after fusion. Passed for
+  \flag{-fallow-store-data-races}. \\
+\flag{-lto-loop-fusion-}\newline\flag{inline-threshold=}$n$ & The least
+  inlining threshold with \flag{-lto-loop-fusion}; 325 by default. \\
+\flag{-flag-versioning-min-loops=}$n$ & The least number of loops in a
+  function for it to be given a version for unset flags; 2 by default. \\
+\flag{-flag-versioning-small=}$n$ & The most instructions in a version
+  that is inlined into the versions that call it; 24 by default. \\
+\flag{-passes=flag-versioning} & \texttt{opt}: the flag versioning pass
+  alone (a module pass). \\
+\flag{-passes=unconditional-stores} & \texttt{opt}: the store pass alone
+  (a function pass). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The stages that \flag{-lto-loop-fusion} adds:
+
+\begin{enumerate}
+\item The partial inliner, before the inliner, and a higher inlining
+  threshold. A routine that tests a flag and does something large when it
+  is set is inlined as its test.
+\item After inlining, \emph{flag versioning}: a function with several
+  loops gets a second version for the case in which the global flags that
+  it tests have the values they were initialized with, entered when they
+  do. In the version the tests and what they guard are gone. A flag is an
+  integer variable with internal linkage whose address is not taken. The
+  version is made only if nothing left in it can change a flag.
+\item Passes that bring the loops into one form, with one guard for a row
+  of them; LLVM's loop fusion pass, with two repairs; and passes that
+  clean up the fused loop.
+\end{enumerate}
+
+To see what was done, in a build of LLVM with assertions, add to the link:
+
+\begin{lstlisting}
+-Wl,-mllvm,-debug-only=flag-versioning
+-Wl,-mllvm,-stats
+\end{lstlisting}
+
+The first prints, for every function that tests flags, the version that
+was made or the call that prevented one. The second prints, among others,
+the number of functions given a version, of loops fused, and of stores
+made unconditional.
+
+\subsection{What was measured}
+
+libquantum 0.2.4, the program \texttt{shor 291 371}, built with
+\flag{clang -O3 -flto}, on the machine of Section~\ref{sec:measured},
+under a load average of about 36. The output is the same in every build.
+
+\begin{center}
+\begin{tabular}{@{}p{70mm}rr@{}}
+\toprule
+Options & \flag{-march=corei7-avx} & \flag{-march=native} \\
+\midrule
+None                                 & 4.16 s & 4.19 s \\
+\flag{-flto-loop-fusion}             & 2.66 s & 1.95 s \\
+with \flag{-fallow-store-data-races} & 2.61 s & 1.75 s \\
+\midrule
+Intel compiler, 2020 build           & 1.93 s &        \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Seven functions are given a version, 61 loops are fused, and 130 stores
+are made unconditional with the second option.
+
+\subsection{Guidance and limits}
+
+\begin{itemize}
+\item \textbf{It was developed on one program and run on nothing else.}
+  Measure before and after.
+\item \textbf{Code size and link time were not measured.} Functions are
+  copied and more is inlined, across the whole program, not only where
+  loops are fused.
+\item \textbf{Fusion is not always a gain.} Loops that each fit in the
+  cache and together do not are better left apart, and the fusion pass
+  does not judge that.
+\item \textbf{Without AVX2 the fused loops are not vectorized.} On
+  \flag{-march=corei7-avx} the gain is from fusion alone.
+\item Full link-time optimization only; x86-64 only; no version for GCC
+  yet.
+\item The times are provisional, like the others in this document.
+\end{itemize}
+
+The tests are \path{llvm/test/Transforms/FlagVersioning/basic.ll},
+\path{llvm/test/Transforms/UnconditionalStores/basic.ll} and
+\path{clang/test/Driver/flto-loop-fusion.c}.
+
+\end{document}

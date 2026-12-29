@@ -1,0 +1,504 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+  frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2mm,
+  xrightmargin=2mm,aboveskip=8pt,belowskip=8pt,showstringspaces=false}
+\newcommand{\flag}[1]{\texttt{#1}}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\title{Design Document\\[4pt]
+\large Fusing the loops of routines that are called in a row,\\
+at link time, in LLVM and Clang}
+\author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
+Claude Fable 5.2 (Anthropic)}
+\date{29 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent The quantum computer simulator libquantum 0.2.4, built with the
+Intel compiler in 2020, runs about twice as fast as the same source built
+with Clang or GCC today. This document records how the cause was found,
+what it is, and a prototype on LLVM 23.1.8 that does the same.
+
+The cause is loop fusion. The program applies quantum gates one after
+another, and each gate is a loop over the whole register. The Intel
+compiler inlines the gates into their callers and runs a row of them as
+one loop, so the register is walked once where it was walked up to nine
+times. Rewriting the loops to be free of branches, or vectorizing them,
+does not help without this.
+
+LLVM has a loop fusion pass, but four things kept it from firing here. The
+prototype removes each: it keeps the gate routines small enough to inline,
+gives a function a second version for the case in which rarely set global
+flags are unset, brings the loops into one form, and fixes two limits of
+the fusion pass itself. It is turned on with one Clang option,
+\flag{-flto-loop-fusion}, and needs full link-time optimization.
+
+With it, libquantum's output is unchanged and the run takes 1.95 seconds
+where it took 4.19, on a processor with AVX2. A second option,
+\flag{-fallow-store-data-races}, brings that to 1.75 seconds; the Intel
+build takes 1.93. On the older processor target that the Intel build was
+made for, the prototype reaches 2.66 seconds: the loops are fused there
+too, but LLVM does not vectorize the result.
+
+The prototype has been run on this one program. The options are also
+described in the companion document, \texttt{flags\_and\_knobs}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{The observation}
+
+libquantum simulates a quantum register as an array of nodes. A node is
+16 bytes: a complex amplitude and a 64-bit basis state.
+
+\begin{lstlisting}
+struct quantum_reg_node_struct {
+  COMPLEX_FLOAT amplitude;   /* 8 bytes */
+  MAX_UNSIGNED state;        /* 8 bytes */
+};
+\end{lstlisting}
+
+A gate is a function that walks all the nodes. The Toffoli gate flips one
+bit of a state if two other bits are set:
+
+\begin{lstlisting}
+for (i = 0; i < reg->size; i++)
+  if (reg->node[i].state & ((MAX_UNSIGNED) 1 << control1))
+    if (reg->node[i].state & ((MAX_UNSIGNED) 1 << control2))
+      reg->node[i].state ^= ((MAX_UNSIGNED) 1 << target);
+\end{lstlisting}
+
+The program that was measured is \texttt{shor 291 371}, the factoring
+example that comes with the library. In it the Toffoli gate alone is
+called 31,618 times, each time on a register of 131,072 nodes, which is
+2~MB.
+
+The same source was built three ways and run pinned to one core of an
+Intel Core i9-13900K:
+
+\begin{center}
+\begin{tabular}{@{}p{84mm}rr@{}}
+\toprule
+Build & Seconds & Instructions \\
+\midrule
+Intel compiler, 2020, \flag{-O3 -ipo -march=corei7-avx} & 2.1 &
+  $2.19 \times 10^{10}$ \\
+Clang 23.1.8, \flag{-O3 -flto -march=corei7-avx}        & 4.4 &
+  $3.96 \times 10^{10}$ \\
+GCC 16.2.1, \flag{-O3 -flto -march=corei7-avx}          & 4.1 &
+  $3.50 \times 10^{10}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Only the Intel build's binary and its build flags were available, and
+only they were examined: the compiler itself was not.
+
+\section{Finding the cause}
+
+\subsection{What the Intel binary does}
+
+The disassembly of the Intel build shows five things.
+
+\begin{enumerate}
+\item \textbf{The gates are inlined into their callers.} Functions such
+  as \texttt{muxfa}, a step of an adder, call up to nine gates in a row.
+  In the profile of the Intel build the time is in \texttt{muxfa},
+  \texttt{muxfa\_inv} and \texttt{test\_sum}; in the Clang and GCC builds
+  it is in \texttt{quantum\_toffoli}, \texttt{quantum\_cnot} and
+  \texttt{quantum\_sigma\_x}.
+\item \textbf{The loops of a row of gates are one loop.} The loop in
+  \texttt{muxfa} loads the state of a node once, applies the gates one
+  after another in a register (for each, a mask, a compare and an
+  exclusive or), and stores once.
+\item \textbf{The checks between the gates are out of the way.} After
+  each gate the source calls a routine that simulates decoherence, and
+  before each it tests whether error correction or tracing is on. None of
+  that is in the fused loop.
+\item \textbf{The store is unconditional.} The two bit tests of the
+  Toffoli gate are one compare with a combined mask, and the loop stores
+  either the new state or the old one, without a branch.
+\item \textbf{The loop is vectorized two nodes at a time,} taking the
+  8-byte states out of the 16-byte nodes with scalar loads and stores.
+\end{enumerate}
+
+One thing it does not do. The build asked for memory layout
+transformations, with the option \path{-qopt-mem-layout-trans=3}, but the
+nodes are still 16 bytes with the state at offset 8. The structure was not
+split.
+
+\subsection{Which of these matters}
+
+Three experiments on the source, with Clang, decided it.
+
+\begin{center}
+\begin{tabular}{@{}p{96mm}rr@{}}
+\toprule
+Change to the source (Clang, \flag{-march=corei7-avx}) & Seconds &
+  Instructions \\
+\midrule
+None                                               & 4.60 &
+  $3.96 \times 10^{10}$ \\
+The conditional loops written without branches     & 5.36 &
+  $6.38 \times 10^{10}$ \\
+The same, vectorization forced                     & 4.34 &
+  $3.28 \times 10^{10}$ \\
+The loops of each row of gates fused by hand       & 2.58 &
+  $2.68 \times 10^{10}$ \\
+\midrule
+Fused by hand, \flag{-march=native}                & 1.93 &
+  $1.65 \times 10^{10}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item Removing the branches by hand made the program slower. Branch
+  mispredictions were never the cost: there are a few million in a run of
+  several billion iterations.
+\item Forcing the vectorizer brought the instruction count near that of
+  the Intel build and the time hardly moved.
+\item Fusing the loops by hand halved the time, and with AVX2 it matched
+  the Intel build. The output of the program was unchanged.
+\end{itemize}
+
+The program is bound by the number of times it walks 2~MB of memory, not
+by branches or by the number of instructions. Fusion is what removes
+walks.
+
+\section{What keeps LLVM from fusing them}
+
+LLVM has a loop fusion pass, off by default. Turned on, it fused one loop
+in this program. Four things stood in its way.
+
+\begin{enumerate}
+\item \textbf{The gates are not inlined.} At link time the inliner first
+  inlines into each gate what the gate calls: the decoherence routine and
+  the error-correcting variant of the gate, both large and both almost
+  never run. The gate is then too large to inline into its 50 or more
+  callers. Worse, the error-correcting variant calls the gate back, so
+  with the variant inlined the gate calls itself, and a function that
+  calls itself is never inlined.
+\item \textbf{There is code between the loops.} With the gates inlined, a
+  caller has a row of loops, and between any two of them a test of three
+  global flags (is error correction on, is tracing on, is decoherence
+  simulated), each guarding a call. A loop can only be fused with the
+  next if nothing is between them.
+\item \textbf{The loops were already transformed.} Clang vectorizes and
+  unrolls loops when it compiles a source file. At link time the loops of
+  two gates are then each a vector loop and a remainder loop, with trip
+  counts that the fusion pass cannot match.
+\item \textbf{The fusion pass has limits of its own.} It chains loops only
+  if it happens to visit them in the order in which they run, and here it
+  visits them in reverse. And it refuses two loops when dependence
+  analysis cannot compare their accesses, which is the case when the
+  pointer they walk is loaded inside an enclosing loop.
+\end{enumerate}
+
+\section{The design}
+
+The prototype is one option at link time, \flag{-lto-loop-fusion}, which
+turns on the following in the full link-time pipeline, and one change at
+compile time.
+
+\subsection{At compile time: leave the loops alone}
+
+With the Clang option, a compilation for link-time optimization does not
+vectorize or unroll loops. The link does, after fusion. This is the same
+arrangement as for array remapping, and for the same reason.
+
+\subsection{Keeping the gates inlinable}
+
+Three changes around the inliner:
+
+\begin{itemize}
+\item \textbf{The partial inliner runs before the inliner.} It exists in
+  LLVM and is off by default. A routine of the shape ``if the flag is set,
+  do something large'' is inlined as the test, with the large part left
+  out of line. The decoherence routine has this shape.
+\item \textbf{Functions that call each other back are not inlined into one
+  another.} A new option of the inliner,
+  \flag{-inline-keep-recursion-apart}, and an unconditional rule in the
+  partial inliner: a function is not inlined into a caller that it calls
+  back. The gate keeps a call to its error-correcting variant and stays a
+  function that does not call itself.
+\item \textbf{A somewhat higher inlining threshold,} 325 where
+  \flag{-O3} uses 250. The Toffoli gate, reduced to its tests and its
+  loop, costs 275.
+\end{itemize}
+
+With these, the three gates are inlined at 96 call sites.
+
+\subsection{Flag versioning}
+
+This is the new pass, \path{llvm/lib/Transforms/IPO/FlagVersioning.cpp}.
+It removes what stands between the loops.
+
+\textbf{A flag} is a global variable of an integer type with local linkage
+whose address is not taken. Such a variable is only loaded and stored by
+name, so every store to it in the program is known. At link time, with the
+program internalized, libquantum's three flags qualify.
+
+\textbf{A version.} For a function that tests flags, the pass makes a copy
+in which every load of a flag gives the value that the flag was
+initialized with, and folds what follows: the tests, and the blocks that
+they no longer lead to. In the copy of \texttt{muxfa\_inv}, 66 calls
+become none, and the loops stand next to one another.
+
+\textbf{When the copy is correct.} The copy assumes that the flags keep
+their initial values while it runs. So it is kept only if nothing that is
+left in it can change one: it must not store a flag, and whatever it
+still calls must not either. For that the pass computes, for every
+function, the flags that it may store, itself or through its calls. A call
+to code outside the program can only store a flag by calling back into the
+program, through a function that is visible outside or whose address was
+taken; the pass takes such a call to store whatever those functions may
+store. Three refinements were needed for libquantum and are sound in
+general:
+
+\begin{itemize}
+\item a call that does not return may do anything: the copy does not go
+  on after it;
+\item a function that is only registered to run when the program exits
+  cannot run while the program goes on;
+\item what is outside a hosted program does not call its \texttt{main}.
+\end{itemize}
+
+A flag that fails the check is dropped and the copy is made again without
+it.
+
+\textbf{Which flags.} Only flags that the function tests somewhere and
+does nothing else with there: a counter is loaded too, but its value is
+used. And of those, only the ones that matter: a flag whose being unset
+removes no call and no possible store is dropped, since a copy that asks
+for less can be used in more places.
+
+\textbf{Callees.} A copy calls the copies of what it calls, where they
+exist and ask for no more than it does. A small copy is inlined into it,
+and a copy that has become ``return 0'' is replaced by the constant, which
+in turn folds the test on its result. The tracing routine of libquantum,
+which is not inlined because it takes a variable number of arguments,
+disappears this way.
+
+\textbf{Entry.} A function with at least two loops then begins by loading
+the flags, and calls its copy if all of them have their initial values.
+Other functions get a copy only for copies to call.
+
+In libquantum seven functions are entered this way, and the copies of
+\texttt{test\_sum}, \texttt{muxfa\_inv}, \texttt{muxha\_inv} and
+\texttt{quantum\_swaptheleads} make no calls at all.
+
+\subsection{One form for the loops}
+
+After flag versioning a function is a row of loops, each with its own
+guard (``if the register is not empty'') and a few instructions in
+between: a counter of gates, and the masks of the next gate. A sequence of
+existing passes brings this into the form that the fusion pass wants:
+common subexpression and redundant load elimination, so that all the
+guards test one value; jump threading, which then makes one guard serve
+for a whole row; loop rotation and induction variable simplification, so
+that all the loops count the same way; and loop-invariant code motion.
+
+\subsection{Two changes to the fusion pass}
+
+\begin{itemize}
+\item \textbf{Order.} The pass kept lists of loops that follow one
+  another, and added a loop to a list only behind its last loop. A loop
+  may now also go in front of a list, and lists whose ends meet are
+  joined.
+\item \textbf{Loops that walk the same addresses in step.} Two accesses,
+  one in each loop, whose addresses start at the same place and move by
+  the same constant step, no smaller than what is accessed, can touch the
+  same memory only in the same iteration, and the fused loop keeps their
+  order within an iteration. The pass now accepts these without asking
+  dependence analysis, which gives up when the start is computed in an
+  enclosing loop.
+\end{itemize}
+
+A first attempt at the order, sorting the loops by where their headers are
+in the dominator tree, was wrong for loops that are guarded: the header of
+one does not dominate the next. It broke two of LLVM's own tests and was
+replaced.
+
+\subsection{Cleaning the fused loop}
+
+The fused loop still has a counter for each loop that went into it, and
+loads and stores the state once for each gate. Existing passes clean it
+up: induction variable simplification merges the counters; redundant load
+elimination then sees that every load is of the same address and forwards
+the values; and the control flow simplifier merges the conditional stores
+into one, done if any of the gates changed the state. The body is then
+
+\begin{lstlisting}
+st = node[i].state;
+st ^= (st & mask1) == mask1 ? bit1 : 0;     /* gate 1 */
+st ^= (st & mask2) == mask2 ? bit2 : 0;     /* gate 2 */
+...
+if (any gate changed it)
+  node[i].state = st;
+\end{lstlisting}
+
+which is what the Intel compiler produced, except for the last condition.
+None of this introduces a store that the program did not make.
+
+\subsection{The last store}
+
+On a processor with AVX2 the vectorizer takes this loop as it is, with a
+masked store. Without masked stores it does not.
+
+A second new pass, \path{llvm/lib/Transforms/Scalar/UnconditionalStores.cpp},
+makes the store unconditional: in an innermost loop, a store under a
+condition to memory that the same iteration loaded stores the loaded value
+back when the condition is false. The pass runs only after fusion and only
+with \flag{-lto-loop-fusion-unconditional-stores}, because it writes
+memory that the program did not write. That is wrong in two cases: if
+another thread writes the same memory at the same time, and if the memory
+can be read but not written. The option is the user's statement that
+neither happens. GCC has an option for the same permission,
+\flag{-fallow-store-data-races}, and the Clang option has its name.
+
+\section{What was tried and dropped}
+
+\begin{itemize}
+\item \textbf{Inlining everything.} With a very high inlining threshold
+  the gates are inlined with all that they call. The program becomes half
+  a million lines of intermediate code, the link takes ten times as long,
+  and the loops still do not fuse.
+\item \textbf{Running the existing passes more often.} Fusion, jump
+  threading and cleanup in several rounds stopped at 13 loops in a
+  function that should have 4.
+\item \textbf{Making stores unconditional everywhere.} A first version of
+  the store option acted in the control flow simplifier, on all code. It
+  rewrote the loops before they were fused, and the program ran slower
+  than without any of this work (4.7 seconds). It was removed.
+\item \textbf{Calling a variable a flag only if constants are stored to
+  it.} libquantum saves a flag in a local variable and puts it back, on a
+  path that is never taken in the copy.
+\item \textbf{Proving that the flags are never set.} In this program they
+  are set only by code that runs only when they are already set, so they
+  are in fact always unset. A pass could prove that. It would be narrower
+  than testing them once, and a test costs nothing here.
+\end{itemize}
+
+\section{Correctness}
+
+\textbf{Flag versioning.} The copy differs from the function in one way:
+loads of certain variables are replaced by their initial values. That is
+right at every point of the copy if the variables hold those values on
+entry, which the entry test establishes, and if nothing changes them while
+the copy runs. Within the program every store to a flag is a store by
+name, and the pass has found all of them and all the functions that can
+reach them. Outside the program nobody has the variable's address or
+name. What remains is the argument about calls to the outside in Section
+4.3, which rests on the program being complete at link time.
+
+\textbf{Fusion.} The changes to the fusion pass do not relax its
+conditions: the order in which candidates are found does not affect which
+pairs are legal, and the new dependence rule is a proof for one case.
+
+\textbf{Unconditional stores.} Not correct in general, as said above, and
+therefore not done unless asked for.
+
+What was checked:
+
+\begin{itemize}
+\item The program \texttt{shor}, with the random number generator given a
+  fixed seed so that runs can be compared, prints the same output in all
+  builds: without the options, with fusion, and with fusion and
+  unconditional stores, for both processor targets.
+\item One regression test for each of the two new passes, and a test of
+  the Clang driver.
+\item LLVM's existing tests for loop fusion, the inliner, the partial
+  inliner, the control flow simplifier, the pass pipelines and link-time
+  optimization: no failures.
+\end{itemize}
+
+\section{What was measured}
+
+\texttt{shor 291 371}, built from source with \flag{clang -O3 -flto} and
+the options shown, pinned to one core, best of three. The machine was
+running other work (load average about 36), so the times are provisional;
+the instruction counts do not depend on the load.
+
+\begin{center}
+\begin{tabular}{@{}p{66mm}rrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{\flag{-march=corei7-avx}} &
+   \multicolumn{2}{c}{\flag{-march=native}} \\
+Options & Seconds & Instr. & Seconds & Instr. \\
+\midrule
+None                               & 4.16 & 3.96 & 4.19 & 3.89 \\
+\flag{-flto-loop-fusion}           & 2.66 & 2.94 & 1.95 & 1.72 \\
+with \flag{-fallow-store-data-races} & 2.61 & 2.91 & 1.75 & 1.47 \\
+\midrule
+Intel compiler, 2020               & 1.93 & 2.19 &      &      \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Instructions are in units of $10^{10}$.
+
+\begin{itemize}
+\item Seven functions get a version for unset flags, 61 loops are fused,
+  and with the second option 130 stores are made unconditional.
+\item With AVX2 the result is level with the Intel build, which was made
+  for a processor without AVX2.
+\item For that older target the loops are fused but not vectorized. The
+  Intel compiler vectorizes them two nodes at a time with scalar loads
+  and stores; LLVM's cost model does not find that worth doing. This was
+  not pursued.
+\end{itemize}
+
+\section{Limitations and open questions}
+
+\begin{itemize}
+\item \textbf{One program.} The prototype was developed on libquantum and
+  has been run on nothing else. What it does to other programs, to their
+  speed and their size, is not known.
+\item \textbf{Code size and link time were not measured.} Functions are
+  copied, the partial inliner creates functions, and more is inlined.
+\item \textbf{The partial inliner and the higher threshold act on the
+  whole program,} not only where loops could be fused.
+\item \textbf{Full link-time optimization only.} Not ThinLTO.
+\item \textbf{The entry test is at function level.} A function that sets
+  a flag itself, or calls something that might, gets no version, even if
+  most of it could use one. \texttt{main} of this program is such a
+  function.
+\item \textbf{No judgement of profit in fusion.} LLVM's fusion pass fuses
+  whatever it may. Fusing loops that each fit in the cache and together
+  do not would cost time.
+\item \textbf{x86-64 only.} Nothing was run on AArch64 or RISC-V.
+\item \textbf{GCC.} GCC has no general loop fusion pass. A version of
+  this work for GCC is planned and not begun.
+\item \textbf{The times are provisional.}
+\end{itemize}
+
+\section{Summary}
+
+The Intel compiler's advantage on libquantum is loop fusion after
+inlining, found by reading its output and confirmed by fusing the loops by
+hand. LLVM can do the same with one new pass that removes the tests of
+rarely set flags from between the loops, two repairs to its fusion pass,
+and care that the routines stay inlinable and the loops stay in their
+original form until link time. The result matches the Intel build on a
+current processor, with unchanged output, on the one program it was tried
+on.
+
+The work is on the branch \texttt{loop-fusion-lto}, in four commits, each
+also kept as a patch.
+
+\end{document}
