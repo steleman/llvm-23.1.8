@@ -101,8 +101,21 @@ public:
   /// The allocations that this attempt looked at.
   ArrayRef<CallInst *> seeds() const { return Seeds; }
 
+  /// Whether the arrays that \p Seed belongs to can be remapped, without
+  /// changing anything; what was found is in \p V.
+  bool analyze(CallInst *Seed, ArrayRemappingVerdict &V);
+
 private:
   bool fail(const Twine &Why, const Value *V = nullptr) {
+    Reason = Why.str();
+    if (V) {
+      raw_string_ostream OS(Reason);
+      OS << ": ";
+      if (auto *F = dyn_cast<Function>(V))
+        OS << F->getName();
+      else
+        OS << *V;
+    }
     LLVM_DEBUG({
       dbgs() << "array-remapping: no: " << Why;
       if (V)
@@ -160,6 +173,7 @@ private:
   SmallPtrSet<Value *, 8> ExpandedBases;
 
   uint64_t RecordBytes = 0, ElementBytes = 0, Records = 0;
+  std::string Reason;
 };
 
 bool Remapper::addSeed(CallInst *Call) {
@@ -688,6 +702,20 @@ void Remapper::dropPromises() {
     F->removeRetAttr(Attribute::Alignment);
 }
 
+bool Remapper::analyze(CallInst *Seed, ArrayRemappingVerdict &V) {
+  V.Possible = addSeed(Seed) && close() && plan();
+  V.Reason = Reason;
+  V.Allocations.assign(Seeds.begin(), Seeds.end());
+  V.AllocBytes = AllocBytes;
+  V.RecordBytes = RecordBytes;
+  V.ElementBytes = ElementBytes;
+  V.Records = Records;
+  for (const Site &S : Sites)
+    if (S.IsAccess)
+      V.Accesses.push_back(S.User);
+  return V.Possible;
+}
+
 bool Remapper::run(CallInst *Seed) {
   if (!addSeed(Seed) || !close() || !plan())
     return false;
@@ -704,6 +732,29 @@ bool Remapper::run(CallInst *Seed) {
 }
 
 } // namespace
+
+void llvm::analyzeArrayRemapping(
+    Module &M, FunctionAnalysisManager &FAM,
+    SmallVectorImpl<ArrayRemappingVerdict> &Verdicts) {
+  SmallPtrSet<CallInst *, 8> Done;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F)) {
+      auto *Call = dyn_cast<CallInst>(&I);
+      if (!Call || !Call->getType()->isPointerTy() ||
+          !Call->getCalledFunction() ||
+          Call->getCalledFunction()->getName() != "malloc" ||
+          Done.count(Call))
+        continue;
+      Remapper R(M, FAM);
+      ArrayRemappingVerdict V;
+      R.analyze(Call, V);
+      if (V.Allocations.empty())
+        V.Allocations.push_back(Call);
+      Done.insert(V.Allocations.begin(), V.Allocations.end());
+      Done.insert(Call);
+      Verdicts.push_back(std::move(V));
+    }
+}
 
 PreservedAnalyses ArrayRemappingPass::run(Module &M,
                                           ModuleAnalysisManager &AM) {

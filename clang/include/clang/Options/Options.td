@@ -4779,6 +4779,30 @@ the option of GCC that permits the same.}]>;
 def fno_allow_store_data_races : Flag<["-"], "fno-allow-store-data-races">,
   Group<f_Group>, Visibility<[ClangOption]>,
   HelpText<"Do not introduce stores that the program did not make (default)">;
+def flto_loop_advisor : Flag<["-"], "flto-loop-advisor">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"With -flto, report which loops array remapping, loop fusion, a "
+           "least trip count and unconditional stores are worth trying on">,
+  DocBrief<[{At link time, before the loops of the program are changed, write
+a report of what -farray-remapping, -flto-loop-fusion,
+-funroll-runtime-min-trip and -fallow-store-data-races could do for them.
+For each the report says whether it can be applied and whether it is worth
+trying, not worth trying, or cannot be told, with the reason: the number of
+iterations, the memory that the loops walk and in what steps, and what
+stands between them. With a profile (-fprofile-use) more can be told.
+
+The report goes to the standard error stream of the link, or to the file
+named with -flto-loop-advisor=. The option changes nothing in the program
+except that, as with -flto-loop-fusion, loops are unrolled and vectorized
+at link time and not when a file is compiled, so that the report sees them
+as they were written. It has an effect only with full link-time
+optimization.}]>;
+def flto_loop_advisor_EQ : Joined<["-"], "flto-loop-advisor=">, Group<f_Group>,
+  Visibility<[ClangOption]>, MetaVarName<"<file>">,
+  HelpText<"As -flto-loop-advisor, with the report written to <file>">;
+def fno_lto_loop_advisor : Flag<["-"], "fno-lto-loop-advisor">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Do not write a report on the loops of the program (default)">;
 def fno_lto_loop_fusion : Flag<["-"], "fno-lto-loop-fusion">, Group<f_Group>,
   Visibility<[ClangOption]>,
   HelpText<"Do not fuse the loops of routines that are called one after "

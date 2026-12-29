@@ -26,10 +26,34 @@
 #ifndef LLVM_TRANSFORMS_IPO_ARRAYREMAPPING_H
 #define LLVM_TRANSFORMS_IPO_ARRAYREMAPPING_H
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Compiler.h"
+#include <string>
 
 namespace llvm {
+
+class CallInst;
+class Instruction;
+
+/// What the pass would do with a group of allocations that have to be
+/// remapped together.
+struct ArrayRemappingVerdict {
+  /// The calls that allocate them.
+  SmallVector<CallInst *, 2> Allocations;
+  bool Possible = false;
+  /// If not: the first thing that was not understood.
+  std::string Reason;
+  uint64_t AllocBytes = 0, RecordBytes = 0, ElementBytes = 0, Records = 0;
+  /// The loads and stores of the arrays, in the whole program.
+  SmallVector<Instruction *, 32> Accesses;
+};
+
+/// Looks at every allocation of the module as the pass would, and changes
+/// nothing.
+LLVM_ABI void
+analyzeArrayRemapping(Module &M, FunctionAnalysisManager &FAM,
+                      SmallVectorImpl<ArrayRemappingVerdict> &Verdicts);
 
 class ArrayRemappingPass : public PassInfoMixin<ArrayRemappingPass> {
 public:

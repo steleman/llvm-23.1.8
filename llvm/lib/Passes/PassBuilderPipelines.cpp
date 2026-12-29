@@ -61,6 +61,7 @@
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/IPO/GlobalOpt.h"
 #include "llvm/Transforms/IPO/FlagVersioning.h"
+#include "llvm/Transforms/IPO/LoopAdvisor.h"
 #include "llvm/Transforms/IPO/ArrayRemapping.h"
 #include "llvm/Transforms/IPO/GlobalSplit.h"
 #include "llvm/Transforms/IPO/HotColdSplitting.h"
@@ -313,6 +314,12 @@ static cl::opt<AttributorRunOption> AttributorRun(
                           "enable call graph SCC attributor-light runs"),
                clEnumValN(AttributorRunOption::NONE, "none",
                           "disable attributor runs")));
+
+static cl::opt<bool> EnableLTOLoopAdvisor(
+    "lto-loop-advisor", cl::init(false), cl::Hidden,
+    cl::desc("In link-time optimization, report which loops array "
+             "remapping, loop fusion, a least trip count and unconditional "
+             "stores could be worth trying on"));
 
 static cl::opt<bool> EnableLTOLoopFusion(
     "lto-loop-fusion", cl::init(false), cl::Hidden,
@@ -2322,6 +2329,11 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   // Run a few AA driver optimizations here and now to cleanup the code.
   MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM),
                                                 PTO.EagerlyInvalidateAnalyses));
+
+  // Say what the loop transformations below, and those of the unroller,
+  // could do for this program, before any of them has changed it.
+  if (EnableLTOLoopAdvisor)
+    MPM.addPass(LoopAdvisorPass());
 
   // Fuse the loops of routines that were called in a row.  The tests of
   // flags that stand between them go first: a function gets a version for

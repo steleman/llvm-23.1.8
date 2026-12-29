@@ -8063,6 +8063,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    options::OPT_fno_lto_loop_fusion, false) &&
       !loopsAreLeftToLinkTime(Args))
     D.Diag(diag::warn_drv_lto_loop_fusion_needs_full_lto);
+  if (Arg *A = Args.getLastArg(options::OPT_flto_loop_advisor,
+                               options::OPT_flto_loop_advisor_EQ,
+                               options::OPT_fno_lto_loop_advisor);
+      A && !A->getOption().matches(options::OPT_fno_lto_loop_advisor) &&
+      !loopsAreLeftToLinkTime(Args))
+    D.Diag(diag::warn_drv_lto_loop_advisor_needs_full_lto);
   // Its work is done at link time; nothing to do here but to take it.
   Args.ClaimAllArgs(options::OPT_fallow_store_data_races);
   Args.ClaimAllArgs(options::OPT_fno_allow_store_data_races);

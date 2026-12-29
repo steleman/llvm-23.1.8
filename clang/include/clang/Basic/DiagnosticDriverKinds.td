@@ -751,6 +751,10 @@ def warn_drv_fuse_ld_path : Warning<
   "'-fuse-ld=' taking a path is deprecated; use '--ld-path=' instead">,
   InGroup<FUseLdPath>, DefaultIgnore;
 
+def warn_drv_lto_loop_advisor_needs_full_lto : Warning<
+  "'-flto-loop-advisor' has an effect only with full link-time optimization "
+  "('-flto'); ignored">,
+  InGroup<OptionIgnored>;
 def warn_drv_lto_loop_fusion_needs_full_lto : Warning<
   "'-flto-loop-fusion' has an effect only with full link-time optimization "
   "('-flto'); ignored">,

@@ -1167,6 +1167,19 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
           Args.MakeArgString(Twine(PluginOptPrefix) +
                              "-lto-loop-fusion-unconditional-stores"));
   }
+  // The report on the loops of the program is of the whole program.
+  if (Arg *A = Args.getLastArg(options::OPT_flto_loop_advisor,
+                               options::OPT_flto_loop_advisor_EQ,
+                               options::OPT_fno_lto_loop_advisor);
+      A && !A->getOption().matches(options::OPT_fno_lto_loop_advisor) &&
+      !IsThinLTO) {
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine(PluginOptPrefix) + "-lto-loop-advisor"));
+    if (A->getOption().matches(options::OPT_flto_loop_advisor_EQ))
+      CmdArgs.push_back(Args.MakeArgString(Twine(PluginOptPrefix) +
+                                           "-loop-advisor-output=" +
+                                           A->getValue()));
+  }
   // Laying arrays of records out again needs the whole program in one
   // module: full link-time optimization.  Without it the option is ignored,
   // which the compilation has a warning for.
@@ -3545,9 +3558,16 @@ bool tools::shouldEnableVectorizerAtOLevel(const ArgList &Args, bool isSlpVec) {
 /// vectorized and unrolled at link time, when they have been fused: a loop
 /// that is vectorized or unrolled before no longer has the shape of the
 /// loop next to it.
+/// The same holds for the report of -flto-loop-advisor, which is of the
+/// loops as they were written.
 bool tools::loopsAreLeftToLinkTime(const ArgList &Args) {
-  if (!Args.hasFlag(options::OPT_flto_loop_fusion,
-                    options::OPT_fno_lto_loop_fusion, false))
+  const Arg *Advisor = Args.getLastArg(options::OPT_flto_loop_advisor,
+                                       options::OPT_flto_loop_advisor_EQ,
+                                       options::OPT_fno_lto_loop_advisor);
+  bool Advises =
+      Advisor && !Advisor->getOption().matches(options::OPT_fno_lto_loop_advisor);
+  if (!Advises && !Args.hasFlag(options::OPT_flto_loop_fusion,
+                                options::OPT_fno_lto_loop_fusion, false))
     return false;
   const Arg *LTO = Args.getLastArg(options::OPT_flto, options::OPT_flto_EQ,
                                    options::OPT_fno_lto);
