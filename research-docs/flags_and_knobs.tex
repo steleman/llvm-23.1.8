@@ -1147,6 +1147,10 @@ Option & Effect \\
 \flag{-aarch64-fold-extract-into-}\newline\flag{store-cost} & AArch64
   cost model: the same; the low element costs nothing and the others one
   instruction each. Off by default. \\
+\flag{-aarch64-sve-masked-}\newline\flag{gap-stores} & AArch64 cost
+  model: a store of some of the fields of a record, for SVE, has a cost
+  as a masked contiguous store and is not left to a scatter. On by
+  default; \flag{=0} turns it off. \\
 \flag{-defer-candidate-loops-}\newline\flag{to-link} & When compiling:
   marks the loops that may be fused, and the loop vectorizer, the unroller
   and the SLP vectorizer leave them alone. Passed by Clang as
@@ -1253,6 +1257,38 @@ turned on by \flag{-flto-loop-fusion}; nothing new has to be given.
   cost nothing.
 \item \textbf{The loop advisor} (Section~\ref{sec:advisor}).
 \end{itemize}
+
+A fifth is a change to the loop vectorizer for every program, on by
+default: \textbf{with SVE, a store to one field of every record needs no
+scatter.} The vectorizer interleaves the values with nothing for the
+fields that are not stored, and stores the wide vector under a mask that
+is false for those. The cost model of AArch64 prices a scatter at 10 to
+13 an element, and had no price for this form, so that it chose NEON on
+every processor with SVE. Now it chooses by the length of the vectors:
+
+\begin{center}
+\begin{tabular}{@{}p{60mm}rr@{}}
+\toprule
+A loop of four fused gates & 128-bit SVE & 256-bit SVE \\
+\midrule
+Scalar                           & 15.7 & 15.7 \\
+NEON                             &  9.1 &  9.1 \\
+SVE with scatters                & 12.6 &  6.1 \\
+SVE with the masked store        & 11.6 &  5.6 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For \flag{-mcpu=neoverse-v1}, which has 256-bit vectors, the masked
+store is chosen; for \flag{neoverse-v2} and \flag{neoverse-n2}, which
+have 128-bit vectors, NEON is. The numbers are instructions executed for
+each record, under \texttt{qemu-aarch64} with the vector length set. With 128-bit vectors the
+SVE loops execute more than the NEON loop, and NEON stays the choice.
+libquantum for \flag{-mcpu=neoverse-v1}, fused, with 256-bit vectors:
+$1.76 \times 10^{10}$ instructions before and $1.16$ after, same output.
+For \flag{neoverse-v2} it is unchanged ($2.17$). No machine with SVE was
+available: there are no times, and a masked store may cost more on a real
+processor than its one instruction suggests.
 
 libquantum again with all of these, \texttt{shor 291 371}, same output in
 every build. Instructions executed, in units of $10^{10}$; they do not
@@ -1421,6 +1457,7 @@ The tests:
 \item \path{strided-store-extract-cost.ll}, once in
   \path{llvm/test/Transforms/LoopVectorize/X86/} and once in
   \path{llvm/test/Transforms/LoopVectorize/AArch64/};
+\item \path{sve-masked-gap-store.ll} in the same AArch64 directory;
 \item \path{clang/test/Driver/flto-loop-fusion.c}.
 \end{itemize}
 
@@ -1633,11 +1670,14 @@ The profile benchmark of Section~\ref{sec:pgo}, with histograms & A least
 \label{sec:advisor-state}
 
 The advisor, the marking of loops for the link, the two cost options, the
-inlining rule and the wide merged accesses are five commits on a branch,
+inlining rule, the wide merged accesses and the masked store for SVE are
+six commits on a branch,
 \texttt{loop-advisor}, that joins the three lines of work of this
 document: \texttt{unroll-binary-remainder}, \texttt{array-remapping} and
-\texttt{loop-fusion-lto}. The tests are
-\path{llvm/test/Transforms/LoopAdvisor/rows.ll} and \path{remapping.ll},
-and \path{clang/test/Driver/flto-loop-advisor.c}.
+\texttt{loop-fusion-lto}. 
+
+The tests of the advisor are \path{rows.ll} and \path{remapping.ll} in
+\path{llvm/test/Transforms/LoopAdvisor/}, and the driver test
+\path{clang/test/Driver/flto-loop-advisor.c}.
 
 \end{document}
