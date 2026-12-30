@@ -1946,7 +1946,8 @@ implemented.
 \begin{itemize}
 \item \textbf{One loop was measured.} The gain there is a third; what it
   is elsewhere depends on how much of the loop the test guards and on how
-  early the test settles.
+  early the test settles. The loop advisor (Section~\ref{sec:advisor})
+  lists the loops of a program that the option would split.
 \item \textbf{It makes code larger}: one more copy of the loop for each
   split.
 \item \textbf{The test may not depend on memory.} A flag that is kept in
@@ -1955,8 +1956,9 @@ implemented.
 \item Innermost loops only, and only loops that the pass may copy.
 \end{itemize}
 
-The tests are \path{basic.ll} in \path{llvm/test/Transforms/LoopSplit/}
-and the driver test \path{clang/test/Driver/fsplit-loops.c}.
+The tests are \path{basic.ll} in \path{llvm/test/Transforms/LoopSplit/},
+\path{splitting.ll} in \path{llvm/test/Transforms/LoopAdvisor/}, and the
+driver test \path{clang/test/Driver/fsplit-loops.c}.
 
 \section{The loop advisor}
 \label{sec:advisor}
@@ -1969,8 +1971,8 @@ changes nothing.
 
 \subsection{What it reports}
 
-For array remapping, loop fusion, loop unfolding, a least trip count for
-unrolled loops, and unconditional stores, it says whether the transformation can be
+For array remapping, loop fusion, loop unfolding, loop splitting, a least
+trip count for unrolled loops, and unconditional stores, it says whether the transformation can be
 applied and gives one of three verdicts, with the reason:
 
 \begin{center}
@@ -2011,6 +2013,9 @@ A least trip count & The loop has a histogram of its trip counts, at
 Loop unfolding & \flag{-floop-unfolding} would peel more iterations than
   are peeled without it, and the loop walks memory in steps and calls
   nothing. ``Cannot tell'' for other loops. \\
+Loop splitting & The loop has a test that goes one way for good once it
+  has gone that way, and is one that \flag{-fsplit-loops} takes
+  (Section~\ref{sec:split}). The report says which way the test stays. \\
 Unconditional stores & A loop stores under a condition to memory that
   every iteration loads, where the vectorizer cannot use a masked store.
   Always ``cannot tell'': it was a gain only where the loop was then
