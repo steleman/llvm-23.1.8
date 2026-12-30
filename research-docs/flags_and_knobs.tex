@@ -125,6 +125,28 @@ advisor's report first (Section~\ref{sec:advisor}).
 
 \subsection{519.lbm\_r: array remapping}
 
+\textbf{About the program.} The lbm program is an implementation in C of the Lattice Boltzmann
+Method, written by Thomas Pohl. It is part of the SPEC CPU benchmark
+suites: 470.lbm in SPEC CPU 2006, 519.lbm\_r in SPEC CPU 2017, and
+782.lbm\_r in SPEC CPU 2026. The measurements in this document were made
+with 519.lbm\_r from SPEC CPU 2017. The 2026 version is very similar, but
+uses about four times as much memory.
+
+The program is licensed to SPEC by its author and is distributed only as
+part of the SPEC CPU suites, which require a license. I am therefore
+unable to publish a copy of it, or of the version rearranged by hand that
+is used for comparison, on GitHub. Readers who have a SPEC CPU license can
+reproduce the results with the commands given in this document.
+
+SPEC's descriptions of the benchmark:
+\begin{itemize}
+\item \url{https://www.spec.org/cpu2017/Docs/benchmarks/519.lbm_r.html}
+\item \url{https://www.spec.org/cpu2026/docs/benchmarks/782.lbm_r/782.lbm_r.html}
+\end{itemize}
+
+\textbf{The commands.} \path{lbm.c} and \path{main.c} are the two source
+files of the benchmark.
+
 \begin{lstlisting}
 # Clang, before
 clang -O3 -march=native -flto -fuse-ld=lld -DSPEC \
