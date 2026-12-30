@@ -44,6 +44,15 @@
 
 namespace llvm {
 
+class DominatorTree;
+class Loop;
+
+/// Whether the pass would split \p L: it has a test that goes one way for
+/// good once it has gone that way, and is a loop that the pass takes.
+/// \p StaysTrue says which way. Nothing is changed.
+LLVM_ABI bool hasTestThatStopsChanging(Loop &L, DominatorTree &DT,
+                                       bool &StaysTrue);
+
 class LoopSplitPass : public PassInfoMixin<LoopSplitPass> {
 public:
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);

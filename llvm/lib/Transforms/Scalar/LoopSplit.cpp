@@ -84,13 +84,15 @@ struct Candidate {
 
 class Splitter {
 public:
-  Splitter(Function &F, DominatorTree &DT, LoopInfo &LI, AssumptionCache &AC,
-           OptimizationRemarkEmitter &ORE)
+  /// \p LI, \p AC and \p ORE are needed to split, not to look.
+  Splitter(Function &F, DominatorTree &DT, LoopInfo *LI, AssumptionCache *AC,
+           OptimizationRemarkEmitter *ORE)
       : F(F), DT(DT), LI(LI), AC(AC), ORE(ORE) {}
   bool run();
+  bool find(Loop &L, Candidate &C);
+  static bool takes(const Loop &L);
 
 private:
-  bool find(Loop &L, Candidate &C);
   bool dependsOnHeaderPhis(Value *Cond, const Loop &L,
                            SmallPtrSetImpl<PHINode *> &Phis);
   Value *valueUnder(Value *V, const Loop &L, const Candidate &C,
@@ -99,10 +101,25 @@ private:
 
   Function &F;
   DominatorTree &DT;
-  LoopInfo &LI;
-  AssumptionCache &AC;
-  OptimizationRemarkEmitter &ORE;
+  LoopInfo *LI;
+  AssumptionCache *AC;
+  OptimizationRemarkEmitter *ORE;
 };
+
+/// Whether \p L is small enough, and can be copied.
+bool Splitter::takes(const Loop &L) {
+  unsigned Size = 0;
+  for (BasicBlock *BB : L.blocks()) {
+    Size += BB->size();
+    if (isa<IndirectBrInst>(BB->getTerminator()) || BB->isEHPad())
+      return false;
+    for (Instruction &I : *BB)
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (CB->cannotDuplicate() || CB->isConvergent())
+          return false;
+  }
+  return Size <= MaxSize;
+}
 
 /// Collects the phi nodes of the header of \p L that \p Cond is computed
 /// from. False if it is computed from anything but those and invariant
@@ -260,7 +277,7 @@ BasicBlock *Splitter::split(Loop &L, const Candidate &C) {
                     << Header->getName() << " in " << F.getName() << " on "
                     << *C.Cond << ", which stays "
                     << (C.Stays == 0 ? "true" : "false") << "\n");
-  ORE.emit([&]() {
+  ORE->emit([&]() {
     return OptimizationRemark(DEBUG_TYPE, "Split", C.Cond)
            << "loop split on a test that stays "
            << (C.Stays == 0 ? "true" : "false") << " once it is";
@@ -276,7 +293,7 @@ BasicBlock *Splitter::split(Loop &L, const Candidate &C) {
     Other = C.Branch->getSuccessor(1 - C.Stays);
   } else {
     B = C.Cond->getParent();
-    Stay = Other = SplitBlock(B, std::next(C.Cond->getIterator()), &DT, &LI);
+    Stay = Other = SplitBlock(B, std::next(C.Cond->getIterator()), &DT, LI);
   }
 
   // The values of this iteration that are there when the loop is left.
@@ -316,7 +333,7 @@ BasicBlock *Splitter::split(Loop &L, const Candidate &C) {
   for (BasicBlock *Copy : Copies)
     for (Instruction &I : *Copy)
       if (auto *Assume = dyn_cast<AssumeInst>(&I))
-        AC.registerAssumption(Assume);
+        AC->registerAssumption(Assume);
 
   auto *HeaderCopy = cast<BasicBlock>(VMap[Header]);
   auto *BCopy = cast<BasicBlock>(VMap[B]);
@@ -407,7 +424,7 @@ bool Splitter::run() {
   // that the loops carry, so this ends.
   for (bool Again = true; Again;) {
     Again = false;
-    for (Loop *L : LI.getLoopsInPreorder()) {
+    for (Loop *L : LI->getLoopsInPreorder()) {
       if (!L->isInnermost())
         continue;
       unsigned Splits =
@@ -417,26 +434,15 @@ bool Splitter::run() {
       // A copy made by an earlier split is entered from the middle of
       // another loop, and has no preheader until it is given one.
       if (!L->isLoopSimplifyForm() || !L->isLCSSAForm(DT)) {
-        simplifyLoop(L, &DT, &LI, nullptr, &AC, nullptr, false);
-        formLCSSARecursively(*L, DT, &LI, nullptr);
+        simplifyLoop(L, &DT, LI, nullptr, AC, nullptr, false);
+        formLCSSARecursively(*L, DT, LI, nullptr);
         Changed = true;
         if (!L->isLoopSimplifyForm() || !L->isLCSSAForm(DT))
           continue;
       }
       if (!L->getLoopLatch() || !L->getLoopPreheader())
         continue;
-      unsigned Size = 0;
-      bool Cloneable = true;
-      for (BasicBlock *BB : L->blocks()) {
-        Size += BB->size();
-        if (isa<IndirectBrInst>(BB->getTerminator()) || BB->isEHPad())
-          Cloneable = false;
-        for (Instruction &I : *BB)
-          if (auto *CB = dyn_cast<CallBase>(&I))
-            if (CB->cannotDuplicate() || CB->isConvergent())
-              Cloneable = false;
-      }
-      if (!Cloneable || Size > MaxSize)
+      if (!takes(*L))
         continue;
       Candidate C;
       if (!find(*L, C))
@@ -468,13 +474,13 @@ bool Splitter::run() {
             I.eraseFromParent();
       }
       DT.recalculate(F);
-      LI.releaseMemory();
-      LI.analyze(DT);
+      LI->releaseMemory();
+      LI->analyze(DT);
       // Both loops have been split once more. The copy of the latch is the
       // block after it that the splitting made.
       SmallPtrSet<Loop *, 2> Parts;
       for (BasicBlock *BB : {Latch, LatchCopy})
-        if (Loop *Part = LI.getLoopFor(BB))
+        if (Loop *Part = LI->getLoopFor(BB))
           Parts.insert(Part);
       for (Loop *Part : Parts)
         if (Part->getLoopLatch())
@@ -488,6 +494,18 @@ bool Splitter::run() {
 
 } // namespace
 
+bool llvm::hasTestThatStopsChanging(Loop &L, DominatorTree &DT,
+                                    bool &StaysTrue) {
+  if (!L.isInnermost() || !L.getLoopLatch() || !Splitter::takes(L))
+    return false;
+  Candidate C;
+  Function &F = *L.getHeader()->getParent();
+  if (!Splitter(F, DT, nullptr, nullptr, nullptr).find(L, C))
+    return false;
+  StaysTrue = C.Stays == 0;
+  return true;
+}
+
 PreservedAnalyses LoopSplitPass::run(Function &F, FunctionAnalysisManager &AM) {
   LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
   if (LI.empty())
@@ -496,7 +514,7 @@ PreservedAnalyses LoopSplitPass::run(Function &F, FunctionAnalysisManager &AM) {
   AssumptionCache &AC = AM.getResult<AssumptionAnalysis>(F);
   OptimizationRemarkEmitter &ORE =
       AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
-  if (!Splitter(F, DT, LI, AC, ORE).run())
+  if (!Splitter(F, DT, &LI, &AC, &ORE).run())
     return PreservedAnalyses::all();
   PreservedAnalyses PA;
   PA.preserve<DominatorTreeAnalysis>();

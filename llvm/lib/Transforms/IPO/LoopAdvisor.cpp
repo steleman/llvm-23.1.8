@@ -53,6 +53,7 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/ArrayRemapping.h"
+#include "llvm/Transforms/Scalar/LoopSplit.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopTripCountHistogram.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -129,6 +130,8 @@ struct LoopFacts {
   /// The iterations to peel for the variables that the loop carries, as
   /// loop unfolding finds them and as peeling does by default.
   unsigned Unfold = 0, PeelByDefault = 0;
+  /// A test that goes one way for good once it has gone that way.
+  bool HasSettlingTest = false, TestStaysTrue = false;
 };
 
 class Advisor {
@@ -222,6 +225,7 @@ void Advisor::facts(Loop *L, Function &F, unsigned Number, LoopFacts &LF) {
   LF.HasHistogram = looptripprofile::getHistogram(L, LF.Histogram);
   LF.Unfold = iterationsToDeterminedPhis(*L, 7, /*Unfold=*/true);
   LF.PeelByDefault = iterationsToDeterminedPhis(*L, 7, /*Unfold=*/false);
+  LF.HasSettlingTest = hasTestThatStopsChanging(*L, DT, LF.TestStaysTrue);
   const SCEV *BTC = SE.getBackedgeTakenCount(L);
   LF.BackedgeTaken = isa<SCEVCouldNotCompute>(BTC) ? nullptr : BTC;
 
@@ -684,6 +688,33 @@ void Advisor::reportLoops() {
     if (V != NotWorth)
       OS << "  Option: -floop-unfolding. It makes the code larger by the "
             "peeled iterations.\n";
+    printLoop(LF);
+  }
+
+  // Tests that go one way for good once they have gone that way.
+  for (unsigned I = 0; I < Loops.size(); ++I) {
+    const LoopFacts &LF = Loops[I];
+    if (!LF.HasSettlingTest)
+      continue;
+    std::string Cold;
+    Verdict V = cold({I}, Cold) ? NotWorth : WorthTrying;
+    if (V == NotWorth && !AdvisorAll)
+      continue;
+    ++Advice;
+    OS << "\nLoop splitting: " << verdictName(V) << "\n";
+    OS << "  The loop has a test that, once it is "
+       << (LF.TestStaysTrue ? "true" : "false") << ", stays "
+       << (LF.TestStaysTrue ? "true" : "false")
+       << ": what it depends on changes only on the other side.\n";
+    if (V == NotWorth) {
+      OS << "  But " << Cold << ".\n";
+    } else {
+      OS << "  Split, the loop runs without the test, and without what the "
+            "test guarded, from the iteration in which the test settles. How "
+            "much that saves depends on how early that is.\n";
+      OS << "  Option: -fsplit-loops. It makes the code larger by a copy of "
+            "the loop.\n";
+    }
     printLoop(LF);
   }
 
