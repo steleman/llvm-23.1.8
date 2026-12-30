@@ -28,7 +28,7 @@ Claude Fable 5.2 (Anthropic)}
 
 \begin{abstract}
 \noindent The quantum computer simulator libquantum 0.2.4, built with the
-Intel compiler in 2020, runs about twice as fast as the same source built
+Intel compiler in 2020, runs 1.7 times as fast as the same source built
 with Clang or GCC today. This document records how the cause was found,
 what it is, and a prototype on LLVM 23.1.8 that does the same.
 
@@ -51,15 +51,17 @@ flags are unset, brings the loops into one form, and fixes two limits of
 the fusion pass itself. It is turned on with one Clang option,
 \flag{-flto-loop-fusion}, and needs full link-time optimization.
 
-With it, libquantum's output is unchanged and the run takes 1.95 seconds
-where it took 4.19, on a processor with AVX2. A second option,
-\flag{-fallow-store-data-races}, brings that to 1.75 seconds; the Intel
-build takes 1.93. On the older processor target that the Intel build was
-made for, the prototype reaches 2.66 seconds: the loops are fused there
-too, but LLVM does not vectorize the result.
+With it, libquantum's output is unchanged and the run takes 1.37 seconds
+where it took 3.05, on a processor with AVX2. A second option,
+\flag{-fallow-store-data-races}, brings that to 1.24 seconds; the Intel
+build takes 1.47. On the older processor target that the Intel build was
+made for, the result is 1.82 seconds where it was 2.51: the loops are
+fused and vectorized there too, and the Intel build is still a fifth
+faster.
 
 The same was then done for GCC 16.2.1, which had no loop fusion pass:
-Section~\ref{sec:gcc}. There too the run time is about halved. GCC
+Section~\ref{sec:gcc}. There the run time falls from 2.45 to 1.40
+seconds with AVX2. GCC
 vectorizes the fused loops only with a further new option,
 \flag{-fstore-loaded-memory}, and that does not make the program faster:
 the gain is from fusion.
@@ -106,12 +108,12 @@ Intel Core i9-13900K:
 \toprule
 Build & Seconds & Instructions \\
 \midrule
-Intel compiler, 2020, \flag{-O3 -ipo -march=corei7-avx} & 2.1 &
+Intel compiler, 2020, \flag{-O3 -ipo -march=corei7-avx} & 1.47 &
   $2.19 \times 10^{10}$ \\
-Clang 23.1.8, \flag{-O3 -flto -march=corei7-avx}        & 4.4 &
+Clang 23.1.8, \flag{-O3 -flto -march=corei7-avx}        & 2.51 &
   $3.96 \times 10^{10}$ \\
-GCC 16.2.1, \flag{-O3 -flto -march=corei7-avx}          & 4.1 &
-  $3.50 \times 10^{10}$ \\
+GCC 16.2.1, \flag{-O3 -flto -march=corei7-avx}          & 2.54 &
+  $4.96 \times 10^{10}$ \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -154,7 +156,9 @@ split.
 
 \subsection{Which of these matters}
 
-Three experiments on the source, with Clang, decided it.
+Three experiments on the source, with Clang, decided it. Their times were
+taken during the study, on a machine that was running other work, and are
+to be compared only with one another.
 
 \begin{center}
 \begin{tabular}{@{}p{96mm}rr@{}}
@@ -183,8 +187,9 @@ Fused by hand, \flag{-march=native}                & 1.93 &
   several billion iterations.
 \item Forcing the vectorizer brought the instruction count near that of
   the Intel build and the time hardly moved.
-\item Fusing the loops by hand halved the time, and with AVX2 it matched
-  the Intel build. The output of the program was unchanged.
+\item Fusing the loops by hand nearly halved the time, and with AVX2 it
+  was faster than the Intel build was in the same conditions (2.1
+  seconds). The output of the program was unchanged.
 \end{itemize}
 
 The program is bound by the number of times it walks 2~MB of memory, not
@@ -402,7 +407,7 @@ neither happens. GCC has an option for the same permission,
 \item \textbf{Making stores unconditional everywhere.} A first version of
   the store option acted in the control flow simplifier, on all code. It
   rewrote the loops before they were fused, and the program ran slower
-  than without any of this work (4.7 seconds). It was removed.
+  than without any of this work. It was removed.
 \item \textbf{Calling a variable a flag only if constants are stored to
   it.} libquantum saves a flag in a local variable and puts it back, on a
   path that is never taken in the copy.
@@ -446,11 +451,13 @@ What was checked:
 \end{itemize}
 
 \section{What was measured}
+\label{sec:measured}
 
 \texttt{shor 291 371}, built from source with \flag{clang -O3 -flto} and
-the options shown, pinned to one core, best of three. The machine was
-running other work (load average about 36), so the times are provisional;
-the instruction counts do not depend on the load.
+the options shown, pinned to one core, best of five, on an otherwise idle
+machine; a second set of runs agrees to within one percent. The compiler
+is the one at the end of this work, with the changes of
+Section~\ref{sec:later} in it.
 
 \begin{center}
 \begin{tabular}{@{}p{66mm}rrrr@{}}
@@ -459,11 +466,11 @@ the instruction counts do not depend on the load.
    \multicolumn{2}{c}{\flag{-march=native}} \\
 Options & Seconds & Instr. & Seconds & Instr. \\
 \midrule
-None                               & 4.16 & 3.96 & 4.19 & 3.89 \\
-\flag{-flto-loop-fusion}           & 2.66 & 2.94 & 1.95 & 1.72 \\
-with \flag{-fallow-store-data-races} & 2.61 & 2.91 & 1.75 & 1.47 \\
+None                               & 2.51 & 3.96 & 3.05 & 3.89 \\
+\flag{-flto-loop-fusion}           & 1.94 & 2.35 & 1.37 & 1.64 \\
+with \flag{-fallow-store-data-races} & 1.82 & 2.22 & 1.24 & 1.46 \\
 \midrule
-Intel compiler, 2020               & 1.93 & 2.19 &      &      \\
+Intel compiler, 2020               & 1.47 & 2.19 &      &      \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -471,14 +478,17 @@ Intel compiler, 2020               & 1.93 & 2.19 &      &      \\
 Instructions are in units of $10^{10}$.
 
 \begin{itemize}
-\item Seven functions get a version for unset flags, 61 loops are fused,
-  and with the second option 130 stores are made unconditional.
-\item With AVX2 the result is level with the Intel build, which was made
+\item Eight functions get a version for unset flags, 60 loops are fused,
+  and with the second option 158 stores are made unconditional.
+\item With AVX2 the result is faster than the Intel build, which was made
   for a processor without AVX2.
-\item For that older target the loops are fused but not vectorized. The
-  Intel compiler vectorizes them two nodes at a time with scalar loads
-  and stores; LLVM's cost model does not find that worth doing. This was
-  taken up later (Section~\ref{sec:later}).
+\item For that older target the fused program executes about as many
+  instructions as the Intel build and takes a quarter longer. In the
+  first version the loops were fused there but not vectorized: the Intel
+  compiler vectorizes them two nodes at a time with scalar loads and
+  stores, and LLVM's cost model did not find that worth doing. That was
+  taken up later (Section~\ref{sec:later}); before it, the two fused rows
+  of that column executed $2.94$ and $2.91 \times 10^{10}$ instructions.
 \end{itemize}
 
 \section{Later changes}
@@ -709,8 +719,8 @@ Target & Before & After \\
 The AArch64 rows are from \texttt{qemu-aarch64} with an instruction
 counter, all with the inlining rule; without the rule only 10 loops were
 fused there. No AArch64 machine was available, so there are no times for
-it. On \flag{-march=corei7-avx} the time on the loaded machine went from
-about 2.0 to about 1.9 seconds.
+it. The times of Section~\ref{sec:measured} were taken with these
+changes.
 
 \section{The same in GCC}
 \label{sec:gcc}
@@ -848,9 +858,8 @@ as it is.
 \subsection{What was measured in GCC}
 
 \texttt{shor 291 371}, GCC 16.2.1, \flag{-O3 -flto}, and with the option
-also \flag{-flto-partition=one}; the same machine. The load was lighter
-than for the table of Section 7, so the two tables are not to be compared
-in their seconds. The output is the same in every build.
+also \flag{-flto-partition=one}; the same machine, otherwise idle, best
+of five. The output is the same in every build.
 
 \begin{center}
 \begin{tabular}{@{}p{66mm}rrrr@{}}
@@ -859,9 +868,9 @@ in their seconds. The output is the same in every build.
    \multicolumn{2}{c}{\flag{-march=native}} \\
 Options & Seconds & Instr. & Seconds & Instr. \\
 \midrule
-None                               & 2.96 & 4.96 & 2.91 & 3.98 \\
-\flag{-flto-loop-fusion}           & 2.01 & 3.43 & 1.53 & 2.29 \\
-with \flag{-fstore-loaded-memory}  & 2.21 & 2.69 & 1.56 & 1.31 \\
+None                               & 2.54 & 4.96 & 2.45 & 3.98 \\
+\flag{-flto-loop-fusion}           & 1.88 & 3.43 & 1.40 & 2.29 \\
+with \flag{-fstore-loaded-memory}  & 2.05 & 2.69 & 1.38 & 1.31 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -869,11 +878,11 @@ with \flag{-fstore-loaded-memory}  & 2.21 & 2.69 & 1.56 & 1.31 \\
 Instructions are in units of $10^{10}$.
 
 \begin{itemize}
-\item 84 loops are fused, and the run time is about halved on a processor
-  with AVX2.
+\item 84 loops are fused, and the run time falls by 43 percent on a
+  processor with AVX2 and by 26 percent for the older target.
 \item With \flag{-fstore-loaded-memory} the fused loops are vectorized and
   the instruction count falls by a further 43 percent with AVX2. The run
-  time does not improve, and for the older target it is slightly worse.
+  time does not improve, and for the older target it is 9 percent worse.
   The program is bound by memory traffic: fusion removes walks over the
   register, and vectorization does not. In GCC, fusion is the whole gain
   on this program.
@@ -930,7 +939,6 @@ yet.
   Nothing was run for RISC-V.
 \item \textbf{GCC} needs the program in one link-time partition, and
   its test suite has not been run with the changes.
-\item \textbf{The times are provisional.}
 \end{itemize}
 
 \section{Summary}

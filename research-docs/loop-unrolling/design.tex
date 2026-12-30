@@ -425,10 +425,10 @@ One program, three copies of one loop, with trip counts of 1 to 31 that
 vary, of 20, and of 500 to 1499. The histograms came back as expected, the
 three loops got the three different treatments, and the output is
 unchanged. Against an ordinary profile-guided build, the varying loop went
-from 1.68 to 1.00 mispredictions a call for a quarter more instructions.
-In cycles that was 2 per cent in one run and 10 in another, both on a
-loaded machine. The mechanism is shown to work; a gain in time is not yet
-established.
+from 1.65 to 1.15 mispredictions a call for a quarter more instructions.
+On an idle machine that was 69.9 cycles a call against 68.0: 3 per cent
+slower, the same in each of four runs. The mechanism works, and it gives
+no gain in time on this loop.
 
 \section{Hooks in Clang}
 
@@ -490,18 +490,22 @@ have led to wrong conclusions.
   4096 trip counts in every repetition. The branch predictor learned
   them: 0.03 mispredictions a call, and every variant looked good. Trip
   counts are now drawn anew for each repetition.
-\item \textbf{A loaded machine.} All timings were taken at a load average
-  of about 33 on 32 threads; identical code measured up to 30 per cent
-  apart. The conclusions therefore rest on hardware counters of
-  mispredictions, branches and instructions, which do not depend on the
-  load. The timings are to be repeated on an idle machine.
+\item \textbf{A loaded machine.} The first timings were taken at a load
+  average of about 33 on 32 threads; identical code measured up to 30 per
+  cent apart. The conclusions were therefore drawn from hardware counters
+  of mispredictions, branches and instructions, which do not depend on
+  the load. The timings were repeated later on an idle machine, where two
+  runs agree to within one per cent. They confirmed the conclusions and
+  settled what the counters had left open: neither the least trip count
+  nor the choice from a histogram gives a gain in time on these loops
+  (the options reference has the numbers).
 \end{itemize}
 
 A third point belongs here. The comparison with vectorized code was first
 made for the baseline x86-64 target, where two of the kernels are not
 vectorized at all. With \flag{-march=native} they are, with the shuffles
-that were suspected of costing more than they gain, and are still about
-twice as fast as scalar unrolled code for long loops. \flag{-O3} produced
+that were suspected of costing more than they gain, and are still 1.7 to
+3.5 times as fast as scalar unrolled code for long loops. \flag{-O3} produced
 the same machine code as \flag{-O2} throughout.
 
 \section{Limitations and open questions}
