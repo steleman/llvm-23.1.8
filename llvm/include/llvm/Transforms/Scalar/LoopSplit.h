@@ -1,0 +1,54 @@
+//===- LoopSplit.h - Splitting loops on tests that stop changing -*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// A test inside a loop that, once it has gone one way, goes that way in
+// every later iteration:
+//
+//   while (n >= 1) {
+//     blend *= n; n--;
+//     if (k > 1) { blend /= k; k--; }
+//   }
+//
+// k changes only where the test is true, so when it is false once it stays
+// false. The pass makes two loops of the one. The first is left for the
+// second at the moment the test is false, in the middle of the iteration;
+// the second has no test and nothing of what the test guarded:
+//
+//   while (n >= 1) {
+//     blend *= n; n--;
+//     if (!(k > 1)) goto rest;
+//     blend /= k; k--;
+//   }
+//   ...
+//   while (n >= 1) {
+//     blend *= n; n--;
+//   rest: ;
+//   }
+//
+// This is what GCC calls splitting a loop on a semi-invariant condition
+// (-fsplit-loops). Loop unswitching does not do it: the test is not
+// invariant, and what it depends on is not memory.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_TRANSFORMS_SCALAR_LOOPSPLIT_H
+#define LLVM_TRANSFORMS_SCALAR_LOOPSPLIT_H
+
+#include "llvm/IR/PassManager.h"
+#include "llvm/Support/Compiler.h"
+
+namespace llvm {
+
+class LoopSplitPass : public PassInfoMixin<LoopSplitPass> {
+public:
+  LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
+} // namespace llvm
+
+#endif // LLVM_TRANSFORMS_SCALAR_LOOPSPLIT_H

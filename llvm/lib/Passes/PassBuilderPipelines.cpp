@@ -117,6 +117,7 @@
 #include "llvm/Transforms/Scalar/LoopFlatten.h"
 #include "llvm/Transforms/Scalar/LoopDeferToLink.h"
 #include "llvm/Transforms/Scalar/LoopFuse.h"
+#include "llvm/Transforms/Scalar/LoopSplit.h"
 #include "llvm/Transforms/Scalar/LoopIdiomRecognize.h"
 #include "llvm/Transforms/Scalar/LoopInstSimplify.h"
 #include "llvm/Transforms/Scalar/LoopInterchange.h"
@@ -317,6 +318,11 @@ static cl::opt<AttributorRunOption> AttributorRun(
                           "enable call graph SCC attributor-light runs"),
                clEnumValN(AttributorRunOption::NONE, "none",
                           "disable attributor runs")));
+
+static cl::opt<bool> EnableLoopSplit(
+    "enable-loop-split", cl::init(false), cl::Hidden,
+    cl::desc("Split loops on tests that go one way for good once they have "
+             "gone that way"));
 
 static cl::opt<bool> EnableLTOLoopAdvisor(
     "lto-loop-advisor", cl::init(false), cl::Hidden,
@@ -811,6 +817,12 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
   // *All* loop passes must preserve it, in order to be able to use it.
   FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM2),
                                               /*UseMemorySSA=*/false));
+
+  // A loop with a test that goes one way for good once it has gone that way
+  // becomes two loops, the second without the test. Here the loops have
+  // their final form but are not yet unrolled or vectorized.
+  if (EnableLoopSplit)
+    FPM.addPass(LoopSplitPass());
 
   // With loop unfolding the peeling above can leave a test in the loop that
   // no longer changes. It is taken out of the loop, so that what was done

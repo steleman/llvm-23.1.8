@@ -4779,6 +4779,29 @@ the option of GCC that permits the same.}]>;
 def fno_allow_store_data_races : Flag<["-"], "fno-allow-store-data-races">,
   Group<f_Group>, Visibility<[ClangOption]>,
   HelpText<"Do not introduce stores that the program did not make (default)">;
+def fsplit_loops : Flag<["-"], "fsplit-loops">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Split a loop in two on a test that goes one way for good once it "
+           "has gone that way">,
+  DocBrief<[{When a test inside a loop depends only on values that do not
+change on one of its two sides, it goes that way in every later iteration
+once it has gone that way once:
+
+.. code-block:: c
+
+  while (n >= 1) {
+    blend *= n; n--;
+    if (k > 1) { blend /= k; k--; }
+  }
+
+The loop is made into two. The first is left for the second, in the middle
+of the iteration, when the test goes that way; the second has no test and
+nothing of what the test guarded. This is the splitting on a semi-invariant
+condition of GCC's option of the same name. It makes code larger by a copy
+of the loop for each test, up to two tests a loop.}]>;
+def fno_split_loops : Flag<["-"], "fno-split-loops">, Group<f_Group>,
+  Visibility<[ClangOption]>,
+  HelpText<"Do not split loops on tests that stop changing (default)">;
 def floop_unfolding : Flag<["-"], "floop-unfolding">, Group<f_Group>,
   Visibility<[ClangOption]>,
   HelpText<"Peel the first iterations of a loop after which the variables "

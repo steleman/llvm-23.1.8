@@ -8059,6 +8059,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   handleVectorizeLoopsArgs(Args, CmdArgs);
   handleVectorizeSLPArgs(Args, CmdArgs);
+  // Loops are split when a file is compiled.
+  if (Args.hasFlag(options::OPT_fsplit_loops, options::OPT_fno_split_loops,
+                   false)) {
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-enable-loop-split");
+  }
   // Loop unfolding is done by the loop peeling of LLVM.
   if (Args.hasFlag(options::OPT_floop_unfolding,
                    options::OPT_fno_loop_unfolding, false)) {
