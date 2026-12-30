@@ -72,6 +72,11 @@ of a loop after which the variables it carries are invariant or linear in
 its counter. It has been run on the examples of the paper it comes from,
 and on no real program with a gain.
 
+Section~\ref{sec:split} describes \emph{loop splitting},
+\flag{-fsplit-loops} in Clang: making two loops of a loop with a test that
+goes one way for good once it has gone that way. GCC already does this.
+It made the one loop it was measured on a third faster.
+
 \textbf{To reproduce the two large results}, 519.lbm\_r and libquantum,
 start with Section~\ref{sec:repro}: it has the numbers before and after,
 for x86-64 and AArch64, and the exact commands.
@@ -1816,6 +1821,142 @@ The tests, in LLVM:
 
 In GCC: \path{loop-unfold-1.c} and \path{loop-unfold-2.c} in
 \path{gcc.dg/tree-ssa/}, and \path{gcc.dg/vect/loop-unfold-vect-1.c}.
+
+\section{Loop splitting}
+\label{sec:split}
+
+\flag{-fsplit-loops}, in Clang, makes two loops of a loop that has a test
+which, once it has gone one way, goes that way in every later iteration.
+GCC has an option of the same name that does this, among other things, at
+\flag{-O3}; Clang had nothing for it.
+
+\subsection{What it does}
+
+\begin{lstlisting}
+while (n >= 1) {
+  blend *= n; n--;
+  if (k > 1) { blend /= k; k--; }
+}
+\end{lstlisting}
+
+\texttt{k} changes only where the test is true. So when the test is false
+once, it is false from then on, and every further iteration tests for
+nothing. The loop becomes two. The first is left for the second, in the
+middle of the iteration, at the moment the test is false; the second has
+no test and no division:
+
+\begin{lstlisting}
+while (n >= 1) {
+  blend *= n; n--;
+  if (!(k > 1)) goto rest;
+  blend /= k; k--;
+}
+...
+while (n >= 1) {
+  blend *= n; n--;
+rest: ;
+}
+\end{lstlisting}
+
+The compiler looks for a test, in an innermost loop, that is computed
+without reading memory from values that the loop carries, and checks for
+each of its two outcomes whether those values are left as they were in an
+iteration with that outcome. By the time the pass runs a small
+\texttt{if} like the one above has usually become a conditional move;
+the pass handles both forms.
+
+This is not loop unswitching, which needs a test that never changes, and
+not loop unfolding (Section~\ref{sec:unfold}), which needs the change to
+come after a fixed number of iterations. Here the change comes once, at a
+time that is not known.
+
+\subsection{Options}
+
+\begin{center}
+\begin{tabular}{@{}p{58mm}p{16mm}p{74mm}@{}}
+\toprule
+Option & Of & Effect \\
+\midrule
+\flag{-fsplit-loops} & Clang & Turns it on. Off by default, at every
+  optimization level. \\
+\flag{-fno-split-loops} & Clang & Cancels it. \\
+\flag{-enable-loop-split} & LLVM & What Clang passes to the compilation:
+  runs the pass after the loop passes of the function pipeline, before
+  loops are unrolled and vectorized. \\
+\flag{-loop-split-max-splits=}$n$ & LLVM & How many times a loop, and the
+  loops made of it, are split; 2 by default, which makes up to four loops
+  of one. \\
+\flag{-loop-split-max-size=}$n$ & LLVM & The most instructions in a loop
+  for it to be split; 80 by default. \\
+\flag{-passes=loop-split} & \texttt{opt} & The pass alone (a function
+  pass). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}
+clang -O3 -march=native -fsplit-loops -c a.c
+\end{lstlisting}
+
+It needs no link-time optimization and nothing on the link command.
+\flag{-Rpass=loop-split} names the loops that were split and says which
+way the test stays.
+
+\subsection{What was measured}
+
+The loop above with two such tests, from the program bezier-surface, as
+it is given in A.~Murtovi and others, \emph{Enhancing Performance through
+Control-Flow Unmerging and Loop Unrolling on GPUs} (CGO 2024). 300,000
+times 64 calls with 64 iterations each, \flag{-O3 -march=native}; the
+result is the same in all four builds.
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Build & Cycles, $10^{9}$ & Instructions, $10^{9}$ \\
+\midrule
+Clang, before                         & 17.7 & 21.8 \\
+Clang, \flag{-fsplit-loops}           & 11.7 & 13.0 \\
+Clang, the loop split by hand         & 11.9 & 14.5 \\
+GCC \flag{-O3} (it splits the loop)   & 11.8 & 12.5 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The cycle counts are the best of several runs on a machine under load,
+and are provisional. Three splits are made: on the first test, and on
+the second test in each of the two loops that the first split leaves.
+
+\textbf{Checked on other code.} The source files of GCC's execution tests
+(\path{gcc.c-torture/execute}), built with \flag{clang -O3} with and
+without the option: 26 files have loops that are split, 91 loops in all,
+and each of the 1,500 programs that build and run behaves the same with
+it. On libquantum the option changes one loop that the measured run does
+not use, and the program executes the same number of instructions.
+519.lbm\_r has no such loop.
+
+The same paper proposes a more general transformation, unrolling a loop
+and copying its body once for each path through it. Its loops were tried
+on this machine in that form, written by hand. Apart from the loop above
+the gains and losses were small and went both ways, so it was not
+implemented.
+
+\subsection{Guidance and limits}
+
+\begin{itemize}
+\item \textbf{One loop was measured.} The gain there is a third; what it
+  is elsewhere depends on how much of the loop the test guards and on how
+  early the test settles.
+\item \textbf{It makes code larger}: one more copy of the loop for each
+  split.
+\item \textbf{The test may not depend on memory.} A flag that is kept in
+  memory which the loop also writes is not seen. (Loop unswitching has a
+  case for tests on memory that a loop does not write.)
+\item Innermost loops only, and only loops that the pass may copy.
+\end{itemize}
+
+The tests are \path{basic.ll} in \path{llvm/test/Transforms/LoopSplit/}
+and the driver test \path{clang/test/Driver/fsplit-loops.c}.
 
 \section{The loop advisor}
 \label{sec:advisor}
