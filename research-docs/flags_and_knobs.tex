@@ -1668,9 +1668,15 @@ The tests:
 
 \flag{-floop-unfolding}, in Clang and in GCC, does the first iterations of
 a loop ahead of it when the variables that the loop carries from one
-iteration to the next are irregular only at the start. It follows L.~Song,
-K.~Kavi and R.~Cytron, \emph{An Unfolding-Based Loop Optimization
-Technique} (SCOPES 2003).
+iteration to the next are irregular only at the start. It follows this
+paper:
+
+\begin{quote}
+L.~Song, K.~Kavi and R.~Cytron, \emph{An Unfolding-Based Loop Optimization
+Technique}, in A.~Krall (ed.), Software and Compilers for Embedded Systems
+(SCOPES 2003), Lecture Notes in Computer Science 2826, pages 117--132,
+Springer, 2003.
+\end{quote}
 
 \subsection{What it does}
 
@@ -1830,6 +1836,21 @@ which, once it has gone one way, goes that way in every later iteration.
 GCC has an option of the same name that does this, among other things, at
 \flag{-O3}; Clang had nothing for it.
 
+The work started from a paper on a different and more general
+transformation, whose example loops showed the gap:
+
+\begin{quote}
+A.~Murtovi, G.~Georgakoudis, K.~Parasyris, C.~Liao, I.~Laguna and
+B.~Steffen, \emph{Enhancing Performance through Control-Flow Unmerging
+and Loop Unrolling on GPUs}, IEEE/ACM International Symposium on Code
+Generation and Optimization (CGO), Edinburgh, March 2024. Report
+LLNL-CONF-849354.
+
+\url{https://www.osti.gov/servlets/purl/2325331}
+
+DOI \url{https://doi.org/10.1109/CGO57630.2024.10444819}
+\end{quote}
+
 \subsection{What it does}
 
 \begin{lstlisting}
@@ -1905,8 +1926,7 @@ way the test stays.
 \subsection{What was measured}
 
 The loop above with two such tests, from the program bezier-surface, as
-it is given in A.~Murtovi and others, \emph{Enhancing Performance through
-Control-Flow Unmerging and Loop Unrolling on GPUs} (CGO 2024). 300,000
+it is given in the paper named at the head of this section. 300,000
 times 64 calls with 64 iterations each, \flag{-O3 -march=native}; the
 result is the same in all four builds.
 
