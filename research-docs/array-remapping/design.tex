@@ -38,8 +38,8 @@ time, and the loop vectorizer can use plain vector loads and stores where
 it needed gathers.
 
 The pass was written for the benchmark 519.lbm\_r. Built with it, the
-program writes the same result file and its 60 time steps take 1.28
-seconds where they took 3.19: 2.5 times faster, and the same as a version
+program writes the same result file and its 60 time steps take 1.22
+seconds where they took 3.01: 2.5 times faster, and the same as a version
 of the source that was remapped by hand.
 
 The pass changes nothing unless it can account for every use of the arrays
@@ -475,19 +475,19 @@ linker, not as a wrong result.
 
 519.lbm\_r, reference grid, 60 time steps, on an Intel Core i9-13900K,
 pinned to one performance core. All builds are
-\flag{-O3 -march=native}. The machine was running other work at the time
-(load average about 20), so the times are provisional; the instruction
-counts do not depend on the load.
+\flag{-O3 -march=native}. The machine was otherwise idle; the times are
+the best of five runs, and a second set of runs agrees with them to
+within one percent.
 
 \begin{center}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
 Build & Seconds & Cycles per cell & Instructions per cell \\
 \midrule
-Ordinary                              & 3.18 & 155.7 & 350.3 \\
-\flag{-flto}                          & 3.19 & 155.1 & 349.3 \\
-\flag{-flto -farray-remapping}        & 1.28 &  58.7 & 109.3 \\
-Source remapped by hand, \flag{-flto} & 1.33 &  61.3 & 109.2 \\
+Ordinary                              & 3.14 & 154.0 & 350.2 \\
+\flag{-flto}                          & 3.01 & 147.1 & 349.3 \\
+\flag{-flto -farray-remapping}        & 1.22 &  56.2 & 109.3 \\
+Source remapped by hand, \flag{-flto} & 1.21 &  55.4 & 109.2 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -596,20 +596,20 @@ the old one.
 \subsection{What was measured in GCC}
 
 519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, GCC 16.2.1, on
-the same machine under a load average of about 34.
+the same machine, otherwise idle.
 
 \begin{center}
 \begin{tabular}{@{}p{72mm}rrr@{}}
 \toprule
 Build & Seconds & Cycles per cell & Instructions per cell \\
 \midrule
-Original                                    & 4.44 & 209.6 & 342.1 \\
-\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
-Source remapped by hand                     & 3.33 & 150.2 & 339.0 \\
+Original                                    & 3.09 & 151.4 & 342.1 \\
+\flag{-fremap-arrays}                       & 2.02 &  97.1 & 340.0 \\
+Source remapped by hand                     & 2.02 &  96.8 & 339.0 \\
 \midrule
-With the two options above: original        & 4.88 & 224.9 & 334.5 \\
-With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
-With the two options: remapped by hand      & 3.08 & 132.3 & 140.7 \\
+With the two options above: original        & 2.60 & 126.2 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 1.50 &  70.3 & 140.4 \\
+With the two options: remapped by hand      & 1.49 &  69.5 & 140.7 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -617,10 +617,10 @@ With the two options: remapped by hand      & 3.08 & 132.3 & 140.7 \\
 \begin{itemize}
 \item In both groups the pass matches the source remapped by hand.
 \item Without the two options the instruction count does not change: the
-  gain of 1.4 times comes from the layout of the memory alone.
-\item With them the instruction count falls from 334 to 140 for a cell,
-  but the time gains little more. LLVM reached 109 instructions for a
-  cell on this loop.
+  gain of 1.5 times comes from the layout of the memory alone.
+\item With them the instruction count falls from 334 to 140 for a cell
+  and the time from 2.60 to 1.50 seconds, 1.7 times. LLVM reached 109
+  instructions for a cell and 1.22 seconds on this loop.
 \end{itemize}
 
 \textbf{Results.} Built with \flag{-O3 -march=native -flto}, the program
@@ -710,7 +710,6 @@ number of allocations, records, elements and uses.
 \item \textbf{The cost in cache misses was measured on one machine.}
 \item \textbf{Debug information} for the arrays is not updated; a debugger
   shows the old layout.
-\item \textbf{The times are provisional}, taken on a loaded machine.
 \end{itemize}
 
 \section{Summary}

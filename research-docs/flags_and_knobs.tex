@@ -62,9 +62,10 @@ own, \path{research-docs/array-remapping/design}.
 A third is described in Section~\ref{sec:fusion}: fusing the loops of
 routines that are called in a row, at link time, with the options
 \flag{-flto-loop-fusion} and \flag{-fallow-store-data-races}, and the
-same option in GCC. It made the simulator libquantum twice as fast, level
-with the Intel compiler's build, and has been tried on that one program
-only.
+same option in GCC. It made the simulator libquantum 1.4 to 2.5 times as
+fast, depending on the compiler and the target, and has been tried on
+that one program only. The Intel compiler's build, which led to this
+work, is still the fastest for the target it was made for.
 
 Section~\ref{sec:unfold} describes \emph{loop unfolding},
 \flag{-floop-unfolding} in Clang and in GCC: peeling the first iterations
@@ -86,10 +87,10 @@ Section~\ref{sec:advisor} describes the \emph{loop advisor}, the option
 program each of these transformations can be applied to and whether it is
 worth trying there. It changes nothing in the program.
 
-The cycle counts and times in this document were taken on a heavily loaded
-machine and are provisional; they are to be measured again on an idle one.
-The counts of mispredictions, branches and instructions do not depend on
-the load.
+The times and cycle counts in this document were measured on an otherwise
+idle machine, pinned to one core, as the best of five runs; measured a
+second time, they agree to within one percent. For AArch64 the programs
+were run under an emulator, which counts instructions and gives no times.
 \end{abstract}
 
 \tableofcontents
@@ -184,8 +185,8 @@ not vectorized (Section~\ref{sec:remap-gcc}). They are given in the
  & & \multicolumn{2}{c}{Seconds} & \multicolumn{2}{c}{Instructions per cell} \\
 Target & Compiler & Before & After & Before & After \\
 \midrule
-x86-64, \flag{-march=native} (AVX2) & Clang & 4.07 & 1.72 & 349 & 109 \\
-                                    & GCC   & 3.08 & 1.97 & 335 & 141 \\
+x86-64, \flag{-march=native} (AVX2) & Clang & 3.01 & 1.22 & 349 & 109 \\
+                                    & GCC   & 2.60 & 1.50 & 335 & 140 \\
 \midrule
 AArch64, \flag{-mcpu=neoverse-n1} (NEON) & Clang & --- & --- & 332 & 263 \\
 AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 358 & 180 \\
@@ -194,8 +195,8 @@ AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 358 & 180 
 \end{center}
 
 The result file is identical before and after in every row. x86-64: 60
-time steps, one core, the machine under a load average of about 17, so
-the seconds are provisional. AArch64: 10 time steps under
+time steps, one core of an Intel Core i9-13900K, the machine otherwise
+idle, best of five runs. AArch64: 10 time steps under
 \texttt{qemu-aarch64}, which counts instructions and gives no times; the
 counts include start-up and the writing of the result, which is why they
 are higher than a longer run would show. GCC was not built for AArch64.
@@ -266,10 +267,10 @@ time ./shor 291 371
  & & \multicolumn{2}{c}{Seconds} & \multicolumn{2}{c}{Instructions, $10^{10}$} \\
 Target & Compiler & Before & After & Before & After \\
 \midrule
-x86-64, \flag{-march=native} (AVX2) & Clang & 3.23 & 1.70 & 3.89 & 1.46 \\
-                                    & GCC   & 3.57 & 1.82 & 3.98 & 1.31 \\
-x86-64, \flag{-march=corei7-avx}    & Clang & 3.76 & 2.32 & 3.97 & 2.22 \\
-                                    & GCC   & 3.03 & 2.17 & 4.96 & 2.69 \\
+x86-64, \flag{-march=native} (AVX2) & Clang & 3.05 & 1.24 & 3.89 & 1.46 \\
+                                    & GCC   & 2.45 & 1.38 & 3.98 & 1.31 \\
+x86-64, \flag{-march=corei7-avx}    & Clang & 2.51 & 1.82 & 3.96 & 2.22 \\
+                                    & GCC   & 2.54 & 2.05 & 4.96 & 2.69 \\
 \midrule
 AArch64, \flag{-mcpu=neoverse-n1} (NEON) & Clang & --- & --- & 4.09 & 2.34 \\
 AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 2.18 & 1.16 \\
@@ -278,8 +279,13 @@ AArch64, \flag{-mcpu=neoverse-v1} (256-bit SVE) & Clang & --- & --- & 2.18 & 1.1
 \end{center}
 
 The output is identical before and after in every row. The conditions are
-those of the table above. The Intel compiler's build of 2020, for
-\flag{corei7-avx}, runs in about 1.9 seconds on this machine.
+those of the table above. For \flag{corei7-avx}, GCC is faster without
+\flag{-fstore-loaded-memory}: 1.88 seconds.
+
+The Intel compiler's build of 2020, which is for \flag{corei7-avx}, runs
+in 1.47 seconds on this machine. Built for the same target, the fused
+programs are still behind it, Clang by a quarter. Built for the machine at
+hand, with AVX2, both are ahead of it.
 
 \section{Scope}
 
@@ -638,8 +644,9 @@ Only the binary layout sets it.
 \label{sec:measured}
 
 \textbf{Machine.} Intel Core i9-13900K, pinned to one performance core.
-During all measurements the machine was running other builds at a load
-average of about 33 on 32 threads.
+The machine was otherwise idle. Every count, cycle count and time below
+was measured twice, and the two agree to within one percent, except where
+a range is given.
 
 \textbf{Kernels.} Five small loops: a hash that chains through every
 iteration and cannot be vectorized; \texttt{y[i] += a*x[i]}; pairs of
@@ -664,12 +671,12 @@ over the five kernels.
 \begin{center}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
-Remainder & Mispredictions & Branches & Instructions & Cycles (provisional) \\
+Remainder & Mispredictions & Branches & Instructions & ns per iteration \\
 \midrule
-loop & 1.0 & 26 & 147--323 & 59--94 \\
-chain (\flag{-unroll-remainder}) & 1.04 & 26 & 128--300 & 58--91 \\
-binary & 2.2 & 15 & 118--293 & 78--140 \\
-table & 0.98 & 12 & 115--276 & 63--109 \\
+loop & 1.0--1.2 & 26 & 147--323 & 0.76--1.28 \\
+chain (\flag{-unroll-remainder}) & 1.04 & 26 & 128--300 & 0.72--1.16 \\
+binary & 2.2 & 15 & 116--293 & 0.97--1.55 \\
+table & 0.98 & 12 & 115--276 & 0.74--1.13 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -679,14 +686,16 @@ table & 0.98 & 12 & 115--276 & 63--109 \\
   chain and \emph{twice the mispredictions}. Each bit of an unpredictable
   trip count is a coin toss, so $\log_2 N$ guards mispredict about half the
   time each, where a chain of tests mispredicts once, at its exit. It is
-  slower than the chain for such trip counts on all five kernels.
+  slower than the chain for such trip counts on all five kernels, by a
+  third to a half.
 \item \textbf{Table} has the single misprediction of the chain, half its
-  branches and 1 to 18 per cent fewer instructions. In cycles it was ahead
-  of the chain on two kernels (6 and 14 per cent) and behind on three (5,
-  13 and 20 per cent). That is not a gain.
-\item For a fixed trip count (20) none of the layouts mispredicts, and they
-  are within a few per cent of one another; binary has the fewest
-  instructions.
+  branches and 1 to 18 per cent fewer instructions. In time it was ahead
+  of the chain on two kernels (1 and 3 per cent) and behind on three (2,
+  10 and 13 per cent). That is not a gain.
+\item For a fixed trip count (20) none of the layouts mispredicts. The
+  chain, binary and table are within a few per cent of one another on
+  most kernels, and the remainder loop is the slowest; binary has the
+  fewest instructions.
 \item For long loops (1000) the remainder does not matter.
 \end{itemize}
 
@@ -722,9 +731,35 @@ Trip counts & Loop as written & Unrolled by 8 & Unrolled, $M=32$ \\
 \item For long loops it does nothing.
 \end{itemize}
 
-Cycle counts for this option were not usable: identical code measured 30
-per cent apart. At some 15 to 20 cycles a misprediction, the first case
-should gain and the second lose.
+Cycles for a call: the loop as written, unrolled by 8, and unrolled by 8
+with $M=32$.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Trip counts 1 to 31} & \multicolumn{3}{c}{Trip count 20} \\
+Kernel & As written & Unrolled & $M=32$ & As written & Unrolled & $M=32$ \\
+\midrule
+hash        & 59 & 65 & 69 & 50 & 50 & 58 \\
+axpy        & 55 & 64 & 62 & 36 & 33 & 37 \\
+pairs       & 65 & 70 & 70 & 45--49 & 39 & 49--52 \\
+three bytes & 91 & 97 & 91 & 69 & 63 & 70 \\
+count       & 67 & 73 & 75 & 46 & 37 & 53 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{The misprediction that $M=32$ removes does not show in the
+  time.} For the loops of varying short length it is faster than plain
+  unrolling on two kernels (4 and 6 per cent) and slower on three (1, 2
+  and 5 per cent).
+\item \textbf{For those loops, not unrolling is the fastest}: the loop as
+  written is as fast as either unrolled form, or faster, on all five
+  kernels.
+\item For the loop of fixed length, $M=32$ is 10 to 45 per cent slower
+  than plain unrolling.
+\end{itemize}
 
 \subsection{Choosing from a profile}
 
@@ -746,26 +781,26 @@ Per call:
 \begin{tabular}{@{}llrrrr@{}}
 \toprule
 Trip counts & Build & Mispredictions & Branches & Instructions &
-  Cycles (prov.) \\
+  Cycles \\
 \midrule
-1 to 31 & \flag{-O2} & 1.66 & 17.4 & 117.1 & 70.1 \\
-        & profile & 1.68 & 19.4 & 118.1 & 71.7 \\
-        & histograms & 1.00 & 30.0 & 146.0 & 69.9 \\
-20 & profile & 0.00 & 19.0 & 121.0 & 81.4 \\
-   & histograms & 0.00 & 19.0 & 121.0 & 81.6 \\
-500 to 1499 & profile & 1.78 & 265.1 & 3804.8 & 4068 \\
-            & histograms & 1.78 & 265.1 & 3804.7 & 4055 \\
+1 to 31 & \flag{-O2} & 1.64 & 17.2 & 115.4 & 67.3 \\
+        & profile & 1.65 & 19.2 & 116.7 & 68.0 \\
+        & histograms & 1.15 & 30.0 & 146.0 & 69.9 \\
+20 & profile & 0.00 & 19.0 & 121.0 & 81.0 \\
+   & histograms & 0.00 & 19.0 & 121.0 & 81.0 \\
+500 to 1499 & profile & 1.81 & 265.1 & 3804.8 & 4001 \\
+            & histograms & 1.76 & 265.1 & 3804.7 & 4001 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 \begin{itemize}
-\item For the loop of varying short length, four mispredictions in ten are
-  gone, for a quarter more instructions. In cycles that was 2 per cent in
-  this run and 10 per cent in an earlier one, both under load. The gain in
-  time is small at best for this kernel: its iterations form one
-  dependence chain, which unrolling does not shorten, and that chain is
-  most of the time of a call.
+\item For the loop of varying short length, three mispredictions in ten
+  are gone, for a quarter more instructions. \textbf{It is not faster:}
+  69.9 cycles a call against 68.0, 3 per cent more, the same in each of
+  four runs. The iterations of this kernel form one dependence chain,
+  which unrolling does not shorten, and that chain is most of the time of
+  a call.
 \item For the loop of 20 iterations the split remainder was chosen but
   never runs: 20 is a multiple of the unroll factor, 4. The code is
   larger and the counts are identical.
@@ -779,7 +814,7 @@ kernels, for the baseline x86-64 target and for \flag{-march=native}.
 
 With \flag{-march=native} (AVX2) the vectorizer vectorizes the interleaved
 kernels with shuffles, 18 in the pairs kernel and 44 in the three-byte
-one. Cycles per call (provisional), vectorized against the best of the
+one. Cycles per call, vectorized against the best of the
 scalar variants (as written, unrolled by 8, unrolled by 32):
 
 \begin{center}
@@ -787,20 +822,22 @@ scalar variants (as written, unrolled by 8, unrolled by 32):
 \toprule
 Kernel & 1000 & 20 & 1 to 31 \\
 \midrule
-hash (not vectorizable) & 3898 / 3890 & 54 / 53 & 81 / 62 \\
-axpy & 166 / 1061 & 21 / 34 & 74 / 66 \\
-pairs (18 shuffles) & 327 / 1350 & 34 / 40 & 78 / 72 \\
-three bytes (44 shuffles) & 1391 / 2585 & 52 / 70 & 96 / 115 \\
-count & 637 / 1311 & 34 / 44 & 90 / 85 \\
+hash (not vectorizable) & 3834 / 3831 & 50 / 50 & 66 / 56 \\
+axpy & 153 / 1017 & 20 / 32 & 62 / 55 \\
+pairs (18 shuffles) & 310 / 1086 & 22 / 34 & 60 / 54 \\
+three bytes (44 shuffles) & 1372 / 2378 & 51 / 62 & 74 / 84 \\
+count & 622 / 1106 & 31 / 37 & 69 / 69 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-On this processor vectorization with shuffles is still about twice as fast
-as scalar unrolled code for long loops. For the baseline target, where the
-vectorizer leaves two of the kernels scalar, \flag{-O2} was 27 to 44 per
-cent behind unrolling by 8 or 32 on those two. For trip counts of 1 to 31,
-\flag{-O2} was behind the best scalar variant on four of the five kernels.
+On this processor vectorization with shuffles is still 1.7 to 3.5 times
+as fast as scalar unrolled code for long loops. For the baseline target,
+where the vectorizer leaves two of the kernels scalar, \flag{-O2} was 17
+and 23 per cent behind unrolling by 8 or 32 on those two. For trip counts
+of 1 to 31, \flag{-O2} was behind the best scalar variant on three of the
+five kernels with \flag{-march=native} (11 to 17 per cent), and on all
+five for the baseline target (3 to 17 per cent).
 
 \section{Guidance}
 \label{sec:guidance}
@@ -822,7 +859,9 @@ Option & May help & Hurts \\
   Unclear: fewer branches and instructions, no gain in time measured &
   Was slower on three of five kernels \\
 \flag{-funroll-runtime-min-trip=} &
-  Short loops whose trip count varies &
+  Unclear: on short loops whose trip count varies it removes a
+  misprediction, and was faster on two of five kernels and slower on
+  three &
   Short loops of fixed length; loops just under the threshold lose the
   unrolled copy \\
 \bottomrule
@@ -835,7 +874,7 @@ The direct way is \flag{-fprofile-loop-trip-histogram}
 (Section~\ref{sec:pgo}), which makes the choice for each loop from its own
 trip counts and leaves loops alone for which the profile gives no reason.
 It is itself a prototype: its thresholds are untuned, and on the one
-program measured it removed mispredictions without a clear gain in time.
+program measured it removed mispredictions and was 3 per cent slower.
 Measure before relying on it.
 
 By hand, with the options that apply to every loop:
@@ -893,8 +932,6 @@ These concern the unrolling options. Those of array remapping are in
 Section~\ref{sec:remap-limits}.
 
 \begin{itemize}
-\item \textbf{Measure again on an idle machine.} Every cycle count and time
-  here was taken under load. \texttt{run.sh all} repeats them.
 \item Only x86-64 was measured. AArch64 and RISC-V, where the chain is
   already the default for some or all loops, were not.
 \item No link-time-optimization support for the Clang options, and no
@@ -1037,7 +1074,7 @@ prints the counters \texttt{NumRemapped} (groups of arrays) and
 \subsection{What was measured}
 
 519.lbm\_r, 60 time steps, \flag{-O3 -march=native}, on the machine of
-Section~\ref{sec:measured}, under a load average of about 20. The result
+Section~\ref{sec:measured}, otherwise idle, best of five runs. The result
 file is identical in all four builds.
 
 \begin{center}
@@ -1045,10 +1082,10 @@ file is identical in all four builds.
 \toprule
 Build & Seconds & Cycles per cell & Instructions per cell \\
 \midrule
-Ordinary                              & 3.18 & 155.7 & 350.3 \\
-\flag{-flto}                          & 3.19 & 155.1 & 349.3 \\
-\flag{-flto -farray-remapping}        & 1.28 &  58.7 & 109.3 \\
-Source remapped by hand, \flag{-flto} & 1.33 &  61.3 & 109.2 \\
+Ordinary                              & 3.14 & 154.0 & 350.2 \\
+\flag{-flto}                          & 3.01 & 147.1 & 349.3 \\
+\flag{-flto -farray-remapping}        & 1.22 &  56.2 & 109.3 \\
+Source remapped by hand, \flag{-flto} & 1.21 &  55.4 & 109.2 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -1197,18 +1234,18 @@ into fused operations by default, and that can change the last bits of the
 results compared with the scalar loop. The option
 \path{-ffp-contract=off} keeps them identical, at some cost in speed.
 
-519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, under a load
-average of about 34:
+519.lbm\_r, 60 time steps, \flag{-O3 -march=native -flto}, on the idle
+machine:
 
 \begin{center}
 \begin{tabular}{@{}p{64mm}rrr@{}}
 \toprule
 Build & Seconds & Cycles/cell & Instr./cell \\
 \midrule
-Original                                    & 4.44 & 209.6 & 342.1 \\
-\flag{-fremap-arrays}                       & 3.22 & 141.3 & 340.1 \\
-With the two options: original              & 4.88 & 224.9 & 334.5 \\
-With the two options: \flag{-fremap-arrays} & 2.98 & 128.8 & 140.5 \\
+Original                                    & 3.09 & 151.4 & 342.1 \\
+\flag{-fremap-arrays}                       & 2.02 &  97.1 & 340.0 \\
+With the two options: original              & 2.60 & 126.2 & 334.5 \\
+With the two options: \flag{-fremap-arrays} & 1.50 &  70.3 & 140.4 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -1242,7 +1279,6 @@ the chain.
 \item \texttt{calloc}, \texttt{realloc}, C++ \texttt{new}, sizes computed
   at run time, global and stack arrays, and ThinLTO are not handled.
 \item Debug information is not updated: a debugger shows the old layout.
-\item The times are provisional, like the others in this document.
 \end{itemize}
 
 The tests are four files in
@@ -1261,8 +1297,8 @@ fork, in four commits. Its design is in
 When a function calls several routines in a row and each of them is a loop
 over the same data, the loops are run as one: the data is walked once
 where it was walked once for each routine. This is what makes the Intel
-compiler's build of the simulator libquantum twice as fast as Clang's and
-GCC's.
+compiler's build of the simulator libquantum 1.7 times as fast as Clang's
+and GCC's.
 
 For the loops to become one, the routines have to be inlined, nothing may
 stand between their loops, and the loops must still have the form they
@@ -1412,24 +1448,29 @@ made unconditional.
 libquantum 0.2.4 (\url{https://github.com/steleman/libquantum-0.2.4}),
 the program \texttt{shor 291 371}, built with
 \flag{clang -O3 -flto}, on the machine of Section~\ref{sec:measured},
-under a load average of about 36. The output is the same in every build.
+otherwise idle, best of five runs, with the compiler as it is at the end
+of this work (the changes of Section~\ref{sec:fusion-later} included).
+The output is the same in every build.
 
 \begin{center}
 \begin{tabular}{@{}p{70mm}rr@{}}
 \toprule
 Options & \flag{-march=corei7-avx} & \flag{-march=native} \\
 \midrule
-None                                 & 4.16 s & 4.19 s \\
-\flag{-flto-loop-fusion}             & 2.66 s & 1.95 s \\
-with \flag{-fallow-store-data-races} & 2.61 s & 1.75 s \\
+None                                 & 2.51 s & 3.05 s \\
+\flag{-flto-loop-fusion}             & 1.94 s & 1.37 s \\
+with \flag{-fallow-store-data-races} & 1.82 s & 1.24 s \\
 \midrule
-Intel compiler, 2020 build           & 1.93 s &        \\
+Intel compiler, 2020 build           & 1.47 s &        \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Seven functions are given a version, 61 loops are fused, and 130 stores
-are made unconditional with the second option.
+Eight functions are given a version, 60 loops are fused, and 158 stores
+are made unconditional with the second option. The Intel build is for
+\flag{corei7-avx} only. For that target the fused program executes about
+as many instructions as the Intel build and still takes a quarter longer;
+with AVX2 it is faster than the Intel build.
 
 \subsection{Later changes: other targets, and loops left alone}
 \label{sec:fusion-later}
@@ -1493,9 +1534,7 @@ available: there are no times, and a masked store may cost more on a real
 processor than its one instruction suggests.
 
 libquantum again with all of these, \texttt{shor 291 371}, same output in
-every build. Instructions executed, in units of $10^{10}$; they do not
-depend on the load of the machine, and times are left for the measurement
-on an idle one:
+every build. Instructions executed, in units of $10^{10}$:
 
 \begin{center}
 \begin{tabular}{@{}p{62mm}rrr@{}}
@@ -1511,10 +1550,10 @@ The same before these changes        & 2.91 & 1.47 & --- \\
 \end{tabular}
 \end{center}
 
-The last row is the third row as it was in the table above. The gain is
+The last row is the third row as it was before these changes. The gain is
 on the target without AVX2, where 120 more loops are now vectorized, two
-elements at a time. On that target the time fell from about 2.0 to about
-1.9 seconds on the loaded machine, which is the Intel build's time.
+elements at a time. The times in the table of the previous subsection
+were taken with these changes.
 
 The AArch64 column was run under \texttt{qemu-aarch64} with an instruction
 counter: there are no times for it. With the old store cost the fused
@@ -1604,26 +1643,25 @@ the memory can be written, which it does not for memory reached through a
 pointer. Without the new option the fused loops get a masked store, and
 GCC does not vectorize a masked store of data that is not contiguous.
 
-libquantum, \texttt{shor 291 371}, \flag{-O3 -flto}, under a lighter load
-than the Clang table above, so the seconds of the two tables are not to
-be compared; the output is the same in every build:
+libquantum, \texttt{shor 291 371}, \flag{-O3 -flto}, measured together
+with the Clang table above; the output is the same in every build:
 
 \begin{center}
 \begin{tabular}{@{}p{70mm}rr@{}}
 \toprule
 Options & \flag{-march=corei7-avx} & \flag{-march=native} \\
 \midrule
-None                               & 2.96 s & 2.91 s \\
-\flag{-flto-loop-fusion}           & 2.01 s & 1.53 s \\
-with \flag{-fstore-loaded-memory}  & 2.21 s & 1.56 s \\
+None                               & 2.54 s & 2.45 s \\
+\flag{-flto-loop-fusion}           & 1.88 s & 1.40 s \\
+with \flag{-fstore-loaded-memory}  & 2.05 s & 1.38 s \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 84 loops are fused. With \flag{-fstore-loaded-memory} the fused loops are
 vectorized and execute 43 percent fewer instructions with AVX2, but the
-program is no faster: it is bound by memory traffic, which fusion reduces
-and vectorization does not. For this program the option is not worth its
+program is no faster there, and 9 percent slower without AVX2: it is
+bound by memory traffic, which fusion reduces and vectorization does not. For this program the option is not worth its
 risk. The executable grows from 48 KB to 135 KB. It was run on this one
 program and on three tests, on x86-64 only.
 
@@ -1646,7 +1684,6 @@ program and on three tests, on x86-64 only.
   not be fused.
 \item Full link-time optimization only. Run on x86-64, and for AArch64
   under an emulator; nothing was run on an AArch64 machine.
-\item The times are provisional, like the others in this document.
 \end{itemize}
 
 The tests:
@@ -1938,15 +1975,15 @@ result is the same in all four builds.
 Build & Cycles, $10^{9}$ & Instructions, $10^{9}$ \\
 \midrule
 Clang, before                         & 17.7 & 21.8 \\
-Clang, \flag{-fsplit-loops}           & 11.7 & 13.0 \\
+Clang, \flag{-fsplit-loops}           & 11.6 & 13.0 \\
 Clang, the loop split by hand         & 11.9 & 14.5 \\
 GCC \flag{-O3} (it splits the loop)   & 11.8 & 12.5 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The cycle counts are the best of several runs on a machine under load,
-and are provisional. Three splits are made: on the first test, and on
+The cycle counts are the best of five runs on an idle machine: 4.47
+seconds before and 2.94 with the option. Three splits are made: on the first test, and on
 the second test in each of the two loops that the first split leaves.
 
 \textbf{Checked on other code.} The source files of GCC's execution tests
