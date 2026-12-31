@@ -705,6 +705,12 @@ number of allocations, records, elements and uses.
   It does not ask whether the loops over the arrays would gain, and for a
   program that reads whole records at random places the new layout is
   worse: one cache miss for a record becomes one for each element.
+  The choice can be made in the source: \texttt{\#pragma loopopt noremap}
+  in front of the statement that allocates an array keeps the pass from
+  it, and with \texttt{remap} on some allocations only those arrays are
+  taken. Clang marks the call of \texttt{malloc} with metadata, GCC with a
+  flag of the call statement, and both passes select by it. The options
+  reference describes the pragma.
 \item \textbf{Full link-time optimization only}, with LLVM's linker or a
   linker plugin. Not ThinLTO.
 \item \textbf{The cost in cache misses was measured on one machine.}
