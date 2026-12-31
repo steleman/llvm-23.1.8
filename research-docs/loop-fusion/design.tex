@@ -722,6 +722,21 @@ fused there. No AArch64 machine was available, so there are no times for
 it. The times of Section~\ref{sec:measured} were taken with these
 changes.
 
+\subsection{Choosing in the source}
+
+\emph{What if fusion pays in one place and not in another?} The option
+is for the whole program. \texttt{\#pragma loopopt nofuse}, in front of a
+function, keeps the loops of that function apart; with \texttt{fuse} on
+some functions, only those are taken; and
+\texttt{unconditional\_stores}, in front of one loop or one function,
+says what \flag{-fallow-store-data-races} says for the whole program,
+only where it is known to be safe. A function carries these as
+attributes, which the inliner hands on to the function that the loops end
+up in. On libquantum, \texttt{nofuse} on two functions leaves 19 fused
+loops of 60, and \texttt{fuse} on the same two the other 41, with the same
+output. GCC has the same pragma, with 13 and 71 of its 84. The options
+reference describes it.
+
 \section{The same in GCC}
 \label{sec:gcc}
 

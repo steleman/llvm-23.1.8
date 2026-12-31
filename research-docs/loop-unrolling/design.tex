@@ -438,6 +438,14 @@ through \texttt{CodeGenOptions} and the pass builder because it is small
 and sufficient for a prototype. Its cost is known: the options do not
 reach a link-time optimizer, and they are global to a translation unit.
 
+The second limit was lifted later. A pragma in front of a loop says the
+same for that loop alone:
+\begin{lstlisting}
+#pragma loopopt unroll_remainder(binary) unroll_min_trip(32)
+\end{lstlisting} Clang writes them as loop metadata, and the unroller
+reads the metadata before the options, so they also hold in a link-time
+optimizer. The options reference describes the pragma.
+
 One option with a value, \flag{-funroll-remainder=chain|binary|table},
 was preferred to three booleans, since the layouts exclude one another.
 
