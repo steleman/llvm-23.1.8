@@ -485,6 +485,8 @@ void Advisor::reportRows() {
     if (V != NotWorth)
       OS << "  Option: -flto-loop-fusion (loops are fused if they follow "
             "one another and run the same number of times).\n";
+      OS << "  In the source, to choose where: \"#pragma loopopt fuse\" in "
+            "front of the function that calls the routines, or \"nofuse\".\n";
     printLargest(E.Members);
   }
 }
@@ -563,6 +565,8 @@ void Advisor::reportRoutines() {
     OS << "  " << Why << ".\n";
     if (V != NotWorth)
       OS << "  Option: -flto-loop-fusion.\n";
+      OS << "  In the source, to choose where: \"#pragma loopopt fuse\" in "
+            "front of the function that calls the routines, or \"nofuse\".\n";
     printLoop(Example);
   }
 }
@@ -624,6 +628,8 @@ void Advisor::reportRemapping() {
       OS << "  But " << Cold << ".\n";
     else
       OS << "  Option: -farray-remapping.\n";
+      OS << "  In the source, to choose the arrays: \"#pragma loopopt remap\" "
+            "in front of the statement that allocates one, or \"noremap\".\n";
     printLargest(Sweeping.getArrayRef());
   }
 }
@@ -651,6 +657,8 @@ void Advisor::reportLoops() {
            << " iterations, and no one count is half of those.\n";
         OS << "  Option: -funroll-runtime-min-trip=32 (chosen by itself "
               "with the profile).\n";
+        OS << "  In the source, for this loop only: \"#pragma loopopt "
+              "unroll_min_trip(32)\".\n";
         printLoop(LF);
       }
     }
@@ -688,6 +696,8 @@ void Advisor::reportLoops() {
     if (V != NotWorth)
       OS << "  Option: -floop-unfolding. It makes the code larger by the "
             "peeled iterations.\n";
+      OS << "  In the source, for this loop only: \"#pragma loopopt "
+            "unfold\".\n";
     printLoop(LF);
   }
 
@@ -714,6 +724,8 @@ void Advisor::reportLoops() {
             "much that saves depends on how early that is.\n";
       OS << "  Option: -fsplit-loops. It makes the code larger by a copy of "
             "the loop.\n";
+      OS << "  In the source, for this loop only: \"#pragma loopopt "
+            "split\".\n";
     }
     printLoop(LF);
   }
@@ -744,6 +756,8 @@ void Advisor::reportLoops() {
           "the program did not write.\n";
     OS << "  Option: -fallow-store-data-races, which acts on fused loops "
           "only.\n";
+    OS << "  In the source, for one loop or the loops of one function: "
+          "\"#pragma loopopt unconditional_stores\".\n";
     printLargest(Needs);
   }
   if (!Masked.empty() && AdvisorAll) {

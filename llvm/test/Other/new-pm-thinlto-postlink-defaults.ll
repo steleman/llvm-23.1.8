@@ -115,6 +115,9 @@
 ; CHECK-O-NEXT: Running pass: IndVarSimplifyPass
 ; CHECK-O-NEXT: Running pass: LoopDeletionPass
 ; CHECK-O-NEXT: Running pass: LoopFullUnrollPass
+; CHECK-O23-NEXT: Running pass: LoopSplitPass on foo
+; CHECK-O23-NEXT: Running pass: UnconditionalStoresPass on foo
+; CHECK-O23-NEXT: Running pass: UnswitchUnfoldedLoopsPass on foo
 ; CHECK-O-NEXT: Running pass: SROAPass on foo
 ; CHECK-O23-NEXT: Running pass: VectorCombinePass
 ; CHECK-O23-NEXT: Running pass: MergedLoadStoreMotionPass

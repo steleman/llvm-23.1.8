@@ -3042,6 +3042,18 @@ void CodeGenModule::SetLLVMFunctionAttributesForDefinition(const Decl *D,
                                                            llvm::Function *F) {
   llvm::AttrBuilder B(F->getContext());
 
+  // "#pragma loopopt" for the function.
+  if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D))
+    if (const LoopOptInfo *LO =
+            getContext().getLoopOptFunction(FD->getLocation())) {
+      if (LO->Fuse == LoopOptInfo::On)
+        F->addFnAttr("loopopt-fuse");
+      if (LO->Fuse == LoopOptInfo::Off)
+        F->addFnAttr("loopopt-nofuse");
+      if (LO->UnconditionalStores)
+        F->addFnAttr("unconditional-stores");
+    }
+
   if ((!D || !D->hasAttr<NoUwtableAttr>()) && CodeGenOpts.UnwindTables)
     B.addUWTableAttr(llvm::UWTableKind(CodeGenOpts.UnwindTables));
 

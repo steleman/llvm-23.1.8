@@ -6287,6 +6287,12 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
       CI->getCalledFunction()->getName().starts_with("_Z4sqrt")) {
     SetSqrtFPAccuracy(CI);
   }
+  // "#pragma loopopt remap" and "noremap" mark the allocations of their
+  // statement.
+  if (unsigned Remap = getContext().getLoopOptRemap(Loc))
+    CI->setMetadata(Remap == 1 ? "loopopt.remap" : "loopopt.noremap",
+                    llvm::MDNode::get(getLLVMContext(), {}));
+
   if (callOrInvoke) {
     *callOrInvoke = CI;
     if (CGM.getCodeGenOpts().CallGraphSection) {

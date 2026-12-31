@@ -8075,6 +8075,13 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    options::OPT_fno_lto_loop_fusion, false) &&
       !isFullLTO(Args))
     D.Diag(diag::warn_drv_lto_loop_fusion_needs_full_lto);
+  // "#pragma loopopt" warns where it needs one of these two.
+  if (Args.hasFlag(options::OPT_flto_loop_fusion,
+                   options::OPT_fno_lto_loop_fusion, false))
+    CmdArgs.push_back("-flto-loop-fusion");
+  if (Args.hasFlag(options::OPT_farray_remapping,
+                   options::OPT_fno_array_remapping, false))
+    CmdArgs.push_back("-farray-remapping");
   // With -flto-loop-fusion the loops that may be fused at link time are
   // marked and left as they are; the others are vectorized and unrolled
   // here as always.

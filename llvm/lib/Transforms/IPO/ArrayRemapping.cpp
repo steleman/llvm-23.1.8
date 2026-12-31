@@ -96,7 +96,9 @@ public:
 
   /// Remaps the arrays that the allocation \p Seed belongs to.  Returns
   /// false, with nothing changed, if they cannot be.
-  bool run(CallInst *Seed);
+  /// \p OnlyMarked: the arrays of the program are chosen with
+  /// "#pragma loopopt remap", and only those are taken.
+  bool run(CallInst *Seed, bool OnlyMarked);
 
   /// The allocations that this attempt looked at.
   ArrayRef<CallInst *> seeds() const { return Seeds; }
@@ -716,9 +718,21 @@ bool Remapper::analyze(CallInst *Seed, ArrayRemappingVerdict &V) {
   return V.Possible;
 }
 
-bool Remapper::run(CallInst *Seed) {
+bool Remapper::run(CallInst *Seed, bool OnlyMarked) {
   if (!addSeed(Seed) || !close() || !plan())
     return false;
+  // "#pragma loopopt noremap" on one of the allocations of the array keeps
+  // it as it is.
+  auto Has = [&](const char *Kind) {
+    return any_of(Seeds, [&](CallInst *Call) {
+      return Call->getMetadata(Kind) != nullptr;
+    });
+  };
+  if (Has("loopopt.noremap") || (OnlyMarked && !Has("loopopt.remap"))) {
+    LLVM_DEBUG(dbgs() << "array-remapping: left as it is by "
+                         "'#pragma loopopt'\n");
+    return false;
+  }
   LLVM_DEBUG(dbgs() << "array-remapping: " << Seeds.size()
                     << " allocation(s) of " << AllocBytes
                     << " bytes: " << Records << " records of "
@@ -769,13 +783,17 @@ PreservedAnalyses ArrayRemappingPass::run(Module &M,
             Call->getCalledFunction()->getName() == "malloc")
           Candidates.push_back(Call);
 
+  bool OnlyMarked = any_of(Candidates, [](CallInst *Call) {
+    return Call->getMetadata("loopopt.remap") != nullptr;
+  });
+
   bool Changed = false;
   SmallPtrSet<CallInst *, 8> Done;
   for (CallInst *Seed : Candidates) {
     if (Done.count(Seed))
       continue;
     Remapper R(M, FAM);
-    bool Remapped = R.run(Seed);
+    bool Remapped = R.run(Seed, OnlyMarked);
     Done.insert(R.seeds().begin(), R.seeds().end());
     Done.insert(Seed);
     if (!Remapped)

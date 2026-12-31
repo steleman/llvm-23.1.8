@@ -1676,3 +1676,102 @@ bool Sema::checkCommonAttributeFeatures(const Stmt *S, const ParsedAttr &A,
                                         bool SkipArgCountCheck) {
   return ::checkCommonAttributeFeatures(*this, S, A, SkipArgCountCheck);
 }
+
+//===----------------------------------------------------------------------===//
+// #pragma loopopt
+//===----------------------------------------------------------------------===//
+
+void Sema::ActOnPragmaLoopOpt(SourceLocation Loc, LoopOptPragmaKind Kind,
+                              const LoopOptInfo &Info) {
+  if (Info.Fuse != LoopOptInfo::Unset && !getLangOpts().LTOLoopFusion)
+    Diag(Loc, diag::warn_pragma_loopopt_needs_option)
+        << (Info.Fuse == LoopOptInfo::On ? "fuse" : "nofuse")
+        << "-flto-loop-fusion";
+  if (Info.Remap && !getLangOpts().ArrayRemapping)
+    Diag(Loc, diag::warn_pragma_loopopt_needs_option)
+        << (Info.Remap == 1 ? "remap" : "noremap") << "-farray-remapping";
+
+  switch (Kind) {
+  case LOP_Pop:
+    if (LoopOptRegions.empty())
+      Diag(Loc, diag::warn_pragma_loopopt_pop_without_push);
+    else
+      LoopOptRegions.pop_back();
+    return;
+  case LOP_Push: {
+    LoopOptInfo Region =
+        LoopOptRegions.empty() ? LoopOptInfo() : LoopOptRegions.back();
+    Region.add(Info);
+    LoopOptRegions.push_back(Region);
+    return;
+  }
+  case LOP_Next:
+    // Inside a function the next loop, or for an array the next statement;
+    // outside, the next function that is defined.
+    if (CurContext->isFunctionOrMethod()) {
+      if (LoopOptNextLoop.any())
+        Diag(LoopOptNextLoopLoc, diag::warn_pragma_loopopt_unused);
+      LoopOptNextLoop = Info;
+      LoopOptNextLoopLoc = Loc;
+    } else {
+      LoopOptNextFunction.add(Info);
+    }
+    return;
+  }
+}
+
+void Sema::ActOnLoopOptLoop(SourceLocation Keyword) {
+  LoopOptInfo Info =
+      LoopOptRegions.empty() ? LoopOptInfo() : LoopOptRegions.back();
+  Info.add(LoopOptCurFunction);
+  // "remap" waits for its statement, which may be this loop.
+  unsigned char Remap = LoopOptNextLoop.Remap;
+  LoopOptNextLoop.Remap = 0;
+  Info.add(LoopOptNextLoop);
+  LoopOptNextLoop = LoopOptInfo();
+  LoopOptNextLoop.Remap = Remap;
+  if (Info.anyForLoop())
+    Context.LoopOptLoops[Keyword] = Info;
+}
+
+unsigned Sema::takeLoopOptRemap() {
+  if (!CurContext->isFunctionOrMethod())
+    return 0;
+  unsigned Remap = LoopOptNextLoop.Remap;
+  LoopOptNextLoop.Remap = 0;
+  return Remap;
+}
+
+void Sema::ActOnLoopOptFunctionStart(FunctionDecl *FD) {
+  if (!FD || isLambdaCallOperator(FD))
+    return;
+  LoopOptCurFunction =
+      LoopOptRegions.empty() ? LoopOptInfo() : LoopOptRegions.back();
+  LoopOptCurFunction.add(LoopOptNextFunction);
+  LoopOptNextFunction = LoopOptInfo();
+  if (LoopOptCurFunction.anyForFunction())
+    Context.LoopOptFunctions[FD->getLocation()] = LoopOptCurFunction;
+}
+
+void Sema::ActOnLoopOptFunctionEnd(FunctionDecl *FD, Stmt *Body) {
+  if (!FD || isLambdaCallOperator(FD))
+    return;
+  if (LoopOptNextLoop.any()) {
+    // The pragma is read one token ahead: one that follows the closing
+    // brace was read while this function was still open, and is for the
+    // next function.
+    if (Body && Body->getEndLoc().isValid() &&
+        SourceMgr.isBeforeInTranslationUnit(Body->getEndLoc(),
+                                            LoopOptNextLoopLoc))
+      LoopOptNextFunction.add(LoopOptNextLoop);
+    else
+      Diag(LoopOptNextLoopLoc, diag::warn_pragma_loopopt_unused);
+  }
+  LoopOptNextLoop = LoopOptInfo();
+  // "remap" in front of a function is for the allocations in it.
+  if (LoopOptCurFunction.Remap && Body)
+    Context.LoopOptRemaps.push_back(
+        {SourceRange(FD->getBeginLoc(), Body->getEndLoc()),
+         LoopOptCurFunction.Remap});
+  LoopOptCurFunction = LoopOptInfo();
+}

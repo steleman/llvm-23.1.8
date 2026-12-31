@@ -821,20 +821,19 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
   // A loop with a test that goes one way for good once it has gone that way
   // becomes two loops, the second without the test. Here the loops have
   // their final form but are not yet unrolled or vectorized.
-  if (EnableLoopSplit)
-    FPM.addPass(LoopSplitPass());
+  // Without the option, only the loops that ask for it.
+  FPM.addPass(LoopSplitPass(/*OnlyMarked=*/!EnableLoopSplit));
+
+  // A loop, or a function, that says so may store always what it stores
+  // under a condition to memory that the iteration has loaded.
+  FPM.addPass(UnconditionalStoresPass(/*OnlyMarked=*/true));
 
   // With loop unfolding the peeling above can leave a test in the loop that
   // no longer changes. It is taken out of the loop, so that what was done
   // only when it holds does not stand in the way of the rest.
-  if (loopUnfoldingEnabled()) {
-    LoopPassManager UnfoldLPM;
-    UnfoldLPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial=*/true,
-                                             /*Trivial=*/true,
-                                             /*OnlyUnfolded=*/true));
-    FPM.addPass(createFunctionToLoopPassAdaptor(std::move(UnfoldLPM),
-                                                /*UseMemorySSA=*/false));
-  }
+  // It acts only on loops that unfolding has marked, and is not run on a
+  // function that has none.
+  FPM.addPass(UnswitchUnfoldedLoopsPass());
 
   // Delete small array after loop unroll.
   FPM.addPass(SROAPass(SROAOptions::ModifyCFG));

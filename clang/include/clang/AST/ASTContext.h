@@ -27,6 +27,7 @@
 #include "clang/AST/TemplateName.h"
 #include "clang/AST/Type.h"
 #include "clang/AST/TypeOrdering.h"
+#include "clang/Basic/LoopOptPragma.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/PartialDiagnostic.h"
 #include "clang/Basic/SourceLocation.h"
@@ -221,6 +222,27 @@ struct PFPField {
 /// Holds long-lived AST nodes (such as types and decls) that can be
 /// referred to throughout the semantic analysis of a file.
 class ASTContext : public RefCountedBase<ASTContext> {
+public:
+  /// What "#pragma loopopt" says, by the place of the keyword of a loop, by
+  /// the place of the name of a function that is defined, and, for the
+  /// allocations of arrays, by a range of the source.
+  llvm::DenseMap<SourceLocation, LoopOptInfo> LoopOptLoops;
+  llvm::DenseMap<SourceLocation, LoopOptInfo> LoopOptFunctions;
+  std::vector<std::pair<SourceRange, unsigned char>> LoopOptRemaps;
+
+  const LoopOptInfo *getLoopOptLoop(SourceLocation Keyword) const {
+    auto It = LoopOptLoops.find(Keyword);
+    return It == LoopOptLoops.end() ? nullptr : &It->second;
+  }
+  const LoopOptInfo *getLoopOptFunction(SourceLocation Name) const {
+    auto It = LoopOptFunctions.find(Name);
+    return It == LoopOptFunctions.end() ? nullptr : &It->second;
+  }
+  /// 1 if the allocation at \p Loc is to be remapped, 2 if it is not to
+  /// be, 0 if nothing is said about it.
+  unsigned getLoopOptRemap(SourceLocation Loc) const;
+
+private:
   friend class NestedNameSpecifier;
 
   mutable SmallVector<Type *, 0> Types;

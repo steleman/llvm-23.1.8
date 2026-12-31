@@ -28,6 +28,11 @@ inline constexpr const char *LoopUnfoldedAttribute = "llvm.loop.unfolded";
 /// Whether loop unfolding (-loop-unfolding) is on: see LoopPeel.cpp.
 LLVM_ABI bool loopUnfoldingEnabled();
 
+/// Whether \p L is to be unfolded: the option is on, or the loop asks for it
+/// ("llvm.loop.unfold.enable"), and the loop does not refuse it
+/// ("llvm.loop.unfold.disable").
+LLVM_ABI bool loopUnfoldingWanted(const Loop &L);
+
 /// The number of iterations of \p L after which the variables that it
 /// carries are invariant or linear in its counter, up to \p MaxIterations;
 /// 0 if none becomes so, or if the loop cannot be peeled. With \p Unfold as

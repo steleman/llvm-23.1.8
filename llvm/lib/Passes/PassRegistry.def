@@ -486,7 +486,6 @@ FUNCTION_PASS("loop-data-prefetch", LoopDataPrefetchPass())
 FUNCTION_PASS("loop-distribute", LoopDistributePass())
 FUNCTION_PASS("loop-defer-to-link", LoopDeferToLinkPass())
 FUNCTION_PASS("loop-fusion", LoopFusePass())
-FUNCTION_PASS("loop-split", LoopSplitPass())
 FUNCTION_PASS("loop-load-elim", LoopLoadEliminationPass())
 FUNCTION_PASS("loop-simplify", LoopSimplifyPass())
 FUNCTION_PASS("loop-sink", LoopSinkPass())
@@ -566,7 +565,7 @@ FUNCTION_PASS("stack-protector", StackProtectorPass(*TM))
 FUNCTION_PASS("strip-convergence-intrinsics", StripConvergenceIntrinsicsPass())
 FUNCTION_PASS("strip-gc-relocates", StripGCRelocates())
 FUNCTION_PASS("tailcallelim", TailCallElimPass())
-FUNCTION_PASS("unconditional-stores", UnconditionalStoresPass())
+FUNCTION_PASS("unswitch-unfolded-loops", UnswitchUnfoldedLoopsPass())
 FUNCTION_PASS("transform-warning", WarnMissedTransformationsPass())
 FUNCTION_PASS("trigger-crash-function", TriggerCrashFunctionPass())
 FUNCTION_PASS("trigger-verifier-error", TriggerVerifierErrorPass())
@@ -595,6 +594,14 @@ FUNCTION_PASS("wasm-eh-prepare", WasmEHPreparePass())
 #ifndef FUNCTION_PASS_WITH_PARAMS
 #define FUNCTION_PASS_WITH_PARAMS(NAME, CLASS, CREATE_PASS, PARSER, PARAMS)
 #endif
+FUNCTION_PASS_WITH_PARAMS(
+    "loop-split", "LoopSplitPass",
+    [](bool OnlyMarked) { return LoopSplitPass(OnlyMarked); },
+    parseLoopSplitPassOptions, "only-marked")
+FUNCTION_PASS_WITH_PARAMS(
+    "unconditional-stores", "UnconditionalStoresPass",
+    [](bool OnlyMarked) { return UnconditionalStoresPass(OnlyMarked); },
+    parseUnconditionalStoresPassOptions, "only-marked")
 FUNCTION_PASS_WITH_PARAMS(
     "early-cse", "EarlyCSEPass",
     [](bool UseMemorySSA) { return EarlyCSEPass(UseMemorySSA); },

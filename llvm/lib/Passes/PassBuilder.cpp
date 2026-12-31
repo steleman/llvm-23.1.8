@@ -957,6 +957,15 @@ Expected<bool> parsePostOrderFunctionAttrsPassOptions(StringRef Params) {
       Params, "skip-non-recursive-function-attrs", "PostOrderFunctionAttrs");
 }
 
+Expected<bool> parseLoopSplitPassOptions(StringRef Params) {
+  return PassBuilder::parseSinglePassOption(Params, "only-marked", "LoopSplit");
+}
+
+Expected<bool> parseUnconditionalStoresPassOptions(StringRef Params) {
+  return PassBuilder::parseSinglePassOption(Params, "only-marked",
+                                            "UnconditionalStores");
+}
+
 Expected<bool> parseEarlyCSEPassOptions(StringRef Params) {
   return PassBuilder::parseSinglePassOption(Params, "memssa", "EarlyCSE");
 }

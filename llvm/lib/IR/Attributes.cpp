@@ -2793,6 +2793,12 @@ bool AttributeFuncs::areOutlineCompatible(const Function &A,
 void AttributeFuncs::mergeAttributesForInlining(Function &Caller,
                                                 const Function &Callee) {
   mergeFnAttrs(Caller, Callee);
+  // What "#pragma loopopt" says of the loops of a function goes with them
+  // into the function that they are inlined into.
+  for (const char *Name :
+       {"loopopt-fuse", "loopopt-nofuse", "unconditional-stores"})
+    if (Callee.hasFnAttribute(Name) && !Caller.hasFnAttribute(Name))
+      Caller.addFnAttr(Name);
 }
 
 void AttributeFuncs::mergeAttributesForOutlining(Function &Base,

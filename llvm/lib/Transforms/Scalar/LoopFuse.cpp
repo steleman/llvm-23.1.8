@@ -1869,6 +1869,17 @@ private:
 } // namespace
 
 PreservedAnalyses LoopFusePass::run(Function &F, FunctionAnalysisManager &AM) {
+  // "#pragma loopopt nofuse" keeps the loops of a function apart, and where
+  // some function of the program has "fuse", only those that have it are
+  // taken.
+  if (F.hasFnAttribute("loopopt-nofuse"))
+    return PreservedAnalyses::all();
+  if (!F.hasFnAttribute("loopopt-fuse") &&
+      any_of(*F.getParent(), [](const Function &Other) {
+        return Other.hasFnAttribute("loopopt-fuse");
+      }))
+    return PreservedAnalyses::all();
+
   auto &LI = AM.getResult<LoopAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &DI = AM.getResult<DependenceAnalysis>(F);

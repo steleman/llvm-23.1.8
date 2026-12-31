@@ -1261,6 +1261,12 @@ def warn_pragma_expected_lparen : Warning<
   "missing '(' after '#pragma %0' - ignoring">, InGroup<IgnoredPragmas>;
 def warn_pragma_expected_rparen : Warning<
   "missing ')' after '#pragma %0' - ignoring">, InGroup<IgnoredPragmas>;
+def warn_pragma_loopopt_malformed : Warning<
+  "malformed '#pragma loopopt': expected %0; pragma ignored">,
+  InGroup<IgnoredPragmas>;
+def warn_pragma_loopopt_unknown : Warning<
+  "unknown item '%0' in '#pragma loopopt'; pragma ignored">,
+  InGroup<IgnoredPragmas>;
 def warn_pragma_expected_identifier : Warning<
   "expected identifier in '#pragma %0' - ignored">, InGroup<IgnoredPragmas>;
 def warn_pragma_expected_string : Warning<

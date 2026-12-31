@@ -421,6 +421,32 @@ SmallVector<Metadata *, 4> clang::CodeGen::LoopInfo::createMetadata(
     LoopProperties.push_back(
         MDNode::get(Ctx, MDString::get(Ctx, "llvm.licm.disable")));
 
+  // "#pragma loopopt".
+  auto Flag = [&](StringRef Name) {
+    LoopProperties.push_back(MDNode::get(Ctx, MDString::get(Ctx, Name)));
+  };
+  const LoopOptInfo &LO = Attrs.LoopOpt;
+  if (LO.UnrollRemainder != LoopOptInfo::RemUnset) {
+    static const char *const Layouts[] = {"", "loop", "chain", "binary",
+                                          "table"};
+    LoopProperties.push_back(MDNode::get(
+        Ctx, {MDString::get(Ctx, "llvm.loop.unroll.remainder"),
+              MDString::get(Ctx, Layouts[LO.UnrollRemainder])}));
+  }
+  if (LO.UnrollMinTrip)
+    LoopProperties.push_back(MDNode::get(
+        Ctx, {MDString::get(Ctx, "llvm.loop.unroll.runtime.min_trip"),
+              ConstantAsMetadata::get(ConstantInt::get(
+                  llvm::Type::getInt32Ty(Ctx), LO.UnrollMinTrip))}));
+  if (LO.Split != LoopOptInfo::Unset)
+    Flag(LO.Split == LoopOptInfo::On ? "llvm.loop.split.enable"
+                                     : "llvm.loop.split.disable");
+  if (LO.Unfold != LoopOptInfo::Unset)
+    Flag(LO.Unfold == LoopOptInfo::On ? "llvm.loop.unfold.enable"
+                                      : "llvm.loop.unfold.disable");
+  if (LO.UnconditionalStores)
+    Flag("llvm.loop.unconditional_stores.enable");
+
   assert(!!AccGroup == Attrs.IsParallel &&
          "There must be an access group iff the loop is parallel");
   if (Attrs.IsParallel) {
@@ -468,6 +494,7 @@ void LoopAttributes::clear() {
   PipelineInitiationInterval = 0;
   CodeAlign = 0;
   MustProgress = false;
+  LoopOpt = LoopOptInfo();
 }
 
 clang::CodeGen::LoopInfo::LoopInfo(BasicBlock *Header,
@@ -494,7 +521,8 @@ clang::CodeGen::LoopInfo::LoopInfo(BasicBlock *Header,
       Attrs.UnrollEnable == LoopAttributes::Unspecified &&
       Attrs.UnrollAndJamEnable == LoopAttributes::Unspecified &&
       Attrs.DistributeEnable == LoopAttributes::Unspecified &&
-      Attrs.CodeAlign == 0 && !StartLoc && !EndLoc && !Attrs.MustProgress)
+      Attrs.CodeAlign == 0 && !StartLoc && !EndLoc && !Attrs.MustProgress &&
+      !Attrs.LoopOpt.anyForLoop())
     return;
 
   TempLoopID = MDNode::getTemporary(Header->getContext(), {});

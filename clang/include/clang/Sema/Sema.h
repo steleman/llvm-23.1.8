@@ -2338,6 +2338,26 @@ public:
   /// Called on well formed \#pragma clang optimize.
   void ActOnPragmaOptimize(bool On, SourceLocation PragmaLoc);
 
+  /// "#pragma loopopt": see clang/Basic/LoopOptPragma.h.
+  /// @{
+  /// The regions that are open ("push"), each with all that holds in it.
+  SmallVector<LoopOptInfo, 2> LoopOptRegions;
+  /// What was said for the next loop, the next statement and the next
+  /// function definition, and what holds for the function being parsed.
+  LoopOptInfo LoopOptNextLoop, LoopOptNextFunction, LoopOptCurFunction;
+  SourceLocation LoopOptNextLoopLoc;
+  enum LoopOptPragmaKind { LOP_Next, LOP_Push, LOP_Pop };
+  void ActOnPragmaLoopOpt(SourceLocation Loc, LoopOptPragmaKind Kind,
+                          const LoopOptInfo &Info);
+  /// The parser is at the keyword of a loop.
+  void ActOnLoopOptLoop(SourceLocation Keyword);
+  /// 1 or 2 if the statement that the parser is about to parse was given
+  /// "remap" or "noremap"; the parser adds its range.
+  unsigned takeLoopOptRemap();
+  void ActOnLoopOptFunctionStart(FunctionDecl *FD);
+  void ActOnLoopOptFunctionEnd(FunctionDecl *FD, Stmt *Body);
+  /// @}
+
   /// #pragma optimize("[optimization-list]", on | off).
   void ActOnPragmaMSOptimize(SourceLocation Loc, bool IsOn);
 

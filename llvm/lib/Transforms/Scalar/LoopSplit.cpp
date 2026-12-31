@@ -86,8 +86,14 @@ class Splitter {
 public:
   /// \p LI, \p AC and \p ORE are needed to split, not to look.
   Splitter(Function &F, DominatorTree &DT, LoopInfo *LI, AssumptionCache *AC,
-           OptimizationRemarkEmitter *ORE)
-      : F(F), DT(DT), LI(LI), AC(AC), ORE(ORE) {}
+           OptimizationRemarkEmitter *ORE, bool OnlyMarked = false)
+      : F(F), DT(DT), LI(LI), AC(AC), ORE(ORE), OnlyMarked(OnlyMarked) {}
+  /// Whether \p L may be split at all, by what it says itself.
+  static bool wanted(const Loop &L, bool OnlyMarked) {
+    if (getBooleanLoopAttribute(&L, "llvm.loop.split.disable"))
+      return false;
+    return !OnlyMarked || getBooleanLoopAttribute(&L, "llvm.loop.split.enable");
+  }
   bool run();
   bool find(Loop &L, Candidate &C);
   static bool takes(const Loop &L);
@@ -104,6 +110,7 @@ private:
   LoopInfo *LI;
   AssumptionCache *AC;
   OptimizationRemarkEmitter *ORE;
+  bool OnlyMarked;
 };
 
 /// Whether \p L is small enough, and can be copied.
@@ -425,7 +432,7 @@ bool Splitter::run() {
   for (bool Again = true; Again;) {
     Again = false;
     for (Loop *L : LI->getLoopsInPreorder()) {
-      if (!L->isInnermost())
+      if (!L->isInnermost() || !wanted(*L, OnlyMarked))
         continue;
       unsigned Splits =
           getOptionalIntLoopAttribute(L, SplitCountAttribute).value_or(0);
@@ -496,7 +503,8 @@ bool Splitter::run() {
 
 bool llvm::hasTestThatStopsChanging(Loop &L, DominatorTree &DT,
                                     bool &StaysTrue) {
-  if (!L.isInnermost() || !L.getLoopLatch() || !Splitter::takes(L))
+  if (!L.isInnermost() || !L.getLoopLatch() || !Splitter::takes(L) ||
+      !Splitter::wanted(L, false))
     return false;
   Candidate C;
   Function &F = *L.getHeader()->getParent();
@@ -506,15 +514,26 @@ bool llvm::hasTestThatStopsChanging(Loop &L, DominatorTree &DT,
   return true;
 }
 
+void LoopSplitPass::printPipeline(
+    raw_ostream &OS, function_ref<StringRef(StringRef)> MapClassName2PassName) {
+  static_cast<PassInfoMixin<LoopSplitPass> *>(this)->printPipeline(
+      OS, MapClassName2PassName);
+  OS << '<' << (OnlyMarked ? "only-marked" : "") << '>';
+}
+
 PreservedAnalyses LoopSplitPass::run(Function &F, FunctionAnalysisManager &AM) {
   LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
   if (LI.empty())
+    return PreservedAnalyses::all();
+  if (OnlyMarked &&
+      none_of(LI.getLoopsInPreorder(),
+              [](const Loop *L) { return Splitter::wanted(*L, true); }))
     return PreservedAnalyses::all();
   DominatorTree &DT = AM.getResult<DominatorTreeAnalysis>(F);
   AssumptionCache &AC = AM.getResult<AssumptionAnalysis>(F);
   OptimizationRemarkEmitter &ORE =
       AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
-  if (!Splitter(F, DT, &LI, &AC, &ORE).run())
+  if (!Splitter(F, DT, &LI, &AC, &ORE, OnlyMarked).run())
     return PreservedAnalyses::all();
   PreservedAnalyses PA;
   PA.preserve<DominatorTreeAnalysis>();

@@ -95,6 +95,15 @@ struct ShouldRunExtraSimpleLoopUnswitch
   LLVM_ABI static AnalysisKey Key;
 };
 
+/// Unswitches, on the tests that loop unfolding has made invariant, the
+/// loops that it has marked ("llvm.loop.unfolded"). A function without such
+/// a loop is left as it is, and nothing is computed for it.
+class UnswitchUnfoldedLoopsPass
+    : public PassInfoMixin<UnswitchUnfoldedLoopsPass> {
+public:
+  LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 } // end namespace llvm
 
 #endif // LLVM_TRANSFORMS_SCALAR_SIMPLELOOPUNSWITCH_H

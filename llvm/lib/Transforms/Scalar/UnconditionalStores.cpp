@@ -37,6 +37,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
 
@@ -119,12 +120,22 @@ static BasicBlock *rewrite(BasicBlock *B) {
   return nullptr;
 }
 
+void UnconditionalStoresPass::printPipeline(
+    raw_ostream &OS, function_ref<StringRef(StringRef)> MapClassName2PassName) {
+  static_cast<PassInfoMixin<UnconditionalStoresPass> *>(this)->printPipeline(
+      OS, MapClassName2PassName);
+  OS << '<' << (OnlyMarked ? "only-marked" : "") << '>';
+}
+
 PreservedAnalyses UnconditionalStoresPass::run(Function &F,
                                                FunctionAnalysisManager &AM) {
   LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
+  bool AllOfFunction = !OnlyMarked || F.hasFnAttribute("unconditional-stores");
   SmallVector<BasicBlock *, 16> Blocks;
   for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
+    if (L->isInnermost() &&
+        (AllOfFunction ||
+         getBooleanLoopAttribute(L, "llvm.loop.unconditional_stores.enable")))
       for (BasicBlock *BB : L->blocks())
         Blocks.push_back(BB);
   SmallPtrSet<BasicBlock *, 8> Removed;

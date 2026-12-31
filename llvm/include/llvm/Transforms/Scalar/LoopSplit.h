@@ -53,8 +53,17 @@ class Loop;
 LLVM_ABI bool hasTestThatStopsChanging(Loop &L, DominatorTree &DT,
                                        bool &StaysTrue);
 
+/// With \p OnlyMarked the pass takes only the loops that ask for it
+/// ("llvm.loop.split.enable"). A loop that refuses ("llvm.loop.split.disable")
+/// is never taken.
 class LoopSplitPass : public PassInfoMixin<LoopSplitPass> {
+  bool OnlyMarked;
+
 public:
+  LoopSplitPass(bool OnlyMarked = false) : OnlyMarked(OnlyMarked) {}
+  LLVM_ABI void
+  printPipeline(raw_ostream &OS,
+                function_ref<StringRef(StringRef)> MapClassName2PassName);
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 

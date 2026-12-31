@@ -75,10 +75,19 @@ StmtResult Parser::ParseStatementOrDeclaration(StmtVector &Stmts,
   if (getLangOpts().HLSL)
     MaybeParseMicrosoftAttributes(GNUOrMSAttrs);
 
+  // "#pragma loopopt remap" is for the allocations in this statement.
+  unsigned LoopOptRemap = Actions.takeLoopOptRemap();
+  SourceLocation LoopOptRemapBegin = Tok.getLocation();
+
   StmtResult Res = ParseStatementOrDeclarationAfterAttributes(
       Stmts, StmtCtx, TrailingElseLoc, CXX11Attrs, GNUOrMSAttrs,
       PrecedingLabel);
   MaybeDestroyTemplateIds();
+
+  if (LoopOptRemap)
+    Actions.Context.LoopOptRemaps.push_back(
+        {SourceRange(LoopOptRemapBegin, PrevTokLocation),
+         (unsigned char)LoopOptRemap});
 
   takeAndConcatenateAttrs(CXX11Attrs, std::move(GNUOrMSAttrs));
 
@@ -1757,6 +1766,7 @@ StmtResult Parser::ParseWhileStatement(SourceLocation *TrailingElseLoc,
   assert(Tok.is(tok::kw_while) && "Not a while stmt!");
   SourceLocation WhileLoc = Tok.getLocation();
   ConsumeToken();  // eat the 'while'.
+  Actions.ActOnLoopOptLoop(WhileLoc);
 
   if (Tok.isNot(tok::l_paren)) {
     Diag(Tok, diag::err_expected_lparen_after) << "while";
@@ -1829,6 +1839,7 @@ StmtResult Parser::ParseWhileStatement(SourceLocation *TrailingElseLoc,
 StmtResult Parser::ParseDoStatement(LabelDecl *PrecedingLabel) {
   assert(Tok.is(tok::kw_do) && "Not a do stmt!");
   SourceLocation DoLoc = ConsumeToken();  // eat the 'do'.
+  Actions.ActOnLoopOptLoop(DoLoc);
 
   // C99 6.8.5p5 - In C99, the do statement is a block.  This is not
   // the case for C90.  Start the loop scope.
@@ -1973,6 +1984,7 @@ StmtResult Parser::ParseForStatement(SourceLocation *TrailingElseLoc,
                                      CXXExpansionStmtDecl *ESD) {
   assert(Tok.is(tok::kw_for) && "Not a for stmt!");
   SourceLocation ForLoc = ConsumeToken();  // eat the 'for'.
+  Actions.ActOnLoopOptLoop(ForLoc);
 
   SourceLocation CoawaitLoc;
   if (Tok.is(tok::kw_co_await))

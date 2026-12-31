@@ -55,3 +55,11 @@
 // MARK-NOT: "-fno-unroll-loops"
 // MARK: "-mllvm" "-defer-candidate-loops-to-link"
 // NOMARK-NOT: "-defer-candidate-loops-to-link"
+
+// The compiler is told that the option was given: "#pragma loopopt fuse"
+// warns where it was not.
+// RUN: %clang -### -c -O2 -flto -flto-loop-fusion %s 2>&1 | FileCheck %s --check-prefix=CC1
+// RUN: %clang -### -c -O2 -flto %s 2>&1 | FileCheck %s --check-prefix=NOCC1
+// RUN: %clang -### -c -O2 -flto -flto-loop-fusion -fno-lto-loop-fusion %s 2>&1 | FileCheck %s --check-prefix=NOCC1
+// CC1: "-cc1"{{.*}} "-flto-loop-fusion"
+// NOCC1-NOT: "-flto-loop-fusion"

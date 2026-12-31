@@ -15698,3 +15698,14 @@ void ASTContext::recordOffsetOfEvaluation(const OffsetOfExpr *E) {
   if (FieldDecl *FD = Comp.getField(); isPFPField(FD))
     PFPFieldsWithEvaluatedOffset.insert(FD);
 }
+
+unsigned ASTContext::getLoopOptRemap(SourceLocation Loc) const {
+  if (LoopOptRemaps.empty() || Loc.isInvalid())
+    return 0;
+  Loc = SourceMgr.getExpansionLoc(Loc);
+  // The innermost range is the last that was added.
+  for (const auto &[Range, Kind] : llvm::reverse(LoopOptRemaps))
+    if (SourceMgr.isPointWithin(Loc, Range.getBegin(), Range.getEnd()))
+      return Kind;
+  return 0;
+}

@@ -3815,3 +3815,18 @@ void SimpleLoopUnswitchPass::printPipeline(
   OS << (Trivial ? "" : "no-") << "trivial";
   OS << '>';
 }
+
+PreservedAnalyses UnswitchUnfoldedLoopsPass::run(Function &F,
+                                                 FunctionAnalysisManager &AM) {
+  LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
+  if (none_of(LI.getLoopsInPreorder(), [](const Loop *L) {
+        return getBooleanLoopAttribute(L, LoopUnfoldedAttribute);
+      }))
+    return PreservedAnalyses::all();
+  LoopPassManager LPM;
+  LPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial=*/true, /*Trivial=*/true,
+                                     /*OnlyUnfolded=*/true));
+  return createFunctionToLoopPassAdaptor(std::move(LPM),
+                                         /*UseMemorySSA=*/false)
+      .run(F, AM);
+}

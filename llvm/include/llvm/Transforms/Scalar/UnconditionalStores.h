@@ -25,8 +25,17 @@
 
 namespace llvm {
 
+/// With \p OnlyMarked the pass takes only the loops that ask for it
+/// ("llvm.loop.unconditional_stores.enable") and the loops of functions that
+/// do (the attribute "unconditional-stores").
 class UnconditionalStoresPass : public PassInfoMixin<UnconditionalStoresPass> {
+  bool OnlyMarked;
+
 public:
+  UnconditionalStoresPass(bool OnlyMarked = false) : OnlyMarked(OnlyMarked) {}
+  LLVM_ABI void
+  printPipeline(raw_ostream &OS,
+                function_ref<StringRef(StringRef)> MapClassName2PassName);
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 

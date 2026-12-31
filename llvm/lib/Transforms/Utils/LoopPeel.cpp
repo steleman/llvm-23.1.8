@@ -103,6 +103,13 @@ static cl::opt<bool> EnableLoopUnfolding(
 
 bool llvm::loopUnfoldingEnabled() { return EnableLoopUnfolding; }
 
+bool llvm::loopUnfoldingWanted(const Loop &L) {
+  if (getBooleanLoopAttribute(&L, "llvm.loop.unfold.disable"))
+    return false;
+  return EnableLoopUnfolding ||
+         getBooleanLoopAttribute(&L, "llvm.loop.unfold.enable");
+}
+
 static const char *PeeledCountMetaData = "llvm.loop.peeled.count";
 
 extern cl::opt<bool> ProfcheckDisableMetadataFixes;
@@ -937,11 +944,11 @@ void llvm::computePeelCount(Loop *L, unsigned LoopSize,
   // node, of the counter of one iteration before; it is not to be peeled for
   // again.
   if (MaxPeelCount > DesiredPeelCount &&
-      !(EnableLoopUnfolding && AlreadyPeeled)) {
+      !(loopUnfoldingWanted(*L) && AlreadyPeeled)) {
     // Check how many iterations are useful for resolving Phis
     auto NumPeels = PhiAnalyzer(*L, MaxPeelCount,
-                                EnablePeelingForIV || EnableLoopUnfolding,
-                                EnableLoopUnfolding)
+                                EnablePeelingForIV || loopUnfoldingWanted(*L),
+                                loopUnfoldingWanted(*L))
                         .calculateIterationsToPeel();
     if (NumPeels)
       DesiredPeelCount = std::max(DesiredPeelCount, *NumPeels);
@@ -1576,7 +1583,7 @@ void llvm::peelLoop(Loop *L, unsigned PeelCount, bool PeelLast, LoopInfo *LI,
   // peeled has, in what remains of the loop, the value that it comes in
   // with. For a chain of phi nodes later passes see that by themselves; for
   // a variable assigned under a test that has become invariant they do not.
-  if (EnableLoopUnfolding && !PeelLast && canPeel(Peeled) &&
+  if (loopUnfoldingWanted(*Peeled) && !PeelLast && canPeel(Peeled) &&
       Peeled->getLoopLatch() && Peeled->getHeader()->hasNPredecessors(2)) {
     SmallVector<PHINode *, 4> Invariant;
     PhiAnalyzer(*Peeled, PeelCount, /*PeelForIV=*/true, /*Unfold=*/true)

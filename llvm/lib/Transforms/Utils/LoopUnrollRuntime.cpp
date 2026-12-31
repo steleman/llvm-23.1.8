@@ -959,7 +959,24 @@ bool llvm::UnrollRuntimeLoopRemainder(
   unsigned MinTrip = UnrollRuntimeMinTrip > Count ? UnrollRuntimeMinTrip : 0;
   // What the options do not say, a histogram of the trip counts may.
   bool RemainderByBits = UnrollRemainderBinary;
-  if (UnrollRuntimeUseTripHistogram &&
+  bool RemainderAsTable = UnrollRemainderTable;
+  // What the loop itself says ("#pragma loopopt") comes before both.
+  bool LoopSays = false;
+  if (MDNode *MD = findOptionMDForLoop(L, "llvm.loop.unroll.remainder"))
+    if (MD->getNumOperands() == 2)
+      if (auto *Layout = dyn_cast<MDString>(MD->getOperand(1))) {
+        StringRef Name = Layout->getString();
+        LoopSays = true;
+        UnrollRemainder = Name != "loop";
+        RemainderByBits = Name == "binary";
+        RemainderAsTable = Name == "table";
+      }
+  if (auto Least =
+          getOptionalIntLoopAttribute(L, "llvm.loop.unroll.runtime.min_trip")) {
+    LoopSays = true;
+    MinTrip = unsigned(*Least) > Count ? unsigned(*Least) : 0;
+  }
+  if (!LoopSays && UnrollRuntimeUseTripHistogram &&
       !UnrollRuntimeMinTrip.getNumOccurrences() &&
       !UnrollRemainderBinary.getNumOccurrences() &&
       !UnrollRemainderTable.getNumOccurrences()) {
@@ -1452,7 +1469,7 @@ bool llvm::UnrollRuntimeLoopRemainder(
   // iterations, which is taken the same way.  That is log2(Count) tests and
   // no loop, where the unrolling below makes a test after every iteration.
   bool SplitByBits = false;
-  if (remainderLoop && UnrollRemainder && UnrollRemainderTable &&
+  if (remainderLoop && UnrollRemainder && RemainderAsTable &&
       unrollRemainderAsTable(remainderLoop, Count, ModVal, LI, SE, DT, AC)) {
     LLVM_DEBUG(dbgs() << "Unrolled remainder loop behind a switch\n");
     remainderLoop = nullptr;

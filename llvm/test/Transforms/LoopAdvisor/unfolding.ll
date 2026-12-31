@@ -8,6 +8,7 @@
 ; CHECK-NEXT: After 2 iterations the variables that the loop carries are invariant or linear in its counter.
 ; CHECK-NEXT: Without the option 1 iteration is peeled
 ; CHECK: Option: -floop-unfolding.
+; CHECK-NEXT: In the source, for this loop only: "#pragma loopopt unfold".
 ; CHECK-NEXT: loop: idx,
 
 ; CHECK: Loop unfolding: worth trying

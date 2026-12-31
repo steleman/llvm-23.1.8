@@ -4730,7 +4730,8 @@ def funroll_loops : Flag<["-"], "funroll-loops">, Group<f_Group>,
 def fno_unroll_loops : Flag<["-"], "fno-unroll-loops">, Group<f_Group>,
   HelpText<"Turn off loop unroller">, Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>;
 def flto_loop_fusion : Flag<["-"], "flto-loop-fusion">, Group<f_Group>,
-  Visibility<[ClangOption]>,
+  Visibility<[ClangOption, CC1Option]>,
+  MarshallingInfoFlag<LangOpts<"LTOLoopFusion">>,
   HelpText<"With -flto, fuse the loops of routines that are called one after "
            "another">,
   DocBrief<[{When a function calls several routines in a row and each is a
@@ -4852,7 +4853,8 @@ def fno_lto_loop_fusion : Flag<["-"], "fno-lto-loop-fusion">, Group<f_Group>,
   HelpText<"Do not fuse the loops of routines that are called one after "
            "another (default)">;
 def farray_remapping : Flag<["-"], "farray-remapping">, Group<f_Group>,
-  Visibility<[ClangOption]>,
+  Visibility<[ClangOption, CC1Option]>,
+  MarshallingInfoFlag<LangOpts<"ArrayRemapping">>,
   HelpText<"With -flto, lay out heap arrays that the program uses as arrays "
            "of records as records of arrays">,
   DocBrief<[{Lay out a heap array that the program uses as an array of

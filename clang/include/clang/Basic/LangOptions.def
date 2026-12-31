@@ -274,6 +274,8 @@ LANGOPT(HIPStdPar, 1, 0, NotCompatible, "Enable Standard Parallel Algorithm Acce
 LANGOPT(HIPStdParInterposeAlloc, 1, 0, NotCompatible, "Replace allocations / deallocations with HIP RT calls when Standard Parallel Algorithm Acceleration for HIP is enabled (Experimental)")
 
 LANGOPT(OpenACC           , 1, 0, NotCompatible, "OpenACC Enabled")
+LANGOPT(LTOLoopFusion     , 1, 0, Benign, "-flto-loop-fusion was given")
+LANGOPT(ArrayRemapping    , 1, 0, Benign, "-farray-remapping was given")
 
 LANGOPT(MSVCEnableStdcMacro , 1, 0, NotCompatible, "Define __STDC__ with '-fms-compatibility'")
 LANGOPT(SizedDeallocation , 1, 0, NotCompatible, "sized deallocation")

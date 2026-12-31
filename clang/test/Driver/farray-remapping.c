@@ -28,3 +28,11 @@
 // NOVEC-NOT: warning:
 // LINK: "-plugin-opt=-array-remapping"
 // NOLINK-NOT: "-plugin-opt=-array-remapping"
+
+// The compiler is told that the option was given: "#pragma loopopt remap"
+// warns where it was not.
+// RUN: %clang -### -c -O2 -flto -farray-remapping %s 2>&1 | FileCheck %s --check-prefix=CC1
+// RUN: %clang -### -c -O2 -flto %s 2>&1 | FileCheck %s --check-prefix=NOCC1
+// RUN: %clang -### -c -O2 -flto -farray-remapping -fno-array-remapping %s 2>&1 | FileCheck %s --check-prefix=NOCC1
+// CC1: "-cc1"{{.*}} "-farray-remapping"
+// NOCC1-NOT: "-farray-remapping"

@@ -1111,6 +1111,7 @@ void CodeGenFunction::EmitWhileStmt(const WhileStmt &S,
   llvm::ConstantInt *C = dyn_cast<llvm::ConstantInt>(BoolCondVal);
   bool EmitBoolCondBranch = !C || !C->isOne();
   const SourceRange &R = S.getSourceRange();
+  LoopStack.setLoopOpt(getContext().getLoopOptLoop(S.getWhileLoc()));
   LoopStack.push(LoopHeader.getBlock(), CGM.getContext(), CGM.getCodeGenOpts(),
                  WhileAttrs, SourceLocToDebugLoc(R.getBegin()),
                  SourceLocToDebugLoc(R.getEnd()),
@@ -1227,6 +1228,7 @@ void CodeGenFunction::EmitDoStmt(const DoStmt &S,
   bool EmitBoolCondBranch = !C || !C->isZero();
 
   const SourceRange &R = S.getSourceRange();
+  LoopStack.setLoopOpt(getContext().getLoopOptLoop(S.getDoLoc()));
   LoopStack.push(LoopBody, CGM.getContext(), CGM.getCodeGenOpts(), DoAttrs,
                  SourceLocToDebugLoc(R.getBegin()),
                  SourceLocToDebugLoc(R.getEnd()),
@@ -1294,6 +1296,7 @@ void CodeGenFunction::EmitForStmt(const ForStmt &S,
     ConvergenceTokenStack.push_back(emitConvergenceLoopToken(CondBlock));
 
   const SourceRange &R = S.getSourceRange();
+  LoopStack.setLoopOpt(getContext().getLoopOptLoop(S.getForLoc()));
   LoopStack.push(CondBlock, CGM.getContext(), CGM.getCodeGenOpts(), ForAttrs,
                  SourceLocToDebugLoc(R.getBegin()),
                  SourceLocToDebugLoc(R.getEnd()),
@@ -1439,6 +1442,7 @@ CodeGenFunction::EmitCXXForRangeStmt(const CXXForRangeStmt &S,
     ConvergenceTokenStack.push_back(emitConvergenceLoopToken(CondBlock));
 
   const SourceRange &R = S.getSourceRange();
+  LoopStack.setLoopOpt(getContext().getLoopOptLoop(S.getForLoc()));
   LoopStack.push(CondBlock, CGM.getContext(), CGM.getCodeGenOpts(), ForAttrs,
                  SourceLocToDebugLoc(R.getBegin()),
                  SourceLocToDebugLoc(R.getEnd()));

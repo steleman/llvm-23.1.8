@@ -275,6 +275,16 @@ struct PragmaMSPragma : public PragmaHandler {
                     Token &FirstToken) override;
 };
 
+/// "\#pragma loopopt": see clang/Basic/LoopOptPragma.h.
+struct PragmaLoopOptHandler : public PragmaHandler {
+  PragmaLoopOptHandler(Sema &S) : PragmaHandler("loopopt"), Actions(S) {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                    Token &FirstToken) override;
+
+private:
+  Sema &Actions;
+};
+
 /// PragmaOptimizeHandler - "\#pragma clang optimize on/off".
 struct PragmaOptimizeHandler : public PragmaHandler {
   PragmaOptimizeHandler(Sema &S)
@@ -535,6 +545,9 @@ void Parser::initializePragmaHandlers() {
   OptimizeHandler = std::make_unique<PragmaOptimizeHandler>(Actions);
   PP.AddPragmaHandler("clang", OptimizeHandler.get());
 
+  LoopOptHandler = std::make_unique<PragmaLoopOptHandler>(Actions);
+  PP.AddPragmaHandler(LoopOptHandler.get());
+
   LoopHintHandler = std::make_unique<PragmaLoopHintHandler>();
   PP.AddPragmaHandler("clang", LoopHintHandler.get());
 
@@ -677,6 +690,9 @@ void Parser::resetPragmaHandlers() {
 
   PP.RemovePragmaHandler("clang", OptimizeHandler.get());
   OptimizeHandler.reset();
+
+  PP.RemovePragmaHandler(LoopOptHandler.get());
+  LoopOptHandler.reset();
 
   PP.RemovePragmaHandler("clang", LoopHintHandler.get());
   LoopHintHandler.reset();
@@ -3374,6 +3390,106 @@ void PragmaCommentHandler::HandlePragma(Preprocessor &PP,
 
 // #pragma clang optimize off
 // #pragma clang optimize on
+void PragmaLoopOptHandler::HandlePragma(Preprocessor &PP,
+                                        PragmaIntroducer Introducer,
+                                        Token &FirstToken) {
+  SourceLocation Loc = FirstToken.getLocation();
+  Token Tok;
+  PP.Lex(Tok);
+  auto Ignore = [&](unsigned Diag, StringRef What) {
+    PP.Diag(Tok.is(tok::eod) ? Loc : Tok.getLocation(), Diag) << What;
+    while (Tok.isNot(tok::eod))
+      PP.Lex(Tok);
+  };
+
+  Sema::LoopOptPragmaKind Kind = Sema::LOP_Next;
+  if (Tok.is(tok::identifier)) {
+    if (Tok.getIdentifierInfo()->isStr("push"))
+      Kind = Sema::LOP_Push;
+    else if (Tok.getIdentifierInfo()->isStr("pop"))
+      Kind = Sema::LOP_Pop;
+    if (Kind != Sema::LOP_Next)
+      PP.Lex(Tok);
+  }
+
+  LoopOptInfo Info;
+  bool AnyItem = false;
+  while (Tok.isNot(tok::eod)) {
+    if (Tok.isNot(tok::identifier) || Kind == Sema::LOP_Pop)
+      return Ignore(diag::warn_pragma_loopopt_malformed,
+                    Kind == Sema::LOP_Pop ? "nothing after 'pop'" : "an item");
+    std::string Name = Tok.getIdentifierInfo()->getName().str();
+    PP.Lex(Tok);
+    std::string Arg;
+    bool HasArg = false;
+    if (Tok.is(tok::l_paren)) {
+      PP.Lex(Tok);
+      if (Tok.isNot(tok::identifier) && Tok.isNot(tok::numeric_constant))
+        return Ignore(diag::warn_pragma_loopopt_malformed, "an argument");
+      Arg = PP.getSpelling(Tok);
+      PP.Lex(Tok);
+      if (Tok.isNot(tok::r_paren))
+        return Ignore(diag::warn_pragma_loopopt_malformed, "')'");
+      PP.Lex(Tok);
+      HasArg = true;
+    }
+    unsigned Number = 0;
+    bool IsNumber = HasArg && !StringRef(Arg).getAsInteger(10, Number);
+
+    if (Name == "unroll_remainder") {
+      Info.UnrollRemainder =
+          llvm::StringSwitch<LoopOptInfo::Remainder>(Arg)
+              .Case("loop", LoopOptInfo::RemLoop)
+              .Case("chain", LoopOptInfo::RemChain)
+              .Case("binary", LoopOptInfo::RemBinary)
+              .Case("table", LoopOptInfo::RemTable)
+              .Default(LoopOptInfo::RemUnset);
+      if (Info.UnrollRemainder == LoopOptInfo::RemUnset)
+        return Ignore(diag::warn_pragma_loopopt_malformed,
+                      "'unroll_remainder(loop|chain|binary|table)'");
+    } else if (Name == "unroll_min_trip") {
+      if (!IsNumber || !Number)
+        return Ignore(diag::warn_pragma_loopopt_malformed,
+                      "'unroll_min_trip(N)' with N a positive number");
+      Info.UnrollMinTrip = Number;
+    } else if (Name == "overlap_checks") {
+      // GCC's: the number of run-time overlap tests for a loop.
+      if (!IsNumber)
+        return Ignore(diag::warn_pragma_loopopt_malformed,
+                      "'overlap_checks(N)' with N a number");
+    } else if (HasArg) {
+      return Ignore(diag::warn_pragma_loopopt_malformed,
+                    "no argument for this item");
+    } else if (Name == "split") {
+      Info.Split = LoopOptInfo::On;
+    } else if (Name == "nosplit") {
+      Info.Split = LoopOptInfo::Off;
+    } else if (Name == "unfold") {
+      Info.Unfold = LoopOptInfo::On;
+    } else if (Name == "nounfold") {
+      Info.Unfold = LoopOptInfo::Off;
+    } else if (Name == "fuse") {
+      Info.Fuse = LoopOptInfo::On;
+    } else if (Name == "nofuse") {
+      Info.Fuse = LoopOptInfo::Off;
+    } else if (Name == "unconditional_stores") {
+      Info.UnconditionalStores = true;
+    } else if (Name == "remap" || Name == "noremap") {
+      if (Kind == Sema::LOP_Push)
+        return Ignore(diag::warn_pragma_loopopt_malformed,
+                      "'remap' and 'noremap' without 'push'");
+      Info.Remap = Name == "remap" ? 1 : 2;
+    } else {
+      return Ignore(diag::warn_pragma_loopopt_unknown, Name);
+    }
+    AnyItem = true;
+  }
+  if (Kind != Sema::LOP_Pop && !AnyItem)
+    return Ignore(diag::warn_pragma_loopopt_malformed, "an item");
+
+  Actions.ActOnPragmaLoopOpt(Loc, Kind, Info);
+}
+
 void PragmaOptimizeHandler::HandlePragma(Preprocessor &PP,
                                          PragmaIntroducer Introducer,
                                          Token &FirstToken) {

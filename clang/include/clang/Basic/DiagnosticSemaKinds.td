@@ -1164,6 +1164,15 @@ def err_opencl_invalid_param : Error<
   "declaring function parameter of type %0 is not allowed%select{; did you forget * ?|}1">;
 def err_opencl_invalid_return : Error<
   "declaring function return value of type %0 is not allowed %select{; did you forget * ?|}1">;
+def warn_pragma_loopopt_needs_option : Warning<
+  "'#pragma loopopt %0' has no effect without '%1'">,
+  InGroup<IgnoredPragmas>;
+def warn_pragma_loopopt_pop_without_push : Warning<
+  "'#pragma loopopt pop' without a matching 'push'; pragma ignored">,
+  InGroup<IgnoredPragmas>;
+def warn_pragma_loopopt_unused : Warning<
+  "'#pragma loopopt' is not followed by a loop in this function; "
+  "pragma ignored">, InGroup<IgnoredPragmas>;
 def warn_pragma_options_align_reset_failed : Warning<
   "#pragma options align=reset failed: %0">,
   InGroup<IgnoredPragmas>;

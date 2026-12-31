@@ -11,6 +11,7 @@
 ; CHECK: Loop splitting: worth trying
 ; CHECK-NEXT: The loop has a test that, once it is false, stays false
 ; CHECK: Option: -fsplit-loops.
+; CHECK-NEXT: In the source, for this loop only: "#pragma loopopt split".
 ; CHECK-NEXT: loop: stays_false,
 
 ; CHECK: Loop splitting: worth trying

@@ -14,6 +14,7 @@
 #ifndef LLVM_CLANG_LIB_CODEGEN_CGLOOPINFO_H
 #define LLVM_CLANG_LIB_CODEGEN_CGLOOPINFO_H
 
+#include "clang/Basic/LoopOptPragma.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DebugLoc.h"
@@ -87,6 +88,9 @@ struct LoopAttributes {
 
   /// Value for whether the loop is required to make progress.
   bool MustProgress;
+
+  /// What "#pragma loopopt" says about the loop.
+  LoopOptInfo LoopOpt;
 };
 
 /// Information used when generating a structured loop.
@@ -305,6 +309,12 @@ public:
 
   /// Set no progress for the next loop pushed.
   void setMustProgress(bool P) { StagedAttrs.MustProgress = P; }
+
+  /// Set what "#pragma loopopt" says about the next loop pushed.
+  void setLoopOpt(const LoopOptInfo *Info) {
+    if (Info)
+      StagedAttrs.LoopOpt = *Info;
+  }
 
   /// Returns true if there is LoopInfo on the stack.
   bool hasInfo() const { return !Active.empty(); }
