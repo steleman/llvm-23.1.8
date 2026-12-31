@@ -5895,6 +5895,51 @@ while (i < Length) {
 The load for A[x] is loop invariant, it will not be hoisted out of the loop
 when LICM is disabled.
 
+### Loop transformations for one loop, function or array (#pragma loopopt)
+
+`#pragma loopopt` turns loop transformations that have driver options of
+their own on or off for one loop, for the loops of one function, or for a
+region of a file. The spelling is shared with GCC.
+
+```c
+#pragma loopopt <item> ...        // in a function: the next loop
+                                  // outside: the next function defined
+#pragma loopopt push <item> ...   // from here to the matching pop
+#pragma loopopt pop
+```
+
+| Item | As the option |
+|---|---|
+| `unroll_remainder(loop\|chain\|binary\|table)` | `-funroll-remainder=` |
+| `unroll_min_trip(N)` | `-funroll-runtime-min-trip=N` |
+| `split`, `nosplit` | `-fsplit-loops` |
+| `unfold`, `nounfold` | `-floop-unfolding` |
+| `unconditional_stores` | `-fallow-store-data-races`, for the loop or the function |
+| `fuse`, `nofuse` | which functions `-flto-loop-fusion` takes |
+| `remap`, `noremap` | which arrays `-farray-remapping` takes |
+| `overlap_checks(N)` | GCC's; accepted and ignored |
+
+The items for a loop need no option and act at `-O2` and above. `fuse` and
+`nofuse` are for a function, and `remap` and `noremap` for the allocations
+in the next statement (or, outside a function, in the next function); they
+choose among what `-flto-loop-fusion` and `-farray-remapping` do, which
+still have to be given, and Clang warns where they are not. A function with
+`nofuse` keeps its loops apart, and if some function of the program has
+`fuse`, only those that have it are taken; arrays are chosen by `remap` and
+`noremap` in the same way.
+
+```c
+void scale(double *x, int n) {
+#pragma loopopt unfold split
+  for (int i = 0; i < n; i++)
+    x[i] *= 2.0;
+}
+```
+
+A pragma that is not understood is ignored with a warning
+(`-Wignored-pragmas`). What the pragma says is not kept in a precompiled
+header or a module.
+
 ### Additional Information
 
 For convenience multiple loop hints can be specified on a single line.

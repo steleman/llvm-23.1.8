@@ -78,6 +78,10 @@ Section~\ref{sec:split} describes \emph{loop splitting},
 goes one way for good once it has gone that way. GCC already does this.
 It made the one loop it was measured on a third faster.
 
+Section~\ref{sec:pragma} describes \texttt{\#pragma loopopt}, in Clang
+and in GCC: the same choices as the options, made in the source for one
+loop, one function or one array.
+
 \textbf{To reproduce the two large results}, 519.lbm\_r and libquantum,
 start with Section~\ref{sec:repro}: it has the numbers before and after,
 for x86-64 and AArch64, and the exact commands.
@@ -883,9 +887,10 @@ By hand, with the options that apply to every loop:
 \item From a profile, find the loops that are hot, are unrolled at run
   time, and usually run for few iterations. Whether the trip count varies
   from one execution to the next decides which option could apply.
-\item Because the options act on a whole translation unit, apply one only
-  to the file that holds such a loop, or move the loop to a file of its
-  own.
+\item The options act on a whole translation unit. To apply one to such
+  a loop only, say it in the source, in front of the loop:
+  \texttt{\#pragma loopopt unroll\_remainder(binary)} or
+  \texttt{unroll\_min\_trip(32)} (Section~\ref{sec:pragma}).
 \item Measure the result on the workload. Do not rely on counts of
   instructions or branches: both prototype layouts improve those counts
   without improving the time.
@@ -2019,6 +2024,305 @@ The tests are \path{basic.ll} in \path{llvm/test/Transforms/LoopSplit/},
 \path{splitting.ll} in \path{llvm/test/Transforms/LoopAdvisor/}, and the
 driver test \path{clang/test/Driver/fsplit-loops.c}.
 
+\section{In the source: \texttt{\#pragma loopopt}}
+\label{sec:pragma}
+
+Every option above acts on a whole file, or on a whole program. A file
+usually has more than one loop, and what helps one can hurt another: the
+measurements of Section~\ref{sec:measured} show both for the same option.
+\texttt{\#pragma loopopt} says in the source which loop, which function or
+which array a transformation is meant for, or is not meant for. The loop
+advisor (Section~\ref{sec:advisor}) names the pragma for each place that
+it reports.
+
+The options stay. A program whose source may not be changed, as with the
+SPEC CPU suites, can only be given options.
+
+\textbf{The spelling is the same in Clang and in GCC}, so that a source
+file needs no \texttt{\#ifdef}: each compiler accepts the items of the
+other and does nothing for them. A compiler that knows nothing of the
+pragma ignores it, with a warning under \flag{-Wunknown-pragmas}.
+
+\subsection{The three forms}
+
+\begin{lstlisting}
+#pragma loopopt <item> ...        the next loop, or the next function
+#pragma loopopt push <item> ...   from here on ...
+#pragma loopopt pop               ... to here
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Inside a function} the first form is for \textbf{the next
+  loop}: the \texttt{for}, \texttt{while} or \texttt{do} statement that
+  follows, and not the loops inside it.
+\item \textbf{Outside a function} it is for \textbf{the next function
+  that is defined}, and for every loop in it.
+\item \textbf{\texttt{push} and \texttt{pop}} mark a region of the file.
+  Everything defined in the region is given the items: the functions, and
+  the loops in them. Regions nest, and an inner region adds to the outer
+  one.
+\item Several items may be given in one pragma. What is said nearer to a
+  loop comes on top of what is said further out, item by item.
+\end{itemize}
+
+\begin{lstlisting}
+void scale(double *x, int n)
+{
+#pragma loopopt unfold
+  for (int i = 0; i < n; i++)      /* this loop only */
+    x[i] *= 2.0;
+}
+
+#pragma loopopt nofuse
+void gates(reg *r) { ... }         /* this function */
+
+#pragma loopopt push nosplit unroll_remainder(chain)
+...                                /* everything up to the pop */
+#pragma loopopt pop
+\end{lstlisting}
+
+\subsection{The items}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{43mm}p{52mm}cc@{}}
+\toprule
+Item & Says, as the option & Clang & GCC \\
+\midrule
+\texttt{unroll\_remainder(}\emph{layout}\texttt{)} &
+  \flag{-funroll-remainder=}; the layout is \texttt{loop}, \texttt{chain},
+  \texttt{binary} or \texttt{table} & yes & accepted \\
+\texttt{unroll\_min\_trip(}$N$\texttt{)} &
+  \flag{-funroll-runtime-min-trip=}$N$ & yes & accepted \\
+\texttt{split}, \texttt{nosplit} & \flag{-fsplit-loops} and its negative &
+  yes & accepted \\
+\texttt{unfold}, \texttt{nounfold} & \flag{-floop-unfolding} and its
+  negative & yes & yes \\
+\texttt{unconditional\_stores} & \flag{-fallow-store-data-races} (Clang),
+  \flag{-fstore-loaded-memory} (GCC) & yes & yes \\
+\texttt{overlap\_checks(}$N$\texttt{)} & \flag{-fruntime-overlap-check=}$N$
+  & accepted & yes \\
+\texttt{fuse}, \texttt{nofuse} & which functions \flag{-flto-loop-fusion}
+  takes & yes & yes \\
+\texttt{remap}, \texttt{noremap} & which arrays \flag{-farray-remapping}
+  (Clang) or \flag{-fremap-arrays} (GCC) takes & yes & yes \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+``Accepted'' means that the compiler takes the item, checks its form, and
+does nothing: the transformation is the other compiler's, or, for loop
+splitting, one that GCC does at \flag{-O3} without being asked.
+
+\textbf{The items for a loop} are the first six. They need no option:
+the pragma turns the transformation on for its loop, and the negative
+forms turn it off for a loop where the option is given.
+
+\textbf{\texttt{unconditional\_stores}} may be given for a loop or for a
+function. It carries the caution of the option that it stands for
+(Section~\ref{sec:fusion}): the loop then writes memory that the program
+did not write, which is wrong if another thread writes that memory at the
+same time, or if it cannot be written. Given for one loop that is known to
+be safe, in the place of an option for the whole program, it is the safer
+way to say it.
+
+\textbf{\texttt{fuse} and \texttt{nofuse}} are about a function: the one
+that calls the routines in a row, and holds their loops once they are
+inlined. They choose among what \flag{-flto-loop-fusion} would do, and
+that option still has to be given:
+\begin{itemize}
+\item a function with \texttt{nofuse} keeps its loops apart;
+\item if some function of the program has \texttt{fuse}, only the
+  functions that have it are taken.
+\end{itemize}
+When a function is inlined, what was said of it goes with its loops into
+the function that it is inlined into.
+
+\textbf{\texttt{remap} and \texttt{noremap}} are about an array, not a
+loop, and are put in front of the statement that allocates it; in front
+of a function they are for every allocation in it. They cannot be given
+with \texttt{push}. They choose among what array remapping would do, and
+its option still has to be given:
+\begin{itemize}
+\item an array with \texttt{noremap} on one of its allocations is left as
+  it is;
+\item if some allocation of the program has \texttt{remap}, only the
+  arrays that have it are remapped.
+\end{itemize}
+The pass does not judge profit (Section~\ref{sec:remap-limits}), so this
+is how to keep it from an array that is read a whole record at a time.
+
+\begin{lstlisting}
+#pragma loopopt remap
+  grid = malloc(cells * 20 * sizeof(double));
+#pragma loopopt noremap
+  table = malloc(entries * 8 * sizeof(double));
+\end{lstlisting}
+
+\subsection{Diagnostics}
+
+All are warnings, and a pragma that is not understood is ignored as a
+whole. Clang reports them under \flag{-Wignored-pragmas}, GCC under
+\flag{-Wpragmas}.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{70mm}p{78mm}@{}}
+\toprule
+Case & What is reported \\
+\midrule
+An item that is not one of the table & Unknown item; pragma ignored \\
+A missing or wrong argument, or one where none is taken & Malformed, with
+  what was expected \\
+\texttt{pop} without a \texttt{push} & Reported; ignored \\
+Inside a function, no loop follows before the function ends & The pragma
+  is not followed by a loop in this function \\
+Clang: \texttt{fuse} or \texttt{nofuse} without \flag{-flto-loop-fusion} &
+  Has no effect without the option \\
+Clang: \texttt{remap} or \texttt{noremap} without
+  \flag{-farray-remapping} & Has no effect without the option \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+GCC does not make the last two checks: its two options are given when
+linking, and the compilation of a file does not know of them.
+
+\subsection{How it is carried}
+
+\textbf{Clang and LLVM.}
+\begin{itemize}
+\item A loop: loop metadata, which the passes read before their options.
+\begin{lstlisting}
+llvm.loop.unroll.remainder            "loop", "chain", "binary", "table"
+llvm.loop.unroll.runtime.min_trip     the number
+llvm.loop.split.enable                llvm.loop.split.disable
+llvm.loop.unfold.enable               llvm.loop.unfold.disable
+llvm.loop.unconditional_stores.enable
+\end{lstlisting}
+\item A function: attributes of the function, \texttt{"loopopt-fuse"},
+  \texttt{"loopopt-nofuse"} and\newline \texttt{"unconditional-stores"}.
+\item An allocation: \texttt{!loopopt.remap} or \texttt{!loopopt.noremap}
+  on the call.
+\end{itemize}
+
+\textbf{GCC.}
+\begin{itemize}
+\item A loop: an annotation of the loop's condition, which becomes the
+  field \texttt{loopopt} of the loop.
+\item A function: the attributes \texttt{loopopt fuse}, \texttt{loopopt
+  nofuse} and \texttt{loopopt unconditional stores} of its declaration.
+\item An allocation: a flag of the call statement.
+\end{itemize}
+
+All of it is kept through link-time optimization. In LLVM three passes
+are now in the default pipeline at \flag{-O2} and above in a form that
+takes only the loops that ask: loop splitting and the store pass, with the
+pass parameter \texttt{only-marked}, and the unswitching that follows
+unfolding, as the pass \texttt{unswitch-unfolded-loops}. A function
+without a marked loop is left as it is by all three.
+
+\subsection{Limits}
+
+\begin{itemize}
+\item \textbf{GCC: C only.} In C++ the pragma is reported as not
+  implemented and ignored.
+\item \textbf{Clang: at \flag{-O2} and above.} The \flag{-O1} pipeline
+  does not have the passes.
+\item \textbf{The next loop is the next loop statement.} A loop that a
+  macro expands to counts; a loop made by \texttt{goto} does not.
+\item \textbf{GCC: \texttt{remap} and \texttt{noremap} inside a function
+  are for the next call of \texttt{malloc}} after the pragma, in Clang for
+  the calls in the next statement. For the usual case, the pragma directly
+  in front of the allocation, they are the same.
+\item \textbf{GCC: a \texttt{for} loop without a condition} cannot carry
+  the pragma.
+\item \textbf{Clang: not kept in a precompiled header or a module.} The
+  pragma has to be in a file that is compiled.
+\item A pragma can only ask. Whether the transformation is possible for
+  the loop is decided as with the option, and nothing is reported if it
+  is not; \flag{-Rpass=} in Clang and the dump files of GCC say what was
+  done.
+\end{itemize}
+
+\subsection{What was checked}
+
+\begin{itemize}
+\item \textbf{Clang:} the source files of GCC's execution tests
+  (\path{gcc.c-torture/execute}), each built at \flag{-O3} with the pragma
+  applied to every loop by a region around the whole file:
+  \texttt{split}, \texttt{unfold}, a least trip count of 16, and each of
+  the layouts \texttt{chain}, \texttt{binary} and \texttt{table}. All
+  1,520 programs that build and run behave as without it.
+\item \textbf{That run found an error in an existing option.}
+  \flag{-unroll-runtime-min-trip} with a loop unrolled by two, which is
+  what x86-64 does to small loops at \flag{-O3}, left a remainder of one
+  iteration where every iteration of a short loop had to run. Four of the
+  programs computed something else. It is corrected, with a test; the
+  measurements of Section~\ref{sec:measured} used a factor of 8 and are
+  not affected.
+\item \textbf{libquantum:} with \texttt{nofuse} on two of its functions,
+  Clang fuses 19 loops where it fused 60, and GCC 13 where it fused 84;
+  with \texttt{fuse} on the same two, the other 41 and the other 71. With
+  a region of \texttt{nofuse} around one file, the one that holds the rows
+  of gates, neither fuses any. The output is the same in each case.
+\item \textbf{Two arrays in one program,} for each compiler: with
+  \texttt{remap} on one, or \texttt{noremap} on the other, one is
+  remapped where two were; with \texttt{noremap} on both, none.
+\item \textbf{GCC:} its tests of the tree optimizers, of the
+  interprocedural passes, of link-time optimization and of execution were
+  run with the change; the numbers are in Section~\ref{sec:pragma-gcc}.
+\end{itemize}
+
+\subsection{In GCC}
+\label{sec:pragma-gcc}
+
+The pragma is one more commit on the GCC branch of the loop work, for C.
+\begin{itemize}
+\item The handler is in \path{gcc/c-family/c-pragma.cc}; macros in the
+  pragma are expanded, as in Clang.
+\item A loop carries what was said in a new field, \texttt{loopopt}, which
+  is copied with the loop and written to the link-time files. The passes
+  read it: \path{tree-ssa-loop-unfold.cc}, the if-conversion for
+  \texttt{unconditional\_stores}, and the vectorizer for
+  \texttt{overlap\_checks}.
+\item \textbf{The merging of identical functions takes the pragma into
+  account.} GCC makes one function of two that are the same; two that
+  differ only in what the pragma says of a loop or of an allocation are
+  no longer the same.
+\item Loop unfolding by pragma works at any level from \flag{-O1}, as the
+  pass does with its option.
+\end{itemize}
+
+\textbf{What was run.} GCC's own tests of the tree optimizers, of the
+interprocedural passes, of link-time optimization and of execution, and
+the loop tests of the vectorizer (\texttt{tree-ssa.exp}, \texttt{ipa.exp},
+\texttt{lto.exp}, \texttt{execute.exp}): 36,544 expected passes and no
+unexpected failure. And the source files of its execution tests, each
+built at \flag{-O3} with \texttt{unfold} and
+\texttt{overlap\_checks(100)} on every loop by a region around the whole
+file: all 1,563 programs that build and run behave as without the
+pragma.
+
+The tests, in GCC: \path{gcc.dg/pragma-loopopt-1.c},
+\path{gcc.dg/tree-ssa/loopopt-unfold-1.c} and \path{-2.c},
+\path{gcc.dg/vect/loopopt-overlap-1.c},
+\path{gcc.dg/vect/loopopt-stores-1.c} and
+\path{gcc.dg/ipa/remap-arrays-4.c}.
+
+The tests, in LLVM:
+\begin{itemize}
+\item \path{clang/test/CodeGen/pragma-loopopt.c}
+\item \path{clang/test/Sema/pragma-loopopt.c}
+\item in \path{llvm/test/Transforms/}: \path{LoopSplit/marked.ll},
+  \path{LoopUnroll/loopopt-remainder.ll},
+  \path{LoopUnroll/loopopt-unfold.ll},
+  \path{UnconditionalStores/marked.ll},
+  \path{LoopFusion/loopopt-fuse.ll},
+  \path{ArrayRemapping/pragma.ll},
+  \path{Inline/loopopt-attributes.ll}
+\end{itemize}
+
 \section{The loop advisor}
 \label{sec:advisor}
 
@@ -2032,7 +2336,10 @@ changes nothing.
 
 For array remapping, loop fusion, loop unfolding, loop splitting, a least
 trip count for unrolled loops, and unconditional stores, it says whether the transformation can be
-applied and gives one of three verdicts, with the reason:
+applied and gives one of three verdicts, with the reason. With each entry
+it names the option, and the \texttt{\#pragma loopopt} that says the same
+in the source for the loop, the function or the array of the entry
+(Section~\ref{sec:pragma}):
 
 \begin{center}
 \begin{tabular}{@{}p{34mm}p{114mm}@{}}
