@@ -1396,8 +1396,9 @@ bool llvm::UnrollRuntimeLoopRemainder(
   }
 #endif
 
-  // For unroll factor 2 remainder loop will have 1 iteration.
-  if (Count == 2 && DT && LI && SE) {
+  // For unroll factor 2 remainder loop will have 1 iteration, unless it is
+  // also what runs a loop that is shorter than the least trip count.
+  if (Count == 2 && !MinTrip && DT && LI && SE) {
     // TODO: This code could probably be pulled out into a helper function
     // (e.g. breakLoopBackedgeAndSimplify) and reused in loop-deletion.
     BasicBlock *RemainderLatch = remainderLoop->getLoopLatch();

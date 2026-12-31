@@ -3,6 +3,13 @@
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 | FileCheck %s --check-prefixes=CHECK,DEFAULT
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-runtime-min-trip=32 -unroll-runtime-epilog=false -unroll-remainder | FileCheck %s --check-prefixes=CHECK,MIN
 ; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=8 -unroll-runtime-min-trip=300 | FileCheck %s --check-prefix=NARROW
+; Unrolled by two the remainder is one iteration and no loop; with a least
+; trip count it also runs every loop that is shorter than that, and has to
+; stay a loop.
+; RUN: opt < %s -S -passes=loop-unroll -unroll-runtime -unroll-count=2 -unroll-runtime-min-trip=32 | FileCheck %s --check-prefix=TWO
+; TWO-LABEL: define i64 @hash(
+; TWO: icmp ult i64 %{{.*}}, 31
+; TWO: br i1 %{{.*}}, label %for.body.epil, label
 
 ; With -unroll-runtime-min-trip=N, N above the unroll count, the unrolled
 ; copy of a runtime unrolled loop runs only if the loop has at least N
