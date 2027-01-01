@@ -778,7 +778,9 @@ FUNCTION_PASS_WITH_PARAMS(
 #endif
 LOOPNEST_PASS("loop-flatten", LoopFlattenPass())
 LOOPNEST_PASS("loop-interchange", LoopInterchangePass())
+LOOPNEST_PASS("loop-interchange-marked", LoopInterchangeMarkedPass())
 LOOPNEST_PASS("loop-unroll-and-jam", LoopUnrollAndJamPass())
+LOOPNEST_PASS("loop-unroll-and-jam-forced", LoopUnrollAndJamForcedPass())
 LOOPNEST_PASS("no-op-loopnest", NoOpLoopNestPass())
 #undef LOOPNEST_PASS
 

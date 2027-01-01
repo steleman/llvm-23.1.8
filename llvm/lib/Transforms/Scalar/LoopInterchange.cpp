@@ -19,6 +19,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DependenceAnalysis.h"
 #include "llvm/Analysis/LoopCacheAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -119,6 +120,13 @@ static cl::list<RuleTy> Profitabilities(
                           "work with other options)")));
 
 // Support for the inner-loop reduction pattern.
+static cl::opt<bool> DemotePromotedReductions(
+    "loop-interchange-demote-promoted-reductions", cl::init(true), cl::Hidden,
+    cl::desc("Before looking at a loop nest, put a sum that the innermost "
+             "loop keeps in a register, loaded from memory in front of the "
+             "loop and stored to the same memory behind it, back into that "
+             "memory; undone if no loops are interchanged"));
+
 static cl::opt<bool> EnableReduction2Memory(
     "loop-interchange-reduction-to-mem", cl::init(false), cl::Hidden,
     cl::desc("Support for the inner-loop reduction pattern."));
@@ -365,6 +373,20 @@ static bool isLegalToInterChangeLoops(CharMatrix &DepMatrix,
     // Create temporary DepVector check its lexicographical order
     // before and after swapping OuterLoop vs InnerLoop
     Cur = DepMatrix[Row];
+
+    // A '*' that is the first direction other than '=', with only '=' after
+    // it among the loops, is a '<' here. It stands for '<', '=' and '>'.
+    // With '>' the dependence runs the other way, from Dst to Src, and is
+    // '<' seen from there, with the '=' after it unchanged; with '=' all
+    // directions are '=', and such a dependence is inside one iteration of
+    // every loop, which no interchange changes. This is the vector of an
+    // access that does not move in a loop, such as "c[i][j] += ..." in a
+    // loop over k. The last element is not a direction.
+    auto Loops = MutableArrayRef<char>(Cur).drop_back();
+    auto *FirstOther = find_if(Loops, [](char C) { return C != '='; });
+    if (FirstOther != Loops.end() && *FirstOther == '*' &&
+        all_of(make_range(std::next(FirstOther), Loops.end()), equal_to('=')))
+      *FirstOther = '<';
 
     // If the surrounding loops already ensure that the direction vector is
     // lexicographically positive, nothing within the loop will be able to break
@@ -651,6 +673,168 @@ private:
   const LoopInterchangeLegality &LIL;
 };
 
+/// A sum of the innermost loop of a nest that was put back into memory.
+///
+///   for (j) { s = c[i][j]; for (k) s += a[i][k] * b[k][j]; c[i][j] = s; }
+///
+/// is what "c[i][j] += a[i][k] * b[k][j]" has become by the time the loops
+/// could be interchanged: the load and the store were moved out of the
+/// innermost loop. The value then lives in a register across that loop, and
+/// the loops cannot change places. Here the load and the store go back into
+/// the loop. Every element is still summed in the order it was, so this
+/// needs no reassociation.
+///
+/// A sum that begins with a value that is not loaded, "s = 0; ...; c[i][j] =
+/// s", is not taken: its first store would stand between the loops, which
+/// then are not perfectly nested.
+///
+/// It makes the innermost loop slower if the loops then stay as they are, so
+/// what was taken out is kept, and is put back in that case.
+struct DemotedReduction {
+  struct Saved {
+    Instruction *I;
+    SmallVector<Value *, 2> Operands;
+    /// The instruction that followed it.
+    Instruction *Next;
+  };
+  SmallVector<Saved, 4> Removed;
+  PHINode *Phi = nullptr;
+  LoadInst *NewLoad = nullptr;
+  StoreInst *NewStore = nullptr;
+
+  /// Whether \p L is such a loop: then it is changed.
+  bool demote(Loop &L, AAResults &AA);
+  /// Puts the loop back as it was.
+  void undo();
+  /// The change stays: what was taken out is deleted.
+  void keep();
+
+private:
+  void take(Instruction *I) {
+    Saved S{I, SmallVector<Value *, 2>(I->operands()), I->getNextNode()};
+    I->removeFromParent();
+    I->dropAllReferences();
+    Removed.push_back(std::move(S));
+  }
+};
+
+bool DemotedReduction::demote(Loop &L, AAResults &AA) {
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Exit = L.getUniqueExitBlock();
+  if (!Preheader || !Latch || !Exit || !L.isInnermost() ||
+      !Exit->getSinglePredecessor())
+    return false;
+
+  for (PHINode &R : Header->phis()) {
+    // The value comes into the loop from a load in front of it ...
+    auto *Init = dyn_cast<LoadInst>(R.getIncomingValueForBlock(Preheader));
+    if (!Init || !Init->isSimple() || Init->getParent() != Preheader ||
+        !Init->hasOneUse())
+      continue;
+    // The next value may be any computation without effects: "+", or a
+    // multiplication and addition in one.
+    auto *Next = dyn_cast<Instruction>(R.getIncomingValueForBlock(Latch));
+    if (!Next || isa<PHINode>(Next) || Next->mayReadOrWriteMemory() ||
+        Next->mayHaveSideEffects() || Next->isTerminator() ||
+        !R.hasOneUse() || !L.contains(Next) ||
+        !is_contained(Next->operands(), &R))
+      continue;
+    // ... is computed once in every iteration, at a place that every
+    // iteration comes through ...
+    if (Next->getParent() != Latch && Next->getParent() != Header)
+      continue;
+    // ... and goes from the loop to a store to the same place behind it.
+    PHINode *Closed = nullptr;
+    StoreInst *Final = nullptr;
+    bool Other = false;
+    for (User *U : Next->users()) {
+      if (U == &R)
+        continue;
+      auto *P = dyn_cast<PHINode>(U);
+      if (!P || Closed || P->getParent() != Exit || !P->hasOneUse()) {
+        Other = true;
+        break;
+      }
+      Closed = P;
+      Final = dyn_cast<StoreInst>(P->user_back());
+    }
+    if (Other || !Closed || !Final || !Final->isSimple() ||
+        Final->getParent() != Exit || Final->getValueOperand() != Closed ||
+        Final->getValueOperand()->getType() != Init->getType())
+      continue;
+    Value *Ptr = Final->getPointerOperand();
+    if (Init->getPointerOperand() != Ptr)
+      continue;
+
+    // Nothing between the load and the loop, in the loop, or between the
+    // loop and the store may touch that memory: in the loop the value is
+    // from now on in memory all the time.
+    MemoryLocation Loc = MemoryLocation::get(Init);
+    auto Touches = [&](Instruction &I) {
+      if (&I == Init || &I == Final)
+        return false;
+      if (auto *Load = dyn_cast<LoadInst>(&I))
+        return !Load->isSimple() ||
+               !AA.isNoAlias(Loc, MemoryLocation::get(Load));
+      if (auto *Store = dyn_cast<StoreInst>(&I))
+        return !Store->isSimple() ||
+               !AA.isNoAlias(Loc, MemoryLocation::get(Store));
+      return I.mayReadOrWriteMemory();
+    };
+    bool Touched = false;
+    for (Instruction &I : make_range(Init->getIterator(), Preheader->end()))
+      Touched |= Touches(I);
+    for (BasicBlock *BB : L.blocks())
+      for (Instruction &I : *BB)
+        Touched |= Touches(I);
+    for (Instruction &I : make_range(Exit->begin(), Final->getIterator()))
+      Touched |= Touches(I);
+    if (Touched)
+      continue;
+
+    NewLoad = new LoadInst(Init->getType(), Ptr, R.getName() + ".mem",
+                           /*isVolatile=*/false, Init->getAlign(),
+                           Header->getFirstNonPHIIt());
+    NewLoad->copyMetadata(*Init);
+    NewLoad->setDebugLoc(Init->getDebugLoc());
+    NewStore = new StoreInst(Next, Ptr, /*isVolatile=*/false, Final->getAlign(),
+                             std::next(Next->getIterator()));
+    NewStore->copyMetadata(*Final);
+    NewStore->setDebugLoc(Final->getDebugLoc());
+    Phi = &R;
+    R.replaceAllUsesWith(NewLoad);
+    take(Final);
+    take(Closed);
+    take(&R);
+    take(Init);
+    return true;
+  }
+  return false;
+}
+
+void DemotedReduction::undo() {
+  // In the order opposite to that in which they were taken out, each to
+  // the place where it was: what followed it then is there again.
+  for (Saved &S : reverse(Removed)) {
+    for (unsigned I = 0; I < S.Operands.size(); ++I)
+      S.I->setOperand(I, S.Operands[I]);
+    S.I->insertBefore(S.Next->getIterator());
+  }
+  NewLoad->replaceAllUsesWith(Phi);
+  NewStore->eraseFromParent();
+  NewLoad->eraseFromParent();
+
+  Removed.clear();
+}
+
+void DemotedReduction::keep() {
+  for (Saved &S : Removed)
+    S.I->deleteValue();
+  Removed.clear();
+}
+
 struct LoopInterchange {
   ScalarEvolution *SE = nullptr;
   LoopInfo *LI = nullptr;
@@ -689,6 +873,28 @@ struct LoopInterchange {
   }
 
   bool processLoopList(SmallVectorImpl<Loop *> &LoopList) {
+    // A sum that the innermost loop keeps in a register goes back into
+    // memory for the time being, and for good if loops are interchanged.
+    DemotedReduction Demoted;
+    bool IsDemoted = DemotePromotedReductions && AR &&
+                     Demoted.demote(*LoopList.back(), AR->AA);
+    if (IsDemoted)
+      LLVM_DEBUG(dbgs() << "Put a sum of the innermost loop back into "
+                           "memory\n");
+    bool Changed = processLoopListImpl(LoopList);
+    if (IsDemoted) {
+      if (Changed) {
+        Demoted.keep();
+      } else {
+        LLVM_DEBUG(dbgs() << "No interchange: the sum is in a register "
+                             "again\n");
+        Demoted.undo();
+      }
+    }
+    return Changed;
+  }
+
+  bool processLoopListImpl(SmallVectorImpl<Loop *> &LoopList) {
     bool Changed = false;
 
     // Ensure proper loop nest depth.
@@ -1836,6 +2042,15 @@ static bool canVectorize(const CharMatrix &DepMatrix, unsigned LoopId) {
     if (Dir == '=' || Dir == 'I')
       continue;
 
+    // An access that does not move in this loop, and moves with every loop
+    // around it: a sum, or a store that is repeated. The loop vectorizer
+    // takes such a loop as it is, so this is no reason to move the loop.
+    auto Loops = ArrayRef<char>(Dep).drop_back();
+    if (Dir == '*' && LoopId < Loops.size() &&
+        all_of(Loops.take_front(LoopId), equal_to('=')) &&
+        all_of(Loops.drop_front(LoopId + 1), equal_to('=')))
+      continue;
+
     // DepType being '<' means that this direction vector represents a forward
     // dependency. In principle, a loop with '<' direction can be vectorized in
     // this case.
@@ -2589,12 +2804,20 @@ void LoopInterchangeTransform::adjustLoopLinks() {
   swapBBContents(OuterLoopPreHeader, InnerLoopPreHeader);
 }
 
-PreservedAnalyses LoopInterchangePass::run(LoopNest &LN,
-                                           LoopAnalysisManager &AM,
-                                           LoopStandardAnalysisResults &AR,
-                                           LPMUpdater &U) {
+static PreservedAnalyses runLoopInterchange(LoopNest &LN,
+                                            LoopStandardAnalysisResults &AR,
+                                            LPMUpdater &U, bool OnlyMarked) {
   Function &F = *LN.getParent();
   SmallVector<Loop *, 8> LoopList(LN.getLoops());
+
+  // What the loops of the nest say themselves.
+  bool Asked = false, Refused = false;
+  for (Loop *L : LoopList) {
+    Asked |= getBooleanLoopAttribute(L, "llvm.loop.interchange.enable");
+    Refused |= getBooleanLoopAttribute(L, "llvm.loop.interchange.disable");
+  }
+  if (Refused || (OnlyMarked && !Asked))
+    return PreservedAnalyses::all();
 
   OptimizationRemarkEmitter ORE(&F);
 
@@ -2619,4 +2842,18 @@ PreservedAnalyses LoopInterchangePass::run(LoopNest &LN,
     return PreservedAnalyses::all();
   U.markLoopNestChanged(true);
   return getLoopPassPreservedAnalyses();
+}
+
+PreservedAnalyses LoopInterchangePass::run(LoopNest &LN,
+                                           LoopAnalysisManager &AM,
+                                           LoopStandardAnalysisResults &AR,
+                                           LPMUpdater &U) {
+  return runLoopInterchange(LN, AR, U, /*OnlyMarked=*/false);
+}
+
+PreservedAnalyses
+LoopInterchangeMarkedPass::run(LoopNest &LN, LoopAnalysisManager &AM,
+                               LoopStandardAnalysisResults &AR,
+                               LPMUpdater &U) {
+  return runLoopInterchange(LN, AR, U, /*OnlyMarked=*/true);
 }

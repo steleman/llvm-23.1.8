@@ -1543,11 +1543,7 @@ void PassBuilder::addVectorPasses(OptimizationLevel Level,
     // FIXME: It would be really good to use a loop-integrated instruction
     // combiner for cleanup here so that the unrolling and LICM can be pipelined
     // across the loop nests.
-    // We do UnrollAndJam in a separate LPM to ensure it happens before unroll
-    if (EnableUnrollAndJam && PTO.LoopUnrolling) {
-      FPM.addPass(createFunctionToLoopPassAdaptor(
-          LoopUnrollAndJamPass(static_cast<int>(Level))));
-    }
+    // Unroll and jam was done in front of the vectorizer.
     FPM.addPass(LoopUnrollPass(LoopUnrollOptions(
         static_cast<int>(Level), /*OnlyWhenForced=*/!PTO.LoopUnrolling,
         PTO.ForgetAllSCEVInLoopUnroll)));
@@ -1704,8 +1700,23 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   //        in the simplification pipeline.
   LPM.addPass(LoopDeletionPass());
 
+  // Without the option, only the loop nests that ask for it.
   if (PTO.LoopInterchange)
     LPM.addPass(LoopInterchangePass());
+  else
+    LPM.addPass(LoopInterchangeMarkedPass());
+
+  // Unroll and jam here, in front of the vectorizer: the loops of a nest
+  // that has just been interchanged are in the order in which the inner one
+  // walks memory, and after the vectorizer the inner loop no longer has the
+  // form that the pass takes. Without the option, only the loops that ask
+  // for it.
+  if (PTO.LoopUnrolling) {
+    if (EnableUnrollAndJam)
+      LPM.addPass(LoopUnrollAndJamPass(static_cast<int>(Level)));
+    else
+      LPM.addPass(LoopUnrollAndJamForcedPass(static_cast<int>(Level)));
+  }
 
   OptimizePM.addPass(
       createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));

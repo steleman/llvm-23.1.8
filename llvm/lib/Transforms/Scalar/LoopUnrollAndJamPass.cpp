@@ -393,8 +393,18 @@ tryToUnrollAndJamLoop(Loop *L, DominatorTree &DT, LoopInfo *LI,
 
   // If loop has an unroll count pragma or unrolled by explicitly set count
   // mark loop as unrolled to prevent unrolling beyond that requested.
-  if (UnrollResult != LoopUnrollResult::FullyUnrolled && IsCountSetExplicitly)
+  if (UnrollResult != LoopUnrollResult::FullyUnrolled && IsCountSetExplicitly) {
     L->setLoopAlreadyUnrolled();
+    // What was asked for has been done: the loop is not unrolled and jammed
+    // a second time, and is not reported as one that was left.
+    if (MDNode *LoopID = L->getLoopID()) {
+      LLVMContext &Ctx = L->getHeader()->getContext();
+      L->setLoopID(makePostTransformationMetadata(
+          Ctx, LoopID, {"llvm.loop.unroll_and_jam."},
+          {MDNode::get(Ctx, MDString::get(Ctx,
+                                          "llvm.loop.unroll_and_jam.disable"))}));
+    }
+  }
 
   return UnrollResult;
 }
@@ -448,4 +458,16 @@ PreservedAnalyses LoopUnrollAndJamPass::run(LoopNest &LN,
   if (!AnyLoopRemoved)
     PA.preserve<LoopNestAnalysis>();
   return PA;
+}
+
+PreservedAnalyses
+LoopUnrollAndJamForcedPass::run(LoopNest &LN, LoopAnalysisManager &AM,
+                                LoopStandardAnalysisResults &AR,
+                                LPMUpdater &U) {
+  if (none_of(LN.getLoops(), [](const Loop *L) {
+        return getUnrollMetadataForLoop(L, "llvm.loop.unroll_and_jam.count") ||
+               hasUnrollAndJamEnablePragma(L);
+      }))
+    return PreservedAnalyses::all();
+  return LoopUnrollAndJamPass(OptLevel).run(LN, AM, AR, U);
 }

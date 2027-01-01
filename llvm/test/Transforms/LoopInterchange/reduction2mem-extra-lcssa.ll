@@ -2,7 +2,7 @@
 ; Non-reduction LCSSA PHIs in the inner-loop exit must still be validated
 ; even when a reduction LCSSA PHI is present. Used to crash.
 ;
-; RUN: opt < %s -passes=loop-interchange -loop-interchange-reduction-to-mem \
+; RUN: opt < %s -passes=loop-interchange -loop-interchange-reduction-to-mem -loop-interchange-demote-promoted-reductions=false \
 ; RUN:   -pass-remarks-missed=loop-interchange -pass-remarks-output=%t -S \
 ; RUN:   | FileCheck -check-prefix=IR %s
 ; RUN: FileCheck --input-file=%t %s

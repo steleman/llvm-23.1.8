@@ -82,6 +82,23 @@ void allocate_all(int n) {
   other = malloc(n * 8);
 }
 
+// A loop nest.
+// CHECK-LABEL: define{{.*}} void @nest(
+// CHECK: br label %{{.*}}, !llvm.loop [[INNERMOST:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[OUTER:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[INNERMOST2:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[NOTOUTER:![0-9]+]]
+void nest(double (*restrict c)[100], double (*restrict a)[100], int n) {
+#pragma loopopt interchange
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      c[j][i] += a[j][i];
+#pragma loopopt nointerchange
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      c[j][i] += a[j][i];
+}
+
 // GCC's item is accepted and does nothing here.
 // CHECK-LABEL: define{{.*}} void @gcc_item(
 // CHECK: br label %{{.*}}, !llvm.loop [[GCC:![0-9]+]]
@@ -108,4 +125,8 @@ void gcc_item(int *x, int n) {
 // CHECK-DAG: [[MD_BINARY]] = !{!"llvm.loop.unroll.remainder", !"binary"}
 // CHECK-DAG: [[MD_NOUNFOLD]] = !{!"llvm.loop.unfold.disable"}
 // CHECK-DAG: [[AFTER]] = distinct !{[[AFTER]], [[MP]]}
+// CHECK-DAG: [[OUTER]] = distinct !{[[OUTER]], {{.*}}[[MD_IC:![0-9]+]]}
+// CHECK-DAG: [[MD_IC]] = !{!"llvm.loop.interchange.enable"}
+// CHECK-DAG: [[NOTOUTER]] = distinct !{[[NOTOUTER]], {{.*}}[[MD_NOIC:![0-9]+]]}
+// CHECK-DAG: [[MD_NOIC]] = !{!"llvm.loop.interchange.disable"}
 // CHECK-DAG: [[GCC]] = distinct !{[[GCC]], [[MP]]}

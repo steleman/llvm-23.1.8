@@ -3468,6 +3468,10 @@ void PragmaLoopOptHandler::HandlePragma(Preprocessor &PP,
       Info.Unfold = LoopOptInfo::On;
     } else if (Name == "nounfold") {
       Info.Unfold = LoopOptInfo::Off;
+    } else if (Name == "interchange") {
+      Info.Interchange = LoopOptInfo::On;
+    } else if (Name == "nointerchange") {
+      Info.Interchange = LoopOptInfo::Off;
     } else if (Name == "fuse") {
       Info.Fuse = LoopOptInfo::On;
     } else if (Name == "nofuse") {

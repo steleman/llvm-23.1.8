@@ -21,6 +21,7 @@
 //   unroll_min_trip(N)                          -funroll-runtime-min-trip=
 //   split, nosplit                              -fsplit-loops
 //   unfold, nounfold                            -floop-unfolding
+//   interchange, nointerchange                  -floop-interchange
 //   unconditional_stores                        -fallow-store-data-races
 //   fuse, nofuse                                -flto-loop-fusion
 //   remap, noremap                              -farray-remapping
@@ -53,6 +54,7 @@ struct LoopOptInfo {
   unsigned UnrollMinTrip = 0;
   Tri Split = Unset;
   Tri Unfold = Unset;
+  Tri Interchange = Unset;
   Tri Fuse = Unset;
   /// 0: nothing said; 1: remap; 2: noremap.
   unsigned char Remap = 0;
@@ -61,7 +63,7 @@ struct LoopOptInfo {
   /// Whether anything is said about a loop.
   bool anyForLoop() const {
     return UnrollRemainder != RemUnset || UnrollMinTrip || Split != Unset ||
-           Unfold != Unset || UnconditionalStores;
+           Unfold != Unset || Interchange != Unset || UnconditionalStores;
   }
   /// Whether anything is said about a function.
   bool anyForFunction() const { return Fuse != Unset || UnconditionalStores; }
@@ -77,6 +79,8 @@ struct LoopOptInfo {
       Split = O.Split;
     if (O.Unfold != Unset)
       Unfold = O.Unfold;
+    if (O.Interchange != Unset)
+      Interchange = O.Interchange;
     if (O.Fuse != Unset)
       Fuse = O.Fuse;
     if (O.Remap)

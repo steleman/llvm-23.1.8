@@ -1,10 +1,6 @@
-; Remove 'S' Scalar Dependencies #119345
-; Scalar dependencies are not handled correctly, so they were removed to avoid
-; miscompiles. The loop nest in this test case used to be interchanged, but it's
-; no longer triggering. XFAIL'ing this test to indicate that this test should
-; interchanged if scalar deps are handled correctly.
-;
-; XFAIL: *
+; The accesses here do not move in the innermost loop. Their dependence has
+; the direction '*' there, after '=' for the loops around it, which the
+; legality test takes as '<': the innermost two loops are interchanged.
 
 ; RUN: opt < %s -passes=loop-interchange -verify-dom-info -verify-loop-info -pass-remarks-output=%t -disable-output
 ; RUN: FileCheck -input-file %t %s
