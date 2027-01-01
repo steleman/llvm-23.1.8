@@ -5914,6 +5914,7 @@ region of a file. The spelling is shared with GCC.
 | `unroll_min_trip(N)` | `-funroll-runtime-min-trip=N` |
 | `split`, `nosplit` | `-fsplit-loops` |
 | `unfold`, `nounfold` | `-floop-unfolding` |
+| `interchange`, `nointerchange` | `-floop-interchange`, for the loop nest of the loop |
 | `unconditional_stores` | `-fallow-store-data-races`, for the loop or the function |
 | `fuse`, `nofuse` | which functions `-flto-loop-fusion` takes |
 | `remap`, `noremap` | which arrays `-farray-remapping` takes |
