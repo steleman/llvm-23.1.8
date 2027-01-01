@@ -78,6 +78,11 @@ Section~\ref{sec:split} describes \emph{loop splitting},
 goes one way for good once it has gone that way. GCC already does this.
 It made the one loop it was measured on a third faster.
 
+Section~\ref{sec:interchange} describes \emph{loop interchange}. Two
+changes to LLVM's pass let the Clang option \flag{-floop-interchange}
+take the product of two matrices, which it declined, and make that seven
+times as fast. Unroll and jam comes on top of it.
+
 Section~\ref{sec:pragma} describes \texttt{\#pragma loopopt}, in Clang
 and in GCC: the same choices as the options, made in the source for one
 loop, one function or one array.
@@ -2024,6 +2029,281 @@ The tests are \path{basic.ll} in \path{llvm/test/Transforms/LoopSplit/},
 \path{splitting.ll} in \path{llvm/test/Transforms/LoopAdvisor/}, and the
 driver test \path{clang/test/Driver/fsplit-loops.c}.
 
+\section{Loop interchange}
+\label{sec:interchange}
+
+\subsection{What it does}
+
+Loop interchange makes two loops of a nest change places, so that the
+innermost loop walks memory in the order in which it lies. The textbook
+case is the product of two matrices:
+
+\begin{lstlisting}
+for (i = 0; i < N; i++)
+  for (j = 0; j < N; j++)
+    for (k = 0; k < N; k++)
+      c[i][j] += a[i][k] * b[k][j];
+\end{lstlisting}
+
+The innermost loop goes down a column of \texttt{b}, one row of memory
+apart at every step. With the loops over \texttt{j} and \texttt{k}
+interchanged it goes along a row of \texttt{b} and a row of \texttt{c},
+and can be vectorized.
+
+Both compilers have the transformation: in GCC it is on at \flag{-O3}, and
+LLVM has a pass for it behind the Clang option \flag{-floop-interchange},
+which is off by default. \textbf{Neither took this loop nest.} GCC's pass
+declines it, and GCC vectorizes the middle loop in its place, several
+columns at a time, which made it three to twelve times as fast as Clang. LLVM's pass declined it for two reasons, and this work removes both:
+
+\begin{itemize}
+\item \textbf{The sum is in a register by then.} An earlier pass has
+  moved the load of \texttt{c[i][j]} in front of the innermost loop and
+  the store behind it, which is right if the loops stay as they are. A
+  value that lives in a register across the innermost loop cannot be
+  carried to another loop order. The pass now puts the load and the store
+  back into the loop before it looks at a nest, and takes them out again,
+  exactly as they were, if it interchanges nothing.
+\item \textbf{The dependence of \texttt{c[i][j]} on itself was taken as
+  unknown.} The element does not move in the innermost loop, and the
+  dependence analysis reports ``any direction'' for a loop in which an
+  access does not move. The pass refused every nest with such a
+  dependence. For a dependence that is the same element in all the loops
+  around it, ``any direction'' in that one loop can only mean a later
+  iteration, and the legality test now takes it as that.
+\end{itemize}
+
+\textbf{No reassociation is involved.} Each element of \texttt{c} is
+still summed in the same order, over \texttt{k} from first to last, so
+the results are the same to the last bit, and no option for fast
+arithmetic is needed. A sum in one place that both loops contribute to,
+as in \texttt{s += a[i][j]}, would be added in another order; that is
+still refused.
+
+\subsection{The options}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\flag{-floop-interchange} & Clang and GCC: runs loop interchange. An
+  existing option of both; in GCC it is on at \flag{-O3}, in Clang it is
+  off at every level. \\
+\flag{-fno-loop-interchange} & Turns it off. \\
+\texttt{\#pragma loopopt interchange} & Clang and GCC: for the loop nest
+  of the loop that follows, without the option
+  (Section~\ref{sec:pragma}). \\
+\texttt{\#pragma loopopt nointerchange} & Keeps a loop nest as it is
+  where the option is given. \\
+\flag{-loop-interchange-demote-}\newline\flag{promoted-reductions} & LLVM:
+  the step that puts a sum back into memory. On by default;
+  \flag{=false} turns it off. \\
+\flag{-passes=loop-interchange-marked} & \texttt{opt}: the pass for the
+  nests that ask for it only. It is in the default pipeline where the
+  pass itself is not. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In LLVM a loop carries the pragma as the loop metadata
+\texttt{llvm.loop.interchange.enable} or
+\texttt{llvm.loop.interchange.disable}, on any loop of the nest.
+
+\subsection{What was measured}
+
+Loop nests of 700 by 700 elements (600 columns for the rectangular one),
+\flag{-O3 -march=native}, on the machine of Section~\ref{sec:measured},
+otherwise idle, best of five runs. Seconds:
+
+\begin{center}
+\begin{tabular}{@{}p{58mm}rrr@{}}
+\toprule
+Loop nest & Clang & Clang, \flag{-floop-interchange} & GCC \\
+\midrule
+Product of two matrices, \texttt{double} & 0.312 & 0.043 & 0.049 \\
+The same, \texttt{float}                 & 0.309 & 0.023 & 0.026 \\
+The same, 64-bit integers                & 0.204 & 0.065 & 0.066 \\
+Rectangular                              & 0.266 & 0.039 & 0.043 \\
+Triangular (\texttt{k} from \texttt{i+1}) & 0.146 & 0.020 & 0.034 \\
+\midrule
+Written with \texttt{s = 0; ...; c[i][j] = s} & 0.311 & 0.311 & 0.048 \\
+Product with its own transpose           & 0.131 & 0.131 & 0.066 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Three to thirteen times as fast} for the five nests that are
+  interchanged, and level with GCC or ahead of it. The last two are not
+  interchanged: the first for the reason given under the limits below,
+  the second because its innermost loop already walks along rows.
+\item \textbf{With 1024 rows and columns:} 3.19 seconds before and 0.17
+  after, where GCC takes 0.78. The rows of \texttt{b} are then a power of
+  two apart, and going down a column is at its worst.
+\item \textbf{The results are the same to the last bit} in every row,
+  compared with the loops compiled without optimization, for sixteen loop
+  nests of this kind.
+\item \textbf{Checked on other code:} the source files of GCC's execution
+  tests (\path{gcc.c-torture/execute}), each built at \flag{-O3} with
+  \flag{-floop-interchange} and with unroll and jam for every nest: all
+  1,520 programs that build and run behave as without.
+\end{itemize}
+
+\subsection{Unroll and jam on top of it}
+\label{sec:jam}
+
+The paper that this started from (Section~\ref{sec:interchange-paper})
+builds its fast kernels by a second step: the loop around the innermost
+one is unrolled, and the copies of the innermost loop are run as one
+(``unroll and jam''). For the product of two matrices that loads and
+stores each element of \texttt{c} once for several terms, where it was
+once for each. The order of the additions stays the same.
+
+LLVM has a pass for it, and Clang a pragma, \texttt{\#pragma
+unroll\_and\_jam(}$N$\texttt{)}. \textbf{Neither had an effect:} the pass
+was off, and where it was turned on it ran behind the vectorizer, where
+the inner loop no longer has a form that it takes. Two changes:
+
+\begin{itemize}
+\item \textbf{The pass runs in front of the vectorizer}, directly behind
+  loop interchange, so that a nest that has just been interchanged is
+  unrolled and jammed in its new order.
+\item \textbf{Clang's pragma now works without an option.} The pass is in
+  the default pipeline for the loops that carry the pragma, and only for
+  those. A loop that has been unrolled and jammed is marked, so that it is
+  not taken twice and not reported as missed.
+\end{itemize}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option & Effect \\
+\midrule
+\texttt{\#pragma unroll\_and\_jam(}$N$\texttt{)} & Clang, existing: in
+  front of the outer of two loops, unrolls it $N$ times into the inner
+  one. Effective now. \\
+\flag{-mllvm -enable-unroll-and-jam} & LLVM, existing: the pass for every
+  loop nest, by the choice of the target. With
+  \flag{-mllvm -allow-unroll-and-jam} also for targets that do not choose
+  it, such as x86-64. \\
+\flag{-passes=loop-unroll-and-jam-forced} & \texttt{opt}: the pass for the
+  loops that carry the pragma only. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}
+for (i = 0; i < N; i++) {
+#pragma unroll_and_jam(8)
+  for (k = 0; k < N; k++)
+    for (j = 0; j < N; j++)
+      c[i][j] += a[i][k] * b[k][j];
+}
+\end{lstlisting}
+
+\textbf{The gain is small.} On the interchanged product, by the pragma:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Rows and columns & Interchanged & Unrolled by 4 & Unrolled by 8 \\
+\midrule
+700  & 0.042 s & 0.040 s & 0.038 s \\
+1024 & 0.133 s & \multicolumn{2}{c}{0.120 to 0.122 s, unrolled by hand} \\
+2048 & 1.93 s  & \multicolumn{2}{c}{1.62 to 1.64 s, unrolled by hand} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Five to ten per cent where the matrices fit in the cache, and about
+fifteen where they do not. It is left to the pragma for that reason:
+nothing is unrolled and jammed unless the source asks for it. GCC has the
+transformation at \flag{-O3} (\flag{-floop-unroll-and-jam}) and was not
+changed.
+
+What the large case lacks is something else. At 2048 rows a
+multiplication and addition takes nearly twice as long as at 1024: the
+matrices no longer fit in the cache, and the whole of \texttt{b} is
+walked for every row of \texttt{c}. The remedy for that is to cut the
+loops into blocks that fit (tiling), which is the first step of the
+paper's method, and which neither compiler does by default.
+
+\subsection{Guidance and limits}
+
+\begin{itemize}
+\item \textbf{Use it for loop nests over arrays of two or more
+  dimensions whose innermost loop does not walk along a row.} The pass
+  decides by a model of the cache and, where that has no answer, by the
+  order of the subscripts.
+\item \textbf{A sum that starts from a value is not taken:}
+\begin{lstlisting}
+s = 0;
+for (k = 0; k < N; k++) s += a[i][k] * b[k][j];
+c[i][j] = s;
+\end{lstlisting}
+  To interchange this, the loop over \texttt{j} would first have to be
+  cut in two, one that sets \texttt{c[i][j]} and one that adds to it, and
+  the pass does not do that. Writing \texttt{c[i][j] += ...} in the
+  source, after setting the elements in a loop of their own, is taken.
+\item \textbf{The loops have to be perfectly nested:} nothing but the
+  inner loop in the body of the outer one.
+\item \textbf{The innermost loop may store only to the place of the
+  sum}, and to places that are known not to overlap it.
+\item In Clang the option is off by default, as before; only the pragma
+  and the option turn it on.
+\end{itemize}
+
+\subsection{Where it comes from}
+\label{sec:interchange-paper}
+
+Two papers were read for this, and neither describes a transformation
+that a compiler could take over as it is:
+
+\begin{quote}
+D.~Barthou, S.~Donadio, P.~Carribault, A.~Duchateau and W.~Jalby,
+\emph{Loop Optimization using Hierarchical Compilation and Kernel
+Decomposition}, International Symposium on Code Generation and
+Optimization (CGO), 2007.
+
+\url{https://www.labri.fr/perso/barthou/ps/cgo07.pdf}
+\end{quote}
+
+\begin{quote}
+P.~Schaad, T.~Ben-Nun, P.~Iff and T.~Hoefler, \emph{Inductive Loop
+Analysis for Practical HPC Application Optimization}, 2025.
+
+\url{https://htor.inf.ethz.ch/publications/img/2025_schaad_SILO.pdf}
+\end{quote}
+
+\begin{itemize}
+\item \textbf{The first} is a method for tuning linear algebra: it
+  generates many variants of a loop nest at the source level, cuts them
+  into small kernels, times the kernels on the machine, and assembles the
+  fastest. A compiler has neither the search nor the measurements. Its
+  starting point, that compilers do poorly on the plain product of two
+  matrices, held for Clang and is what this section corrects.
+\item \textbf{The second} has three techniques. Parallelizing loops with
+  dependences between iterations is outside single-thread optimization.
+  Stepping a pointer in the place of recomputing an index is what both
+  compilers already do. Its opening example, an operator with strides
+  that are parameters, is vectorized by both compilers as they are now.
+  Prefetching where the stride changes gave three to nine per cent for
+  Clang in the paper's own table, and was not pursued.
+\end{itemize}
+
+The tests:
+\begin{itemize}
+\item \path{llvm/test/Transforms/LoopInterchange/demote-promoted-reduction.ll}
+\item \path{llvm/test/Transforms/LoopInterchange/marked.ll}
+\item \path{llvm/test/Transforms/LoopUnrollAndJam/forced.ll}
+\item for the pragma, \path{clang/test/CodeGen/pragma-loopopt.c}
+\item in GCC, \path{gcc.dg/tree-ssa/loopopt-interchange-1.c} and
+  \path{-2.c}
+\end{itemize}
+
 \section{In the source: \texttt{\#pragma loopopt}}
 \label{sec:pragma}
 
@@ -2098,6 +2378,8 @@ Item & Says, as the option & Clang & GCC \\
   yes & accepted \\
 \texttt{unfold}, \texttt{nounfold} & \flag{-floop-unfolding} and its
   negative & yes & yes \\
+\texttt{interchange}, \texttt{nointerchange} & \flag{-floop-interchange}
+  and its negative, for the loop nest of the loop & yes & yes \\
 \texttt{unconditional\_stores} & \flag{-fallow-store-data-races} (Clang),
   \flag{-fstore-loaded-memory} (GCC) & yes & yes \\
 \texttt{overlap\_checks(}$N$\texttt{)} & \flag{-fruntime-overlap-check=}$N$
@@ -2114,7 +2396,7 @@ Item & Says, as the option & Clang & GCC \\
 does nothing: the transformation is the other compiler's, or, for loop
 splitting, one that GCC does at \flag{-O3} without being asked.
 
-\textbf{The items for a loop} are the first six. They need no option:
+\textbf{The items for a loop} are the first seven. They need no option:
 the pragma turns the transformation on for its loop, and the negative
 forms turn it off for a loop where the option is given.
 
@@ -2198,6 +2480,7 @@ llvm.loop.unroll.remainder            "loop", "chain", "binary", "table"
 llvm.loop.unroll.runtime.min_trip     the number
 llvm.loop.split.enable                llvm.loop.split.disable
 llvm.loop.unfold.enable               llvm.loop.unfold.disable
+llvm.loop.interchange.enable          llvm.loop.interchange.disable
 llvm.loop.unconditional_stores.enable
 \end{lstlisting}
 \item A function: attributes of the function, \texttt{"loopopt-fuse"},
