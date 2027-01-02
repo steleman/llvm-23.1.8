@@ -23,7 +23,7 @@ the remainder of runtime-unrolled loops, array remapping,\\
 and loop fusion at link time}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{29 December 2026}
+\date{2 January 2027}
 
 \begin{document}
 \maketitle
@@ -2238,16 +2238,8 @@ paper's method, and which neither compiler does by default.
   dimensions whose innermost loop does not walk along a row.} The pass
   decides by a model of the cache and, where that has no answer, by the
   order of the subscripts.
-\item \textbf{A sum that starts from a value is not taken:}
-\begin{lstlisting}
-s = 0;
-for (k = 0; k < N; k++) s += a[i][k] * b[k][j];
-c[i][j] = s;
-\end{lstlisting}
-  To interchange this, the loop over \texttt{j} would first have to be
-  cut in two, one that sets \texttt{c[i][j]} and one that adds to it, and
-  the pass does not do that. Writing \texttt{c[i][j] += ...} in the
-  source, after setting the elements in a loop of their own, is taken.
+\item \textbf{A sum that starts from a value is taken} since
+  2~January 2027; see Section~\ref{sec:interchange-start}.
 \item \textbf{The loops have to be perfectly nested:} nothing but the
   inner loop in the body of the outer one.
 \item \textbf{The innermost loop may store only to the place of the
@@ -2255,6 +2247,127 @@ c[i][j] = s;
 \item In Clang the option is off by default, as before; only the pragma
   and the option turn it on.
 \end{itemize}
+
+\subsection{A sum that starts from a value}
+\label{sec:interchange-start}
+
+The matrix product is written in three more ways than with
+\texttt{+=} alone, and in all three the statement that sets the start of
+the sum stands between the loops, so that they are not perfectly nested:
+
+\begin{lstlisting}
+for (i ...) for (j ...) {
+  c[i][j] = 0;                                  /* the start */
+  for (k ...) c[i][j] += a[i][k] * b[k][j];     /* the sum   */
+}
+
+  double s = 0;                 d[i][j] *= beta;
+  for (k ...) s += ...;         for (k ...) d[i][j] += ...;
+  c[i][j] = s;
+\end{lstlisting}
+
+\textbf{What the pass now does.} It distributes the nest. A copy of it
+that runs in front keeps the start and loses the innermost loop; the nest
+itself loses the start:
+
+\begin{lstlisting}
+for (i ...) for (j ...) c[i][j] = 0;
+for (i ...) for (j ...) for (k ...) c[i][j] += a[i][k] * b[k][j];
+\end{lstlisting}
+
+The second nest is the form of Section~\ref{sec:interchange}, and its
+two inner loops change places. Every element is still summed in the
+order it was, so the results are the same to the last bit.
+
+\textbf{When.} All of these must hold:
+
+\begin{itemize}
+\item nothing in the start depends on the sum of an earlier element
+  (\texttt{c[i][j] = c[i][j-1] / 2} in front of the loop stops it);
+\item the compiler knows which arrays overlap: arrays that are
+  variables, or pointers marked \texttt{restrict};
+\item the sum is the only thing in the innermost loop that writes its
+  element;
+\item the rest of the nest does nothing with memory.
+\end{itemize}
+
+\textbf{If no loops change places afterwards, the nest is put back as it
+was}, to the letter. \flag{-mllvm -loop-interchange-distribute-start=false}
+turns the step off.
+
+\textbf{Measured} on an idle machine, x86-64, \flag{-O3 -march=native},
+one thread, 1024 by 1024 \texttt{double}, each of the three forms alone;
+results identical to \flag{-O0}:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Build & Seconds \\
+\midrule
+Clang                                        & 3.28 \\
+Clang, \flag{-floop-interchange}, before     & 3.28 \\
+Clang, \flag{-floop-interchange}, now        & 0.20 \\
+Clang with Polly (\flag{-mllvm -polly})      & 0.23 \\
+GCC 16.2.1, before                           & 0.78 \\
+GCC 16.2.1, now (two of the three forms)     & 0.17 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+At 700 by 700 the same builds take 0.31, 0.31, 0.06, 0.11, 0.05 and 0.05
+seconds.
+
+\textbf{Checked:} the 1,520 programs of GCC's torture tests that Clang
+builds give the same output with \flag{-floop-interchange} as at
+\flag{-O0}. The test is
+\path{llvm/test/Transforms/LoopInterchange/distribute-start.ll}: the
+forms above, a nest that must be left, and one that is distributed and
+put back.
+
+\textbf{Not taken:}
+
+\begin{itemize}
+\item \textbf{Pointers that may overlap.} A function that gets its
+  arrays as plain pointers, or from an allocator the compiler cannot see
+  into, is left alone: the compiler would need a test at run time that
+  the arrays are apart, and the pass has none. This is why the kernels
+  of PolyBench (Section~\ref{sec:polly}) are not helped.
+\item \textbf{Rows whose length is known only at run time}
+  (\texttt{double (*c)[n]}): the dependence analysis cannot tell the
+  elements apart. That also stops the \texttt{+=} form.
+\end{itemize}
+
+\subsubsection*{In GCC}
+
+GCC's interchange pass is on at \flag{-O3}, and it declined the matrix
+product in every form. Two causes, both changed on 2~January 2027:
+
+\begin{itemize}
+\item \textbf{It refused every floating-point sum of the inner loop
+  without \flag{-fassociative-math}.} For a sum that is stored to an
+  element of an array that is more than is needed: the pass keeps such a
+  sum in its element in every iteration, each element is summed in the
+  order it was, and nothing is reassociated. The test is now made only
+  for sums of another kind. A sum over the whole nest
+  (\texttt{s += u[i][j]}) is still refused without the option.
+\item \textbf{The count of statements stopped the form that starts from
+  a constant.} The constant costs two statements in the inner loop.
+  They no longer weigh against an interchange after which every access
+  is along a row where one was not.
+\end{itemize}
+
+With that, \texttt{c[i][j] += ...}, \texttt{c[i][j] = 0} in front of the
+loop, and the scalar sum take 0.17 seconds where they took 0.78. The form
+with \texttt{d[i][j] *= beta} in front is still not taken by GCC.
+
+\textbf{This changes what \flag{-O3} does in GCC for every program},
+unlike the Clang change, which is behind an option. Checked:
+\path{execute.exp}, \path{tree-ssa.exp} and \path{vect.exp}, 44,956
+passes; the six failures, all of \path{gcc.dg/vect/vect-alias-check-4.c},
+are there without the change. Tests:
+\path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
+patch 0010 of the loop work and is \textbf{not in the packages} built on
+2~January 2027.
 
 \subsection{Where it comes from}
 \label{sec:interchange-paper}
@@ -2303,6 +2416,122 @@ The tests:
 \item in GCC, \path{gcc.dg/tree-ssa/loopopt-interchange-1.c} and
   \path{-2.c}
 \end{itemize}
+
+\section{Polly, for the loops that ask for it}
+\label{sec:polly}
+
+Polly is LLVM's polyhedral optimizer. It is part of the LLVM sources and
+is not in Clang unless LLVM is built with it
+(\flag{-DLLVM\_ENABLE\_PROJECTS="clang;lld;polly"}); it then runs only
+with \flag{-mllvm -polly}. For a loop nest with affine bounds and
+subscripts it chooses a new order of the iterations, and cuts the loops
+into blocks that fit the cache (tiling).
+
+\subsection{Why not for a whole program}
+
+PolyBench/C 4.2.1, large data set, one thread, x86-64,
+\flag{-O3 -march=native}, idle machine, best of three runs, seconds. The
+arrays that each build prints are the same as plain Clang's for every
+kernel.
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Kernel & Clang & Clang, Polly & Polly, no tiling & GCC 16.2.1 \\
+\midrule
+covariance      & 3.37 & 0.35 & 3.36 & 3.26 \\
+doitgen         & 0.41 & 0.05 & 0.31 & 0.28 \\
+syr2k           & 1.89 & 0.41 & 0.40 & 1.76 \\
+3mm             & 2.69 & 0.90 & 2.55 & 1.89 \\
+2mm             & 1.70 & 0.56 & 1.63 & 1.29 \\
+lu              & 2.78 & 1.29 & 1.12 & 2.29 \\
+correlation     & 3.25 & 1.78 & 3.22 & 3.26 \\
+adi             & 5.89 & 3.64 & 6.52 & 7.02 \\
+trmm            & 0.98 & 0.70 & 0.70 & 0.97 \\
+fdtd-2d         & 0.77 & 0.57 & 0.57 & 0.82 \\
+\midrule
+gemm            & 0.17 & 0.45 & 1.27 & 0.19 \\
+heat-3d         & 1.02 & 2.08 & 1.74 & 1.02 \\
+jacobi-2d       & 0.67 & 1.60 & 1.40 & 0.73 \\
+floyd-warshall  & 7.85 & 92.75 & 92.68 & 8.45 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Above the line Polly is 1.3 to 10 times faster}, and most
+  of that is tiling: without it Polly is back at Clang's time for six of
+  the ten.
+\item \textbf{Below the line it is 2 to 12 times slower.} That rules out
+  turning it on for a program.
+\item The other sixteen kernels are within a few per cent on all builds
+  or too short to time.
+\item \flag{-floop-interchange} changes none of these: PolyBench gets
+  its arrays from an allocator in another file
+  (Section~\ref{sec:interchange-start}). GCC's own polyhedral optimizer
+  (\flag{-floop-nest-optimize}) was no faster than GCC without it on any
+  kernel, and takes 94.8 seconds on floyd-warshall.
+\end{itemize}
+
+\subsection{The pragma}
+
+\begin{lstlisting}
+#pragma loopopt polyhedral       /* Polly for this loop nest */
+#pragma loopopt nopolyhedral     /* Polly leaves this nest alone */
+\end{lstlisting}
+
+In front of a loop it is for that loop and the loops inside it; in front
+of a function, for all its loops; between \texttt{push} and \texttt{pop},
+for a region (Section~\ref{sec:pragma}).
+
+\begin{itemize}
+\item \textbf{\texttt{polyhedral} needs no option.} In a Clang built
+  with Polly, at \flag{-O2} and \flag{-O3}, Polly's passes run on a
+  function that has a loop which asks, and there only on regions all of
+  whose loops ask. Every other function is compiled as it is without
+  Polly.
+\item \textbf{\texttt{nopolyhedral}} matters where \flag{-mllvm -polly}
+  is given: a region with such a loop is not taken.
+\item In a Clang without Polly, and in GCC, both are accepted and do
+  nothing.
+\end{itemize}
+
+\textbf{Measured,} same machine and options, with the pragma in the
+place of PolyBench's own marker and no \flag{-polly}:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel & Clang & With the pragma & \flag{-mllvm -polly} \\
+\midrule
+covariance (in front of the function) & 3.36 & 0.35 & 0.35 \\
+syr2k                                  & 1.97 & 0.41 & 0.41 \\
+doitgen                                & 0.41 & 0.05 & 0.05 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With \flag{-mllvm -polly} and \texttt{nopolyhedral} on its loop nest,
+floyd-warshall takes 7.85 seconds, as without Polly.
+
+\subsection{How it is carried, and options}
+
+\begin{itemize}
+\item Loop metadata \texttt{llvm.loop.polyhedral.enable} and
+  \texttt{llvm.loop.polyhedral.disable}.
+\item \flag{-mllvm -polly-marked-loops=false} takes the pass for marked
+  loops out of the pipeline; it is the pass \texttt{polly-marked-loops}.
+\item \flag{-mllvm -polly-only-marked} restricts Polly's region detection
+  to loops that ask; the pass sets it for itself.
+\end{itemize}
+
+\textbf{Checked:} Polly's 1,132 tests pass;
+\path{polly/test/ScopDetect/loopopt-polyhedral.ll} and
+\path{clang/test/CodeGen/pragma-loopopt.c} cover the two items.
+
+\textbf{Limits.} Whether a nest gains from Polly has to be measured: the
+table above is the reason. The loop advisor does not yet say where to
+try it.
 
 \section{In the source: \texttt{\#pragma loopopt}}
 \label{sec:pragma}
@@ -2380,6 +2609,9 @@ Item & Says, as the option & Clang & GCC \\
   negative & yes & yes \\
 \texttt{interchange}, \texttt{nointerchange} & \flag{-floop-interchange}
   and its negative, for the loop nest of the loop & yes & yes \\
+\texttt{polyhedral}, \texttt{nopolyhedral} & Polly, for the loop nest of
+  the loop (Section~\ref{sec:polly}); no option & yes, if built with
+  Polly & accepted \\
 \texttt{unconditional\_stores} & \flag{-fallow-store-data-races} (Clang),
   \flag{-fstore-loaded-memory} (GCC) & yes & yes \\
 \texttt{overlap\_checks(}$N$\texttt{)} & \flag{-fruntime-overlap-check=}$N$
