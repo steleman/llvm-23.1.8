@@ -447,6 +447,9 @@ SmallVector<Metadata *, 4> clang::CodeGen::LoopInfo::createMetadata(
   if (LO.Interchange != LoopOptInfo::Unset)
     Flag(LO.Interchange == LoopOptInfo::On ? "llvm.loop.interchange.enable"
                                            : "llvm.loop.interchange.disable");
+  if (LO.Polyhedral != LoopOptInfo::Unset)
+    Flag(LO.Polyhedral == LoopOptInfo::On ? "llvm.loop.polyhedral.enable"
+                                          : "llvm.loop.polyhedral.disable");
   if (LO.UnconditionalStores)
     Flag("llvm.loop.unconditional_stores.enable");
 

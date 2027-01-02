@@ -99,6 +99,23 @@ void nest(double (*restrict c)[100], double (*restrict a)[100], int n) {
       c[j][i] += a[j][i];
 }
 
+// Polly for one loop nest, and a nest that Polly leaves alone.
+// CHECK-LABEL: define{{.*}} void @polyhedral(
+// CHECK: br label %{{.*}}, !llvm.loop [[POLYINNER:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[POLY:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[NOPOLYINNER:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[NOPOLY:![0-9]+]]
+void polyhedral(double (*restrict c)[100], double (*restrict a)[100], int n) {
+#pragma loopopt polyhedral
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      c[j][i] += a[j][i];
+#pragma loopopt nopolyhedral
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      c[j][i] += a[j][i];
+}
+
 // GCC's item is accepted and does nothing here.
 // CHECK-LABEL: define{{.*}} void @gcc_item(
 // CHECK: br label %{{.*}}, !llvm.loop [[GCC:![0-9]+]]
@@ -129,4 +146,8 @@ void gcc_item(int *x, int n) {
 // CHECK-DAG: [[MD_IC]] = !{!"llvm.loop.interchange.enable"}
 // CHECK-DAG: [[NOTOUTER]] = distinct !{[[NOTOUTER]], {{.*}}[[MD_NOIC:![0-9]+]]}
 // CHECK-DAG: [[MD_NOIC]] = !{!"llvm.loop.interchange.disable"}
+// CHECK-DAG: [[POLY]] = distinct !{[[POLY]], {{.*}}[[MD_POLY:![0-9]+]]}
+// CHECK-DAG: [[MD_POLY]] = !{!"llvm.loop.polyhedral.enable"}
+// CHECK-DAG: [[NOPOLY]] = distinct !{[[NOPOLY]], {{.*}}[[MD_NOPOLY:![0-9]+]]}
+// CHECK-DAG: [[MD_NOPOLY]] = !{!"llvm.loop.polyhedral.disable"}
 // CHECK-DAG: [[GCC]] = distinct !{[[GCC]], [[MP]]}

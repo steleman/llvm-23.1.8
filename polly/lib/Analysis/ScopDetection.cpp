@@ -124,6 +124,14 @@ static cl::list<std::string> IgnoredFunctions(
              "ANY of the regexes provided."),
     cl::CommaSeparated, cl::cat(PollyCategory));
 
+bool polly::PollyOnlyMarked;
+
+static cl::opt<bool, true> XPollyOnlyMarked(
+    "polly-only-marked",
+    cl::desc("Only take the loop nests that ask for it with "
+             "llvm.loop.polyhedral.enable (#pragma loopopt polyhedral)"),
+    cl::location(PollyOnlyMarked), cl::Hidden, cl::cat(PollyCategory));
+
 bool polly::PollyAllowFullFunction;
 
 static cl::opt<bool, true>
@@ -338,8 +346,44 @@ ScopDetection::ScopDetection(const DominatorTree &DT, ScalarEvolution &SE,
                              OptimizationRemarkEmitter &ORE)
     : DT(DT), SE(SE), LI(LI), RI(RI), AA(AA), ORE(ORE) {}
 
+/// What the loops of a region say about Polly: #pragma loopopt polyhedral
+/// and nopolyhedral, as loop metadata.  A loop speaks for the loops inside
+/// it.  Returns false if the region must be left alone: one of its loops
+/// refuses, or only loops that ask are taken and one of them does not.
+static bool loopsOfRegionAllowPolly(const Region &R, LoopInfo &LI) {
+  SmallPtrSet<const Loop *, 8> Asked, NotAsked;
+  for (BasicBlock *BB : R.blocks()) {
+    Loop *Innermost = LI.getLoopFor(BB);
+    if (!Innermost || Asked.count(Innermost) || NotAsked.count(Innermost))
+      continue;
+    bool Asks = false;
+    for (Loop *L = Innermost; L; L = L->getParentLoop()) {
+      MDNode *ID = L->getLoopID();
+      if (getBooleanLoopAttribute(ID, "llvm.loop.polyhedral.disable"))
+        return false;
+      if (getBooleanLoopAttribute(ID, "llvm.loop.polyhedral.enable"))
+        Asks = true;
+    }
+    if (PollyOnlyMarked && !Asks)
+      return false;
+    (Asks ? Asked : NotAsked).insert(Innermost);
+  }
+  return true;
+}
+
+bool polly::hasLoopThatAsksForPolly(const Function &F) {
+  for (const BasicBlock &BB : F)
+    if (MDNode *ID = BB.getTerminator()->getMetadata(LLVMContext::MD_loop))
+      if (getBooleanLoopAttribute(ID, "llvm.loop.polyhedral.enable"))
+        return true;
+  return false;
+}
+
 void ScopDetection::detect(Function &F) {
   assert(ValidRegions.empty() && "Detection must run only once");
+
+  if (PollyOnlyMarked && !hasLoopThatAsksForPolly(F))
+    return;
 
   if (!PollyProcessUnprofitable && LI.empty())
     return;
@@ -1649,6 +1693,14 @@ void ScopDetection::findScops(Region &R) {
 
 bool ScopDetection::allBlocksValid(DetectionContext &Context) {
   Region &CurRegion = Context.CurRegion;
+
+  // Here and not in isValidRegion, so that it holds for expanded regions
+  // as well.
+  if (!loopsOfRegionAllowPolly(CurRegion, LI)) {
+    POLLY_DEBUG(dbgs() << "A loop of the region does not ask for Polly, or "
+                          "refuses it\n");
+    return false;
+  }
 
   for (const BasicBlock *BB : CurRegion.blocks()) {
     Loop *L = LI.getLoopFor(BB);

@@ -3472,6 +3472,10 @@ void PragmaLoopOptHandler::HandlePragma(Preprocessor &PP,
       Info.Interchange = LoopOptInfo::On;
     } else if (Name == "nointerchange") {
       Info.Interchange = LoopOptInfo::Off;
+    } else if (Name == "polyhedral") {
+      Info.Polyhedral = LoopOptInfo::On;
+    } else if (Name == "nopolyhedral") {
+      Info.Polyhedral = LoopOptInfo::Off;
     } else if (Name == "fuse") {
       Info.Fuse = LoopOptInfo::On;
     } else if (Name == "nofuse") {

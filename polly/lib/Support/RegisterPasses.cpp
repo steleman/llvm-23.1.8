@@ -49,6 +49,7 @@
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Transforms/IPO.h"
 
@@ -217,6 +218,12 @@ static cl::opt<bool>
 static cl::opt<bool> PollyPrintDeps("polly-print-deps",
                                     cl::desc("Polly - Print dependences"),
                                     cl::cat(PollyCategory));
+
+static cl::opt<bool> MarkedLoops(
+    "polly-marked-loops",
+    cl::desc("Without -polly, run Polly on the loop nests that ask for it "
+             "with #pragma loopopt polyhedral (with -O2 or -O3)"),
+    cl::init(true), cl::Hidden, cl::cat(PollyCategory));
 
 static bool shouldEnablePollyForOptimization() { return PollyEnabled; }
 
@@ -536,6 +543,53 @@ static void buildLatePollyPipeline(FunctionPassManager &PM,
         false);
 }
 
+namespace {
+/// Runs Polly's passes on the functions that have a loop which asks for
+/// Polly ("#pragma loopopt polyhedral"), and there on the loop nests that
+/// ask.  This is what is in the pipeline when -polly is not given, so that
+/// every other function is compiled as it is without Polly.
+///
+/// The name ends in "PassAdaptor" so that -debug-pass-manager does not list
+/// it for every function, as it does not list the other adaptors.
+class MarkedLoopsPassAdaptor
+    : public llvm::PassInfoMixin<MarkedLoopsPassAdaptor> {
+  FunctionPassManager Passes;
+
+public:
+  explicit MarkedLoopsPassAdaptor(FunctionPassManager Passes)
+      : Passes(std::move(Passes)) {}
+
+  llvm::PreservedAnalyses run(llvm::Function &F,
+                              llvm::FunctionAnalysisManager &FAM) {
+    if (!hasLoopThatAsksForPolly(F))
+      return llvm::PreservedAnalyses::all();
+    llvm::SaveAndRestore OnlyMarked(PollyOnlyMarked, true);
+    return Passes.run(F, FAM);
+  }
+
+  void printPipeline(
+      llvm::raw_ostream &OS,
+      llvm::function_ref<StringRef(StringRef)> MapClassName2PassName) {
+    OS << "polly-marked-loops";
+  }
+};
+} // namespace
+
+/// Polly for the loops that ask for it, where -polly is not given.
+static void buildMarkedPollyPipeline(FunctionPassManager &PM,
+                                     llvm::OptimizationLevel Level,
+                                     IntrusiveRefCntPtr<vfs::FileSystem> FS) {
+  if (shouldEnablePollyForOptimization() || shouldEnablePollyForDiagnostic())
+    return;
+  if (!MarkedLoops ||
+      (Level != OptimizationLevel::O2 && Level != OptimizationLevel::O3))
+    return;
+  FunctionPassManager Passes;
+  buildCommonPollyPipeline(Passes, Level, std::move(FS),
+                           /*EnableForOpt=*/true);
+  PM.addPass(MarkedLoopsPassAdaptor(std::move(Passes)));
+}
+
 static llvm::Expected<std::monostate> parseNoOptions(StringRef Params) {
   if (!Params.empty())
     return make_error<StringError>(
@@ -655,8 +709,15 @@ void registerPollyPasses(PassBuilder &PB) {
 #include "PollyPasses.def"
 
   PB.registerPipelineParsingCallback(
-      [PIC](StringRef Name, FunctionPassManager &FPM,
-            ArrayRef<PassBuilder::PipelineElement> Pipeline) -> bool {
+      [PIC, FS](StringRef Name, FunctionPassManager &FPM,
+                ArrayRef<PassBuilder::PipelineElement> Pipeline) -> bool {
+        if (Name == "polly-marked-loops") {
+          FunctionPassManager Passes;
+          buildCommonPollyPipeline(Passes, OptimizationLevel::O3, FS,
+                                   /*EnableForOpt=*/true);
+          FPM.addPass(MarkedLoopsPassAdaptor(std::move(Passes)));
+          return true;
+        }
         ExitOnError Err("Unable to parse Polly module pass: ");
         return Err(parseFunctionPipeline(Name, FPM, PIC, Pipeline));
       });
@@ -684,6 +745,7 @@ void registerPollyPasses(PassBuilder &PB) {
     PB.registerVectorizerStartEPCallback(
         [FS](FunctionPassManager &FPM, OptimizationLevel Level) {
           buildLatePollyPipeline(FPM, Level, FS);
+          buildMarkedPollyPipeline(FPM, Level, FS);
         });
     break;
   }

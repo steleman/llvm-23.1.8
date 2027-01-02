@@ -22,6 +22,7 @@
 //   split, nosplit                              -fsplit-loops
 //   unfold, nounfold                            -floop-unfolding
 //   interchange, nointerchange                  -floop-interchange
+//   polyhedral, nopolyhedral                    Polly (-mllvm -polly)
 //   unconditional_stores                        -fallow-store-data-races
 //   fuse, nofuse                                -flto-loop-fusion
 //   remap, noremap                              -farray-remapping
@@ -55,6 +56,7 @@ struct LoopOptInfo {
   Tri Split = Unset;
   Tri Unfold = Unset;
   Tri Interchange = Unset;
+  Tri Polyhedral = Unset;
   Tri Fuse = Unset;
   /// 0: nothing said; 1: remap; 2: noremap.
   unsigned char Remap = 0;
@@ -63,7 +65,8 @@ struct LoopOptInfo {
   /// Whether anything is said about a loop.
   bool anyForLoop() const {
     return UnrollRemainder != RemUnset || UnrollMinTrip || Split != Unset ||
-           Unfold != Unset || Interchange != Unset || UnconditionalStores;
+           Unfold != Unset || Interchange != Unset || Polyhedral != Unset ||
+           UnconditionalStores;
   }
   /// Whether anything is said about a function.
   bool anyForFunction() const { return Fuse != Unset || UnconditionalStores; }
@@ -81,6 +84,8 @@ struct LoopOptInfo {
       Unfold = O.Unfold;
     if (O.Interchange != Unset)
       Interchange = O.Interchange;
+    if (O.Polyhedral != Unset)
+      Polyhedral = O.Polyhedral;
     if (O.Fuse != Unset)
       Fuse = O.Fuse;
     if (O.Remap)

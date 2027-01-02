@@ -119,6 +119,14 @@ extern bool PollyTrackFailures;
 extern bool PollyDelinearize;
 extern bool PollyUseRuntimeAliasChecks;
 extern bool PollyProcessUnprofitable;
+
+/// Only loop nests that ask for Polly ("llvm.loop.polyhedral.enable", from
+/// "#pragma loopopt polyhedral") are taken.  Set when Polly is in the
+/// pipeline without -polly.
+extern bool PollyOnlyMarked;
+
+/// Whether a loop of @p F asks for Polly.
+bool hasLoopThatAsksForPolly(const llvm::Function &F);
 extern bool PollyInvariantLoadHoisting;
 extern bool PollyAllowUnsignedOperations;
 extern bool PollyAllowFullFunction;
