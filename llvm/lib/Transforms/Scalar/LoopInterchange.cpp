@@ -33,6 +33,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -48,6 +49,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 #include <cassert>
 #include <utility>
 #include <vector>
@@ -133,6 +135,17 @@ static cl::opt<bool> DistributeStartOfSum(
     cl::desc("Give the statement that sets the start value of a sum of the "
              "innermost loop a loop nest of its own, so that the loops of "
              "the sum can be interchanged"));
+
+static cl::opt<bool> RuntimeOverlapChecks(
+    "loop-interchange-runtime-overlap-checks", cl::init(true), cl::Hidden,
+    cl::desc("Where it is not known whether the arrays of a loop nest "
+             "overlap, interchange its loops behind a test at run time "
+             "that they do not"));
+
+static cl::opt<unsigned> MaxRuntimeOverlapChecks(
+    "loop-interchange-max-runtime-overlap-checks", cl::init(8), cl::Hidden,
+    cl::desc("The most pairs of arrays that a loop nest may be tested for "
+             "at run time"));
 
 static cl::opt<bool> EnableReduction2Memory(
     "loop-interchange-reduction-to-mem", cl::init(false), cl::Hidden,
@@ -753,26 +766,40 @@ bool DemotedReduction::demote(Loop &L, AAResults &AA) {
     if (Next->getParent() != Latch && Next->getParent() != Header)
       continue;
     // ... and goes from the loop to a store to the same place behind it.
+    // Where the place may be that of something else the loop reads, the
+    // store was left in the loop, and only the load is in front of it.
     PHINode *Closed = nullptr;
     StoreInst *Final = nullptr;
+    StoreInst *InLoop = nullptr;
     bool Other = false;
     for (User *U : Next->users()) {
       if (U == &R)
         continue;
       auto *P = dyn_cast<PHINode>(U);
-      if (!P || Closed || P->getParent() != Exit || !P->hasOneUse()) {
+      auto *S = dyn_cast<StoreInst>(U);
+      if (S && !InLoop && !Closed && S->isSimple() &&
+          S->getValueOperand() == Next && S->getParent() == Next->getParent() &&
+          S->getPointerOperand() == Init->getPointerOperand()) {
+        InLoop = S;
+        continue;
+      }
+      if (!P || Closed || InLoop || P->getParent() != Exit ||
+          !P->hasOneUse()) {
         Other = true;
         break;
       }
       Closed = P;
       Final = dyn_cast<StoreInst>(P->user_back());
     }
-    if (Other || !Closed || !Final || !Final->isSimple() ||
-        Final->getParent() != Exit || Final->getValueOperand() != Closed ||
-        Final->getValueOperand()->getType() != Init->getType())
+    if (Other || (!InLoop && !Closed))
       continue;
-    Value *Ptr = Final->getPointerOperand();
-    if (Init->getPointerOperand() != Ptr)
+    if (Closed &&
+        (!Final || !Final->isSimple() || Final->getParent() != Exit ||
+         Final->getValueOperand() != Closed ||
+         Final->getValueOperand()->getType() != Init->getType()))
+      continue;
+    Value *Ptr = Init->getPointerOperand();
+    if (Closed && Final->getPointerOperand() != Ptr)
       continue;
 
     // Nothing between the load and the loop, in the loop, or between the
@@ -780,11 +807,13 @@ bool DemotedReduction::demote(Loop &L, AAResults &AA) {
     // from now on in memory all the time.
     MemoryLocation Loc = MemoryLocation::get(Init);
     auto Touches = [&](Instruction &I) {
-      if (&I == Init || &I == Final)
+      if (&I == Init || &I == Final || &I == InLoop)
         return false;
+      // With the store in the loop, the place holds the sum whenever it
+      // is read, as before.
       if (auto *Load = dyn_cast<LoadInst>(&I))
         return !Load->isSimple() ||
-               !AA.isNoAlias(Loc, MemoryLocation::get(Load));
+               (!InLoop && !AA.isNoAlias(Loc, MemoryLocation::get(Load)));
       if (auto *Store = dyn_cast<StoreInst>(&I))
         return !Store->isSimple() ||
                !AA.isNoAlias(Loc, MemoryLocation::get(Store));
@@ -796,8 +825,9 @@ bool DemotedReduction::demote(Loop &L, AAResults &AA) {
     for (BasicBlock *BB : L.blocks())
       for (Instruction &I : *BB)
         Touched |= Touches(I);
-    for (Instruction &I : make_range(Exit->begin(), Final->getIterator()))
-      Touched |= Touches(I);
+    if (Final)
+      for (Instruction &I : make_range(Exit->begin(), Final->getIterator()))
+        Touched |= Touches(I);
     if (Touched)
       continue;
 
@@ -806,14 +836,17 @@ bool DemotedReduction::demote(Loop &L, AAResults &AA) {
                            Header->getFirstNonPHIIt());
     NewLoad->copyMetadata(*Init);
     NewLoad->setDebugLoc(Init->getDebugLoc());
-    NewStore = new StoreInst(Next, Ptr, /*isVolatile=*/false, Final->getAlign(),
-                             std::next(Next->getIterator()));
-    NewStore->copyMetadata(*Final);
-    NewStore->setDebugLoc(Final->getDebugLoc());
     Phi = &R;
     R.replaceAllUsesWith(NewLoad);
-    take(Final);
-    take(Closed);
+    if (Final) {
+      NewStore = new StoreInst(Next, Ptr, /*isVolatile=*/false,
+                               Final->getAlign(),
+                               std::next(Next->getIterator()));
+      NewStore->copyMetadata(*Final);
+      NewStore->setDebugLoc(Final->getDebugLoc());
+      take(Final);
+      take(Closed);
+    }
     take(&R);
     take(Init);
     return true;
@@ -830,7 +863,8 @@ void DemotedReduction::undo() {
     S.I->insertBefore(S.Next->getIterator());
   }
   NewLoad->replaceAllUsesWith(Phi);
-  NewStore->eraseFromParent();
+  if (NewStore)
+    NewStore->eraseFromParent();
   NewLoad->eraseFromParent();
 
   Removed.clear();
@@ -1234,6 +1268,295 @@ void DistributedStart::keep() {
   Removed.clear();
 }
 
+/// A loop nest whose arrays are not known to be apart:
+///
+///   void f(double *c, double *a, double *b) { ... c[..] += a[..] * b[..] }
+///
+/// Nothing can be said of the order of its iterations, because a store to
+/// one array may be a store to another. Here the nest gets a second
+/// version. The nest itself is told that the arrays are apart, with alias
+/// scopes on its loads and stores, and is what the pass then works on; a
+/// copy of it as it was is kept beside it. If loops are interchanged, a
+/// test is put in front that compares the ranges of addresses that the nest
+/// uses of each array, and the copy runs if two of them overlap. If none
+/// are, the copy is removed and the nest is as it was, to the letter.
+struct VersionedNest {
+  struct Array {
+    Value *Base;
+    const SCEV *Low = nullptr;
+    const SCEV *High = nullptr;
+    bool Written = false;
+    SmallVector<Instruction *, 4> Accesses;
+  };
+  SmallVector<Array, 4> Arrays;
+  /// The pairs that are tested.
+  SmallVector<std::pair<unsigned, unsigned>, 8> Pairs;
+
+  BasicBlock *CheckBlock = nullptr;
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Exit = nullptr;
+  BasicBlock *Join = nullptr;
+  Loop *Copy = nullptr;
+  BasicBlock *CopyExit = nullptr;
+  SmallVector<std::pair<PHINode *, PHINode *>, 4> JoinPhis;
+  struct SavedScopes {
+    Instruction *I;
+    MDNode *Scope;
+    MDNode *NoAlias;
+  };
+  SmallVector<SavedScopes, 16> Saved;
+
+  /// Whether \p Top needs it and can have it: then it is made.
+  bool create(Loop &Top, AAResults &AA, DominatorTree &DT, LoopInfo &LI,
+              ScalarEvolution &SE);
+  /// Loops were interchanged: the test goes in.
+  void keep(ScalarEvolution &SE);
+  /// Puts everything back.
+  void undo(DominatorTree &DT, LoopInfo &LI, ScalarEvolution &SE);
+
+private:
+  bool plan(Loop &Top, AAResults &AA, ScalarEvolution &SE);
+};
+
+/// The least and the greatest value that \p S takes in the loop nest of
+/// \p Top, as expressions that do not change in it. S must be built from
+/// affine recurrences of loops of the nest whose steps have a known sign.
+static bool rangeInNest(const SCEV *S, const Loop &Top, ScalarEvolution &SE,
+                        const SCEV *&Low, const SCEV *&High) {
+  if (SE.isLoopInvariant(S, &Top)) {
+    Low = High = S;
+    return true;
+  }
+  auto *AR = dyn_cast<SCEVAddRecExpr>(S);
+  if (!AR || !AR->isAffine() || !Top.contains(AR->getLoop()))
+    return false;
+  const SCEV *Step = AR->getStepRecurrence(SE);
+  const SCEV *Count = SE.getBackedgeTakenCount(AR->getLoop());
+  if (isa<SCEVCouldNotCompute>(Count) || !SE.isLoopInvariant(Step, &Top) ||
+      !SE.isLoopInvariant(Count, &Top))
+    return false;
+  const SCEV *First = AR->getStart();
+  const SCEV *Last = AR->evaluateAtIteration(Count, SE);
+  if (SE.isKnownNonPositive(Step))
+    std::swap(First, Last);
+  else if (!SE.isKnownNonNegative(Step))
+    return false;
+  const SCEV *Unused;
+  return rangeInNest(First, Top, SE, Low, Unused) &&
+         rangeInNest(Last, Top, SE, Unused, High);
+}
+
+bool VersionedNest::plan(Loop &Top, AAResults &AA, ScalarEvolution &SE) {
+  const DataLayout &DL = Top.getHeader()->getDataLayout();
+  for (BasicBlock *BB : Top.blocks())
+    for (Instruction &I : *BB) {
+      Value *Ptr = nullptr;
+      Type *Ty = nullptr;
+      bool IsStore = false;
+      if (auto *Load = dyn_cast<LoadInst>(&I)) {
+        if (!Load->isSimple())
+          return false;
+        Ptr = Load->getPointerOperand();
+        Ty = Load->getType();
+      } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+        if (!Store->isSimple())
+          return false;
+        Ptr = Store->getPointerOperand();
+        Ty = Store->getValueOperand()->getType();
+        IsStore = true;
+      } else if (I.mayReadOrWriteMemory()) {
+        return false;
+      } else {
+        continue;
+      }
+      if (Ty->isScalableTy())
+        return false;
+      const SCEV *S = SE.getSCEV(Ptr);
+      auto *BaseS = dyn_cast<SCEVUnknown>(SE.getPointerBase(S));
+      if (!BaseS || !BaseS->getType()->isPointerTy() ||
+          !Top.isLoopInvariant(BaseS->getValue()))
+        return false;
+      const SCEV *Low, *High;
+      if (!rangeInNest(S, Top, SE, Low, High))
+        return false;
+      High = SE.getAddExpr(
+          High, SE.getConstant(SE.getEffectiveSCEVType(High->getType()),
+                               DL.getTypeStoreSize(Ty).getFixedValue()));
+      Array *A = find_if(Arrays, [&](const Array &X) {
+        return X.Base == BaseS->getValue();
+      });
+      if (A == Arrays.end()) {
+        Arrays.push_back({BaseS->getValue()});
+        A = &Arrays.back();
+        A->Low = Low;
+        A->High = High;
+      } else {
+        A->Low = SE.getUMinExpr(A->Low, Low);
+        A->High = SE.getUMaxExpr(A->High, High);
+      }
+      A->Written |= IsStore;
+      A->Accesses.push_back(&I);
+    }
+  // A pair is tested if one of the two is written and the compiler does
+  // not know them to be apart.
+  for (unsigned I = 0; I < Arrays.size(); ++I)
+    for (unsigned J = I + 1; J < Arrays.size(); ++J) {
+      if (!Arrays[I].Written && !Arrays[J].Written)
+        continue;
+      if (AA.isNoAlias(MemoryLocation::getBeforeOrAfter(Arrays[I].Base),
+                       MemoryLocation::getBeforeOrAfter(Arrays[J].Base)))
+        continue;
+      Pairs.push_back({I, J});
+    }
+  if (Pairs.empty() || Pairs.size() > MaxRuntimeOverlapChecks)
+    return false;
+  SCEVExpander Expander(SE, "interchange.check");
+  for (const Array &A : Arrays)
+    if (!Expander.isSafeToExpand(A.Low) || !Expander.isSafeToExpand(A.High))
+      return false;
+  return true;
+}
+
+bool VersionedNest::create(Loop &Top, AAResults &AA, DominatorTree &DT,
+                           LoopInfo &LI, ScalarEvolution &SE) {
+  CheckBlock = Top.getLoopPreheader();
+  Exit = Top.getUniqueExitBlock();
+  if (!CheckBlock || !Exit || !Top.hasDedicatedExits() ||
+      !Top.isLCSSAForm(DT) || Exit->isEHPad() ||
+      isa<IndirectBrInst>(CheckBlock->getTerminator()))
+    return false;
+  if (!plan(Top, AA, SE))
+    return false;
+
+  Function &F = *CheckBlock->getParent();
+  LLVMContext &Ctx = F.getContext();
+  // The block in front is cut in two, and so is the block behind, after
+  // the values that come out of the nest: the two versions part in the
+  // first and meet in the second.
+  Preheader = SplitBlock(CheckBlock, CheckBlock->getTerminator(), &DT, &LI);
+  Join = SplitBlock(Exit, Exit->getFirstNonPHIIt(), &DT, &LI);
+
+  ValueToValueMapTy VMap;
+  SmallVector<BasicBlock *, 16> NewBlocks;
+  Copy = cloneLoopWithPreheader(Preheader, CheckBlock, &Top, VMap, ".overlap",
+                                &LI, &DT, NewBlocks);
+  CopyExit = CloneBasicBlock(Exit, VMap, ".overlap", &F);
+  VMap[Exit] = CopyExit;
+  NewBlocks.push_back(CopyExit);
+  if (Loop *Parent = Top.getParentLoop())
+    Parent->addBasicBlockToLoop(CopyExit, LI);
+  remapInstructionsInBlocks(NewBlocks, VMap);
+  // What the loops of the nest were told is not meant for the copy.
+  for (BasicBlock *BB : NewBlocks)
+    BB->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+
+  // What comes out of the nest comes out of one version or the other.
+  for (PHINode &P : Exit->phis()) {
+    PHINode *Both =
+        PHINode::Create(P.getType(), 2, P.getName() + ".either", Join->begin());
+    // The map follows a value that is replaced: ask it first.
+    Value *InCopy = VMap.lookup(&P);
+    P.replaceAllUsesWith(Both);
+    Both->addIncoming(&P, Exit);
+    Both->addIncoming(InCopy, CopyExit);
+    JoinPhis.push_back({Both, &P});
+  }
+  // Until loops are interchanged the nest always runs.
+  Instruction *Term = CheckBlock->getTerminator();
+  CondBrInst::Create(ConstantInt::getTrue(Ctx), Preheader,
+                     Copy->getLoopPreheader(), Term->getIterator());
+  Term->eraseFromParent();
+  DT.recalculate(F);
+
+  // In the nest, each array is apart from those it is tested against and
+  // from those that are known to be apart from it.
+  MDBuilder MDB(Ctx);
+  MDNode *Domain = MDB.createAnonymousAliasScopeDomain("loop-interchange");
+  SmallVector<MDNode *, 4> Scopes;
+  for (const Array &A : Arrays)
+    Scopes.push_back(MDB.createAnonymousAliasScope(Domain, A.Base->getName()));
+  for (unsigned I = 0; I < Arrays.size(); ++I) {
+    SmallVector<Metadata *, 4> Apart;
+    for (unsigned J = 0; J < Arrays.size(); ++J) {
+      if (I == J)
+        continue;
+      if (is_contained(Pairs, std::make_pair(std::min(I, J), std::max(I, J))) ||
+          AA.isNoAlias(MemoryLocation::getBeforeOrAfter(Arrays[I].Base),
+                       MemoryLocation::getBeforeOrAfter(Arrays[J].Base)))
+        Apart.push_back(Scopes[J]);
+    }
+    for (Instruction *Access : Arrays[I].Accesses) {
+      MDNode *Scope = Access->getMetadata(LLVMContext::MD_alias_scope);
+      MDNode *NoAlias = Access->getMetadata(LLVMContext::MD_noalias);
+      Saved.push_back({Access, Scope, NoAlias});
+      Access->setMetadata(
+          LLVMContext::MD_alias_scope,
+          MDNode::concatenate(Scope, MDNode::get(Ctx, {Scopes[I]})));
+      if (!Apart.empty())
+        Access->setMetadata(
+            LLVMContext::MD_noalias,
+            MDNode::concatenate(NoAlias, MDNode::get(Ctx, Apart)));
+    }
+  }
+  return true;
+}
+
+void VersionedNest::keep(ScalarEvolution &SE) {
+  // Two arrays are apart if one ends where the other begins, or before.
+  Instruction *Term = CheckBlock->getTerminator();
+  SCEVExpander Expander(SE, "interchange.check");
+  IRBuilder<> Builder(Term);
+  Value *AllApart = nullptr;
+  SmallVector<std::pair<Value *, Value *>, 4> Bounds;
+  for (const Array &A : Arrays) {
+    Value *Low = Expander.expandCodeFor(A.Low, A.Low->getType(), Term);
+    Value *High = Expander.expandCodeFor(A.High, A.High->getType(), Term);
+    Bounds.push_back({Low, High});
+  }
+  for (auto [I, J] : Pairs) {
+    Value *Before = Builder.CreateICmpULE(Bounds[I].second, Bounds[J].first);
+    Value *After = Builder.CreateICmpULE(Bounds[J].second, Bounds[I].first);
+    Value *Apart = Builder.CreateOr(Before, After, "interchange.apart");
+    AllApart = AllApart ? Builder.CreateAnd(AllApart, Apart) : Apart;
+  }
+  cast<CondBrInst>(Term)->setCondition(AllApart);
+}
+
+void VersionedNest::undo(DominatorTree &DT, LoopInfo &LI, ScalarEvolution &SE) {
+  for (SavedScopes &S : Saved) {
+    S.I->setMetadata(LLVMContext::MD_alias_scope, S.Scope);
+    S.I->setMetadata(LLVMContext::MD_noalias, S.NoAlias);
+  }
+  for (auto [Both, P] : JoinPhis) {
+    Both->replaceAllUsesWith(P);
+    Both->eraseFromParent();
+  }
+  // The copy goes: its loops, the block in front of them and the block
+  // behind them.
+  Function &F = *CheckBlock->getParent();
+  BasicBlock *CopyPreheader = Copy->getLoopPreheader();
+  Instruction *Term = CheckBlock->getTerminator();
+  UncondBrInst::Create(Preheader, Term->getIterator());
+  Term->eraseFromParent();
+  SE.forgetLoop(Copy);
+  SmallVector<BasicBlock *, 16> Dead(Copy->blocks());
+  Dead.push_back(CopyPreheader);
+  Dead.push_back(CopyExit);
+  for (BasicBlock *BB : Dead)
+    LI.removeBlock(BB);
+  if (Loop *Parent = Copy->getParentLoop())
+    Parent->removeChildLoop(find(*Parent, Copy));
+  else
+    LI.removeLoop(find(LI, Copy));
+  LI.destroy(Copy);
+  DeleteDeadBlocks(Dead);
+  // The blocks in front and behind are one block each again.
+  MergeBlockIntoPredecessor(Join, /*DTU=*/nullptr, &LI);
+  MergeBlockIntoPredecessor(Preheader, /*DTU=*/nullptr, &LI);
+  DT.recalculate(F);
+  SE.forgetAllLoops();
+}
+
 struct LoopInterchange {
   ScalarEvolution *SE = nullptr;
   LoopInfo *LI = nullptr;
@@ -1272,6 +1595,33 @@ struct LoopInterchange {
   }
 
   bool processLoopList(SmallVectorImpl<Loop *> &LoopList) {
+    // A nest whose arrays are not known to be apart gets a version in
+    // which they are, for the case that loops are interchanged.
+    VersionedNest Versioned;
+    bool IsVersioned = RuntimeOverlapChecks && AR && !AR->MSSA &&
+                       !LoopList.empty() &&
+                       Versioned.create(*LoopList.front(), AR->AA, *DT, *LI,
+                                        *SE);
+    if (IsVersioned)
+      LLVM_DEBUG(dbgs() << "Made a version of the nest in which "
+                        << Versioned.Arrays.size()
+                        << " arrays are apart, for "
+                        << Versioned.Pairs.size()
+                        << " tests at run time\n");
+    bool Changed = processLoopListSteps(LoopList);
+    if (IsVersioned) {
+      if (Changed) {
+        Versioned.keep(*SE);
+      } else {
+        LLVM_DEBUG(dbgs() << "No interchange: the nest has one version "
+                             "again\n");
+        Versioned.undo(*DT, *LI, *SE);
+      }
+    }
+    return Changed;
+  }
+
+  bool processLoopListSteps(SmallVectorImpl<Loop *> &LoopList) {
     // A sum that the innermost loop keeps in a register goes back into
     // memory for the time being, and for good if loops are interchanged.
     DemotedReduction Demoted;
