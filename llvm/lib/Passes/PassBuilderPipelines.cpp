@@ -1725,6 +1725,9 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   // We need to have the data to support the right place.
   if (PTO.LoopFusion)
     OptimizePM.addPass(LoopFusePass());
+  // Otherwise only the loop nests that "#pragma loopopt fuse_group" names.
+  else
+    OptimizePM.addPass(LoopFuseGroupsPass());
 
   // Distribute loops to allow partial vectorization.  I.e. isolate dependences
   // into separate loop that would otherwise inhibit vectorization.  This is

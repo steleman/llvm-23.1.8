@@ -14,6 +14,7 @@
 ; CHECK-NEXT: Running pass: LoopDeletionPass
 ; CHECK-NEXT: Running pass: LoopInterchangePass
 ; CHECK-NEXT: Running pass: LoopUnrollAndJamForcedPass
+; CHECK-NEXT: Running pass: LoopFuseGroupsPass
 ; CHECK-NEXT: Running pass: LoopDistributePass
 ; CHECK-NEXT: Running pass: InjectTLIMappings
 ; CHECK-NEXT: Running pass: LoopVectorizePass

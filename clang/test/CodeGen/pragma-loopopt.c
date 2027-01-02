@@ -99,6 +99,19 @@ void nest(double (*restrict c)[100], double (*restrict a)[100], int n) {
       c[j][i] += a[j][i];
 }
 
+// Loop nests to fuse with one another.
+// CHECK-LABEL: define{{.*}} void @groups(
+// CHECK: br label %{{.*}}, !llvm.loop [[GROUP3A:![0-9]+]]
+// CHECK: br label %{{.*}}, !llvm.loop [[GROUP3B:![0-9]+]]
+void groups(double *restrict c, double *restrict a, int n) {
+#pragma loopopt fuse_group(3)
+  for (int i = 0; i < n; i++)
+    c[i] += a[i];
+#pragma loopopt fuse_group(3)
+  for (int i = 0; i < n; i++)
+    c[i] *= a[i];
+}
+
 // Polly for one loop nest, and a nest that Polly leaves alone.
 // CHECK-LABEL: define{{.*}} void @polyhedral(
 // CHECK: br label %{{.*}}, !llvm.loop [[POLYINNER:![0-9]+]]
@@ -146,6 +159,9 @@ void gcc_item(int *x, int n) {
 // CHECK-DAG: [[MD_IC]] = !{!"llvm.loop.interchange.enable"}
 // CHECK-DAG: [[NOTOUTER]] = distinct !{[[NOTOUTER]], {{.*}}[[MD_NOIC:![0-9]+]]}
 // CHECK-DAG: [[MD_NOIC]] = !{!"llvm.loop.interchange.disable"}
+// CHECK-DAG: [[GROUP3A]] = distinct !{[[GROUP3A]], {{.*}}[[MD_GROUP3:![0-9]+]]}
+// CHECK-DAG: [[GROUP3B]] = distinct !{[[GROUP3B]], {{.*}}[[MD_GROUP3]]}
+// CHECK-DAG: [[MD_GROUP3]] = !{!"llvm.loop.fuse.group", i32 3}
 // CHECK-DAG: [[POLY]] = distinct !{[[POLY]], {{.*}}[[MD_POLY:![0-9]+]]}
 // CHECK-DAG: [[MD_POLY]] = !{!"llvm.loop.polyhedral.enable"}
 // CHECK-DAG: [[NOPOLY]] = distinct !{[[NOPOLY]], {{.*}}[[MD_NOPOLY:![0-9]+]]}

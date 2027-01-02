@@ -25,6 +25,8 @@
 //   polyhedral, nopolyhedral                    Polly (-mllvm -polly)
 //   unconditional_stores                        -fallow-store-data-races
 //   fuse, nofuse                                -flto-loop-fusion
+//   fuse_group(N)                               (loop nests that follow one
+//                                                another are fused)
 //   remap, noremap                              -farray-remapping
 //   overlap_checks(N)                           (GCC; accepted and ignored)
 //
@@ -53,6 +55,8 @@ struct LoopOptInfo {
 
   Remainder UnrollRemainder = RemUnset;
   unsigned UnrollMinTrip = 0;
+  /// The group of loop nests to fuse this one with, plus one; 0: none.
+  unsigned FuseGroup = 0;
   Tri Split = Unset;
   Tri Unfold = Unset;
   Tri Interchange = Unset;
@@ -64,7 +68,8 @@ struct LoopOptInfo {
 
   /// Whether anything is said about a loop.
   bool anyForLoop() const {
-    return UnrollRemainder != RemUnset || UnrollMinTrip || Split != Unset ||
+    return UnrollRemainder != RemUnset || UnrollMinTrip || FuseGroup ||
+           Split != Unset ||
            Unfold != Unset || Interchange != Unset || Polyhedral != Unset ||
            UnconditionalStores;
   }
@@ -78,6 +83,8 @@ struct LoopOptInfo {
       UnrollRemainder = O.UnrollRemainder;
     if (O.UnrollMinTrip)
       UnrollMinTrip = O.UnrollMinTrip;
+    if (O.FuseGroup)
+      FuseGroup = O.FuseGroup;
     if (O.Split != Unset)
       Split = O.Split;
     if (O.Unfold != Unset)

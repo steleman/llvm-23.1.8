@@ -39,6 +39,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -152,6 +153,7 @@ private:
   void reportRoutines();
   void reportRemapping();
   void reportLoops();
+  void reportNests();
 
   Module &M;
   FunctionAnalysisManager &FAM;
@@ -769,6 +771,313 @@ void Advisor::reportLoops() {
   }
 }
 
+/// The least and the greatest value that \p S takes in the loop nest of
+/// \p Top, if it is built from affine recurrences of its loops whose steps
+/// have a known sign and whose counts do not change in the nest.
+static bool rangeInNest(const SCEV *S, const Loop &Top, ScalarEvolution &SE,
+                        const SCEV *&Low, const SCEV *&High) {
+  if (SE.isLoopInvariant(S, &Top)) {
+    Low = High = S;
+    return true;
+  }
+  auto *AR = dyn_cast<SCEVAddRecExpr>(S);
+  if (!AR || !AR->isAffine() || !Top.contains(AR->getLoop()))
+    return false;
+  const SCEV *Step = AR->getStepRecurrence(SE);
+  const SCEV *Count = SE.getBackedgeTakenCount(AR->getLoop());
+  if (isa<SCEVCouldNotCompute>(Count) || !SE.isLoopInvariant(Step, &Top) ||
+      !SE.isLoopInvariant(Count, &Top))
+    return false;
+  const SCEV *First = AR->getStart();
+  const SCEV *Last = AR->evaluateAtIteration(Count, SE);
+  if (SE.isKnownNonPositive(Step))
+    std::swap(First, Last);
+  else if (!SE.isKnownNonNegative(Step))
+    return false;
+  const SCEV *Unused;
+  return rangeInNest(First, Top, SE, Low, Unused) &&
+         rangeInNest(Last, Top, SE, Unused, High);
+}
+
+namespace {
+/// An array as one loop nest uses it.
+struct NestArray {
+  const Value *Base;
+  bool Read = false, Written = false;
+  /// The bytes from the first that the nest touches to the last, if they
+  /// are a constant.
+  std::optional<uint64_t> Bytes;
+  const SCEV *Low = nullptr, *High = nullptr;
+};
+
+/// A loop nest at the top level of a function.
+struct NestFacts {
+  Loop *Top;
+  /// The loops from the outermost inwards, as long as each has one loop
+  /// inside it, with their iteration counts; 0 where it is not a constant.
+  SmallVector<uint64_t, 4> Trips;
+  SmallVector<NestArray, 4> Arrays;
+  /// Whether every load and store is accounted for.
+  bool Complete = true;
+};
+} // namespace
+
+static void nestFacts(Loop *Top, ScalarEvolution &SE, NestFacts &NF) {
+  NF.Top = Top;
+  for (Loop *L = Top;; L = L->getSubLoops().front()) {
+    NF.Trips.push_back(SE.getSmallConstantTripCount(L));
+    if (L->getSubLoops().size() != 1)
+      break;
+  }
+  const DataLayout &DL = Top->getHeader()->getDataLayout();
+  for (BasicBlock *BB : Top->blocks())
+    for (Instruction &I : *BB) {
+      const Value *Ptr = nullptr;
+      Type *Ty = nullptr;
+      if (auto *Load = dyn_cast<LoadInst>(&I)) {
+        Ptr = Load->getPointerOperand();
+        Ty = Load->getType();
+      } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+        Ptr = Store->getPointerOperand();
+        Ty = Store->getValueOperand()->getType();
+      } else {
+        if (I.mayReadOrWriteMemory())
+          NF.Complete = false;
+        continue;
+      }
+      const SCEV *S = SE.getSCEV(const_cast<Value *>(Ptr));
+      auto *BaseS = dyn_cast<SCEVUnknown>(SE.getPointerBase(S));
+      const SCEV *Low, *High;
+      if (!BaseS || !Top->isLoopInvariant(BaseS->getValue()) ||
+          Ty->isScalableTy() || !rangeInNest(S, *Top, SE, Low, High)) {
+        NF.Complete = false;
+        continue;
+      }
+      High = SE.getAddExpr(
+          High, SE.getConstant(SE.getEffectiveSCEVType(High->getType()),
+                               DL.getTypeStoreSize(Ty).getFixedValue()));
+      NestArray *A = find_if(NF.Arrays, [&](const NestArray &X) {
+        return X.Base == BaseS->getValue();
+      });
+      if (A == NF.Arrays.end()) {
+        NF.Arrays.push_back({BaseS->getValue()});
+        A = &NF.Arrays.back();
+        A->Low = Low;
+        A->High = High;
+      } else {
+        A->Low = SE.getUMinExpr(A->Low, Low);
+        A->High = SE.getUMaxExpr(A->High, High);
+      }
+      (isa<StoreInst>(I) ? A->Written : A->Read) = true;
+    }
+  for (NestArray &A : NF.Arrays)
+    if (auto *C = dyn_cast<SCEVConstant>(SE.getMinusSCEV(A.High, A.Low)))
+      A.Bytes = C->getAPInt().getZExtValue();
+}
+
+static std::string arrayName(const Value *Base) {
+  if (Base->hasName())
+    return Base->getName().str();
+  return isa<Argument>(Base) ? "an argument" : "a pointer";
+}
+
+/// Loop nests of one function that follow one another, and the ways to
+/// group them into fused nests. Which nests share a loop is one decision
+/// with how their loops are ordered, and the best answer depends on the
+/// machine (Pouchet et al., "Loop Transformations: Convexity, Pruning and
+/// Optimization", POPL 2011), so the report lists the groupings with what
+/// the sizes of the caches say of each, for the user to try. It does not
+/// check the dependences: the fusion pass does that when it is asked.
+void Advisor::reportNests() {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+    if (LI.empty())
+      continue;
+    ScalarEvolution &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    PostDominatorTree &PDT = FAM.getResult<PostDominatorTreeAnalysis>(F);
+
+    // The nests at the top level in the order in which they run, cut into
+    // runs in which each is executed exactly when the one before it is.
+    SmallVector<Loop *, 8> Tops(LI.rbegin(), LI.rend());
+    llvm::stable_sort(Tops, [&](Loop *A, Loop *B) {
+      return A != B && DT.dominates(A->getHeader(), B->getHeader());
+    });
+    for (unsigned Begin = 0; Begin < Tops.size();) {
+      unsigned End = Begin + 1;
+      while (End < Tops.size() && End - Begin < 4 &&
+             DT.dominates(Tops[End - 1]->getHeader(), Tops[End]->getHeader()) &&
+             PDT.dominates(Tops[End]->getHeader(), Tops[End - 1]->getHeader()))
+        ++End;
+      unsigned N = End - Begin;
+      if (N < 2) {
+        Begin = End;
+        continue;
+      }
+      SmallVector<NestFacts, 4> Nests(N);
+      for (unsigned I = 0; I < N; ++I)
+        nestFacts(Tops[Begin + I], SE, Nests[I]);
+      Begin = End;
+
+      // What a group of nests costs in memory: apart, every nest brings
+      // its arrays through the cache; fused, each array comes through
+      // once.
+      struct Grouping {
+        unsigned Cuts;
+        Verdict V;
+        std::string Text;
+        uint64_t Saved = 0;
+      };
+      SmallVector<Grouping, 8> Groupings;
+      for (unsigned Cuts = 0; Cuts + 1 < (1u << (N - 1)); ++Cuts) {
+        // Bit I of Cuts: nests I and I + 1 are in different groups. All
+        // bits set is the program as it is, and is left out.
+        Grouping G{Cuts, WorthTrying, ""};
+        raw_string_ostream Text(G.Text);
+        bool Possible = true, Unknown = false, Interchange = false;
+        uint64_t Apart = 0, Together = 0, Largest = 0;
+        bool Shared = false;
+        for (unsigned First = 0; First < N;) {
+          unsigned Last = First;
+          while (Last + 1 < N && !(Cuts & (1u << Last)))
+            ++Last;
+          {
+            MapVector<const Value *, uint64_t> Union;
+            for (unsigned I = First; I <= Last; ++I) {
+              // The counts of the loops must be the same, in this order
+              // or in another.
+              auto A = Nests[First].Trips, B = Nests[I].Trips;
+              if (A != B) {
+                llvm::sort(A);
+                llvm::sort(B);
+                if (A != B || is_contained(A, 0))
+                  Possible = false;
+                else
+                  Interchange = true;
+              } else if (is_contained(A, 0)) {
+                Unknown = true;
+              }
+              if (!Nests[I].Complete)
+                Unknown = true;
+              for (const NestArray &Arr : Nests[I].Arrays) {
+                if (!Arr.Bytes) {
+                  Unknown = true;
+                  continue;
+                }
+                Apart += *Arr.Bytes;
+                auto [It, New] = Union.insert({Arr.Base, *Arr.Bytes});
+                if (!New) {
+                  Shared = true;
+                  It->second = std::max(It->second, *Arr.Bytes);
+                }
+              }
+            }
+            uint64_t Sum = 0;
+            for (auto &KV : Union)
+              Sum += KV.second;
+            Together += Sum;
+            Largest = std::max(Largest, Sum);
+          }
+          First = Last + 1;
+        }
+        for (unsigned First = 0; First < N;) {
+          unsigned Last = First;
+          while (Last + 1 < N && !(Cuts & (1u << Last)))
+            ++Last;
+          Text << (First ? " " : "") << "{";
+          for (unsigned I = First; I <= Last; ++I)
+            Text << (I > First ? " " : "") << I + 1;
+          Text << "}";
+          First = Last + 1;
+        }
+        Text << ": ";
+        if (!Possible) {
+          G.V = NotApplicable;
+          Text << "not possible, the loops of the nests of a group have "
+                  "different iteration counts";
+        } else if (Unknown) {
+          G.V = CannotTell;
+          Text << "cannot tell, an iteration count or the extent of an "
+                  "array is not a constant";
+        } else if (!Shared) {
+          G.V = NotWorth;
+          Text << "not worth it, the nests of a group share no array";
+        } else if (Largest <= L1Bytes) {
+          G.V = NotWorth;
+          Text << "not worth it, " << bytesText(Largest)
+               << " stay in the first-level cache either way";
+        } else {
+          G.Saved = Apart - Together;
+          Text << "worth trying, " << bytesText(Together)
+               << " come through the cache where apart "
+               << bytesText(Apart) << " do";
+          if (Largest <= L2Bytes)
+            Text << " (all of it fits the second-level cache)";
+        }
+        if (Possible && Interchange)
+          Text << "; the loops of one nest have to be interchanged first";
+        Groupings.push_back(std::move(G));
+      }
+      bool Any = any_of(Groupings, [](const Grouping &G) {
+        return G.V == WorthTrying || G.V == CannotTell;
+      });
+      if (!Any && !AdvisorAll)
+        continue;
+      bool Worth = any_of(Groupings, [](const Grouping &G) {
+        return G.V == WorthTrying;
+      });
+      ++Advice;
+      OS << "\nLoop nests in a row: "
+         << verdictName(Worth ? WorthTrying : Any ? CannotTell : NotWorth)
+         << "\n";
+      OS << "  In " << F.getName() << ", " << N
+         << " loop nests follow one another:\n";
+      for (unsigned I = 0; I < N; ++I) {
+        const NestFacts &NF = Nests[I];
+        OS << "    nest " << I + 1 << " (";
+        if (DebugLoc DL = NF.Top->getStartLoc())
+          OS << "line " << DL.getLine() << ", ";
+        if (NF.Top->getHeader()->hasName())
+          OS << "loop at " << NF.Top->getHeader()->getName();
+        else
+          OS << "loop nest " << I + 1 << " of the function";
+        OS << "): ";
+        for (unsigned D = 0; D < NF.Trips.size(); ++D) {
+          OS << (D ? " x " : "");
+          if (NF.Trips[D])
+            OS << NF.Trips[D];
+          else
+            OS << "?";
+        }
+        OS << " iterations;";
+        for (const NestArray &A : NF.Arrays) {
+          OS << " " << (A.Written ? (A.Read ? "updates " : "writes ") : "reads ")
+             << arrayName(A.Base);
+          if (A.Bytes)
+            OS << " (" << bytesText(*A.Bytes) << ")";
+          OS << ";";
+        }
+        if (!NF.Complete)
+          OS << " and memory that the advisor cannot follow";
+        OS << "\n";
+      }
+      OS << "  Ways to group them, other than as they are:\n";
+      llvm::stable_sort(Groupings, [](const Grouping &A, const Grouping &B) {
+        return A.Saved > B.Saved;
+      });
+      for (const Grouping &G : Groupings)
+        OS << "    " << G.Text << "\n";
+      OS << "  In the source: \"#pragma loopopt fuse_group(1)\" in front of "
+            "each nest of a group,\n  with another number for another "
+            "group. The nests are fused if the dependences\n  allow it; the "
+            "advisor does not check them, and which grouping is fastest "
+            "has\n  to be measured.\n";
+    }
+  }
+}
+
 void Advisor::run() {
   for (Function &F : M)
     collect(F);
@@ -785,6 +1094,7 @@ void Advisor::run() {
   reportRows();
   reportRoutines();
   reportLoops();
+  reportNests();
   if (AdvisorAll) {
     OS << "\nAll innermost loops:\n";
     for (const LoopFacts &LF : Loops)

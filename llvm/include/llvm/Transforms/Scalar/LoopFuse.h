@@ -25,6 +25,15 @@ public:
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
+/// Loop fusion for the loop nests that ask for it with
+/// "llvm.loop.fuse.group" ("#pragma loopopt fuse_group(N)"): loops with the
+/// same group are fused, and no others.  Does nothing for a function
+/// without such a loop.
+class LoopFuseGroupsPass : public PassInfoMixin<LoopFuseGroupsPass> {
+public:
+  LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 } // end namespace llvm
 
 #endif // LLVM_TRANSFORMS_SCALAR_LOOPFUSE_H

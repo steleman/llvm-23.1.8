@@ -175,6 +175,7 @@
 ; CHECK-POSTLINK-O-NEXT: Running pass: LoopDeletionPass
 ; CHECK-POSTLINK-O-NEXT: Running pass: LoopInterchangePass
 ; CHECK-POSTLINK-O-NEXT: Running pass: LoopUnrollAndJamForcedPass
+; CHECK-POSTLINK-O-NEXT: Running pass: LoopFuseGroupsPass
 ; CHECK-POSTLINK-O-NEXT: Running pass: LoopDistributePass
 ; CHECK-POSTLINK-O-NEXT: Running analysis: LoopAccessAnalysis on foo
 ; CHECK-POSTLINK-O-NEXT: Running pass: InjectTLIMappings

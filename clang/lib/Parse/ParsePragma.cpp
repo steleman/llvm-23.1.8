@@ -3452,6 +3452,11 @@ void PragmaLoopOptHandler::HandlePragma(Preprocessor &PP,
         return Ignore(diag::warn_pragma_loopopt_malformed,
                       "'unroll_min_trip(N)' with N a positive number");
       Info.UnrollMinTrip = Number;
+    } else if (Name == "fuse_group") {
+      if (!IsNumber)
+        return Ignore(diag::warn_pragma_loopopt_malformed,
+                      "'fuse_group(N)' with N a number");
+      Info.FuseGroup = Number + 1;
     } else if (Name == "overlap_checks") {
       // GCC's: the number of run-time overlap tests for a loop.
       if (!IsNumber)

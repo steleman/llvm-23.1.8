@@ -5915,6 +5915,7 @@ region of a file. The spelling is shared with GCC.
 | `split`, `nosplit` | `-fsplit-loops` |
 | `unfold`, `nounfold` | `-floop-unfolding` |
 | `interchange`, `nointerchange` | `-floop-interchange`, for the loop nest of the loop |
+| `fuse_group(N)` | Loop fusion for loop nests of one function that follow one another: those with the same number are fused, if their iteration counts are the same and the dependences allow it. No option is needed. Put it in front of each nest of the group. |
 | `polyhedral`, `nopolyhedral` | Polly, the polyhedral optimizer, for the loop nest of the loop: with `polyhedral` Polly works on the nest without `-mllvm -polly`, with `nopolyhedral` it leaves the nest alone where that option is given. Has an effect only in a compiler built with Polly. |
 | `unconditional_stores` | `-fallow-store-data-races`, for the loop or the function |
 | `fuse`, `nofuse` | which functions `-flto-loop-fusion` takes |

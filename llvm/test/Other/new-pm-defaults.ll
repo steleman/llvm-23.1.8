@@ -248,6 +248,7 @@
 ; CHECK-O-NEXT: Running pass: LoopDeletionPass
 ; CHECK-O-NEXT: Running pass: LoopInterchange
 ; CHECK-O-NEXT: Running pass: LoopUnrollAndJamForcedPass
+; CHECK-O-NEXT: Running pass: LoopFuseGroupsPass
 ; CHECK-O-NEXT: Running pass: LoopDistributePass
 ; CHECK-O-NEXT: Running analysis: LoopAccessAnalysis on foo
 ; CHECK-O-NEXT: Running pass: InjectTLIMappings

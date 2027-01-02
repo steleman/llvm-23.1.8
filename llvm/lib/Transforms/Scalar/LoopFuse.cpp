@@ -465,8 +465,32 @@ private:
   LoopsOnLevelTy LoopsOnLevel;
 };
 
+/// The group that "#pragma loopopt fuse_group(N)" gave a loop or a loop
+/// around it, or nothing.
+static std::optional<int> fuseGroupOf(const Loop *L) {
+  for (; L; L = L->getParentLoop())
+    if (auto Group = getOptionalIntLoopAttribute(L, "llvm.loop.fuse.group"))
+      return Group;
+  return std::nullopt;
+}
+
+static bool hasLoopWithFuseGroup(const Function &F) {
+  for (const BasicBlock &BB : F)
+    if (MDNode *ID = BB.getTerminator()->getMetadata(LLVMContext::MD_loop))
+      for (const MDOperand &Op : drop_begin(ID->operands()))
+        if (auto *MD = dyn_cast<MDNode>(Op))
+          if (MD->getNumOperands() == 2)
+            if (auto *Name = dyn_cast<MDString>(MD->getOperand(0)))
+              if (Name->getString() == "llvm.loop.fuse.group")
+                return true;
+  return false;
+}
+
 struct LoopFuser {
 private:
+  /// Only loops that were given the same group are fused.
+  bool OnlyGroups = false;
+
   // Sets of control flow equivalent fusion candidates for a given nest level.
   FusionCandidateCollection FusionCandidates;
 
@@ -486,9 +510,10 @@ public:
   LoopFuser(LoopInfo &LI, DominatorTree &DT, DependenceInfo &DI,
             ScalarEvolution &SE, PostDominatorTree &PDT,
             OptimizationRemarkEmitter &ORE, AssumptionCache &AC,
-            const TargetTransformInfo &TTI)
-      : LDT(LI), DTU(DT, PDT, DomTreeUpdater::UpdateStrategy::Lazy), LI(LI),
-        DT(DT), DI(DI), SE(SE), PDT(PDT), ORE(ORE), AC(AC), TTI(TTI) {}
+            const TargetTransformInfo &TTI, bool OnlyGroups = false)
+      : OnlyGroups(OnlyGroups), LDT(LI),
+        DTU(DT, PDT, DomTreeUpdater::UpdateStrategy::Lazy), LI(LI), DT(DT),
+        DI(DI), SE(SE), PDT(PDT), ORE(ORE), AC(AC), TTI(TTI) {}
 
   /// This is the main entry point for loop fusion. It will traverse the
   /// specified function and collect candidate loops to fuse, starting at the
@@ -783,6 +808,14 @@ private:
 
         FC0.verify();
         FC1.verify();
+
+        // Loops that were given different groups stay apart, and where
+        // only groups are fused, so do loops that were given none.
+        std::optional<int> Group0 = fuseGroupOf(FC0.L);
+        if (Group0 != fuseGroupOf(FC1.L) || (OnlyGroups && !Group0)) {
+          LLVM_DEBUG(dbgs() << "The loops are not in one fusion group\n");
+          continue;
+        }
 
         std::optional<int64_t> TCDifference = calculateTripCountDiff(FC0, FC1);
         // Here we are checking that FC0 (the first loop) can be peeled, and
@@ -1868,6 +1901,9 @@ private:
 };
 } // namespace
 
+static PreservedAnalyses runLoopFuse(Function &F, FunctionAnalysisManager &AM,
+                                     bool OnlyGroups);
+
 PreservedAnalyses LoopFusePass::run(Function &F, FunctionAnalysisManager &AM) {
   // "#pragma loopopt nofuse" keeps the loops of a function apart, and where
   // some function of the program has "fuse", only those that have it are
@@ -1879,7 +1915,18 @@ PreservedAnalyses LoopFusePass::run(Function &F, FunctionAnalysisManager &AM) {
         return Other.hasFnAttribute("loopopt-fuse");
       }))
     return PreservedAnalyses::all();
+  return runLoopFuse(F, AM, /*OnlyGroups=*/false);
+}
 
+PreservedAnalyses LoopFuseGroupsPass::run(Function &F,
+                                          FunctionAnalysisManager &AM) {
+  if (F.hasFnAttribute("loopopt-nofuse") || !hasLoopWithFuseGroup(F))
+    return PreservedAnalyses::all();
+  return runLoopFuse(F, AM, /*OnlyGroups=*/true);
+}
+
+static PreservedAnalyses runLoopFuse(Function &F, FunctionAnalysisManager &AM,
+                                     bool OnlyGroups) {
   auto &LI = AM.getResult<LoopAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &DI = AM.getResult<DependenceAnalysis>(F);
@@ -1900,7 +1947,7 @@ PreservedAnalyses LoopFusePass::run(Function &F, FunctionAnalysisManager &AM) {
   if (Changed)
     PDT.recalculate(F);
 
-  LoopFuser LF(LI, DT, DI, SE, PDT, ORE, AC, TTI);
+  LoopFuser LF(LI, DT, DI, SE, PDT, ORE, AC, TTI, OnlyGroups);
   Changed |= LF.fuseLoops(F);
   if (!Changed)
     return PreservedAnalyses::all();

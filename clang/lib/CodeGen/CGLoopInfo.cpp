@@ -438,6 +438,11 @@ SmallVector<Metadata *, 4> clang::CodeGen::LoopInfo::createMetadata(
         Ctx, {MDString::get(Ctx, "llvm.loop.unroll.runtime.min_trip"),
               ConstantAsMetadata::get(ConstantInt::get(
                   llvm::Type::getInt32Ty(Ctx), LO.UnrollMinTrip))}));
+  if (LO.FuseGroup)
+    LoopProperties.push_back(MDNode::get(
+        Ctx, {MDString::get(Ctx, "llvm.loop.fuse.group"),
+              ConstantAsMetadata::get(ConstantInt::get(
+                  llvm::Type::getInt32Ty(Ctx), LO.FuseGroup - 1))}));
   if (LO.Split != LoopOptInfo::Unset)
     Flag(LO.Split == LoopOptInfo::On ? "llvm.loop.split.enable"
                                      : "llvm.loop.split.disable");
