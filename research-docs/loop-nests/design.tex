@@ -1,0 +1,608 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+  frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2mm,
+  xrightmargin=2mm,aboveskip=8pt,belowskip=8pt,showstringspaces=false}
+\newcommand{\flag}[1]{\texttt{#1}}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\title{Design Document\\[4pt]
+\large Loop nests: interchange, tiling and fusion\\
+in LLVM and Clang, and in GCC}
+\author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
+Claude Fable 5.2 (Anthropic)}
+\date{2 January 2027}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Dense linear algebra is written as loop nests over arrays, and
+how fast such a nest runs is decided by three things: the order of its
+loops, whether the loops are cut into blocks that fit the cache, and
+which nests share a loop. This document describes what was done about
+each of the three on LLVM 23.1.8 and GCC 16.2.1, starting from one paper,
+and what was measured on the PolyBench suite.
+
+\textbf{The results in one table.} PolyBench/C 4.2.1 with its large
+data set, on x86-64, one thread, idle machine, in seconds. The options
+are \flag{-O3 -march=native}, and the output of every build is
+identical.
+
+\begin{center}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Kernel & Before & After & With \\
+\midrule
+2mm (two matrix products)        & 1.72 & 0.21 & Clang, \flag{-floop-interchange} \\
+3mm (three matrix products)      & 2.69 & 0.35 & Clang, \flag{-floop-interchange} \\
+covariance                       & 3.37 & 0.35 & Clang, \texttt{\#pragma loopopt polyhedral} \\
+doitgen                          & 0.41 & 0.05 & Clang, \texttt{\#pragma loopopt polyhedral} \\
+syr2k                            & 1.89 & 0.41 & Clang, \texttt{\#pragma loopopt polyhedral} \\
+matrix product, 1024 by 1024     & 0.78 & 0.17 & GCC, \flag{-O3} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{What there is not.} There is no tiling pass of our own: tiling
+is done by Polly, LLVM's polyhedral optimizer, which is now usable for
+one loop nest at a time. GCC has nothing that corresponds to Polly or to
+the test at run time. Everything is for one thread.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{The starting point}
+\label{sec:start}
+
+The work started from L.-N.~Pouchet, U.~Bondhugula, C.~Bastoul,
+A.~Cohen, J.~Ramanujam, P.~Sadayappan and N.~Vasilache, \emph{Loop
+Transformations: Convexity, Pruning and Optimization}, POPL 2011
+(\url{https://www.cs.colostate.edu/~pouchet/doc/popl-article.11.pdf}).
+
+\textbf{What the paper does.} It works in the polyhedral model. It
+enumerates every legal way to group the statements of a program into
+shared loops, which it calls the statement interleaving; for each it
+builds a complete transformation with tiling and parallelization;
+generates C source; compiles it; runs it on the target machine; and
+keeps the fastest.
+
+\textbf{What it shows.} Which loops to fuse is not a question with one
+answer. It interacts with the order of the loops, and the best answer
+differs between machines: in the case the paper shows in detail, the
+best structure for one machine is 10 to 20 per cent better than the best
+for the other.
+
+\textbf{Why it is not a compiler pass.} It chooses by running the
+program, it is source to source, and it needs a polyhedral optimizer.
+Its numbers, 1.3 to 15 times against the Intel compiler, are for 16 and
+24 cores, and most of that is tiling and parallelism from the optimizer
+behind it.
+
+\textbf{What was taken from it.} The observation that interchange,
+distribution, tiling and fusion are one decision, and its test suite.
+Each of the sections below is one part of that decision made available
+to the user: by an option for a file, by a pragma for a loop nest, and
+with the loop advisor saying where.
+
+\section{What was measured first}
+\label{sec:first}
+
+PolyBench/C 4.2.1 is the suite that the paper's programs come from: 30
+kernels of linear algebra, stencils and data mining. All numbers in this
+document are for its large data set, on x86-64 (Intel Core i9-13900K,
+one performance core, \texttt{taskset -c 4}), with
+\flag{-O3 -march=native}, one thread, on an idle machine, the best of
+three runs, in seconds. Each build's printed arrays were compared with
+those of plain Clang, built again with the medium data set and
+\flag{-ffp-contract=off}: they are identical for every kernel and every
+build.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Kernel & Clang & Clang, interchange & Clang, Polly & Polly, no tiling & GCC 16.2.1 \\
+\midrule
+covariance      & 3.37 & 3.35 & 0.35 & 3.36 & 3.26 \\
+doitgen         & 0.41 & 0.41 & 0.05 & 0.31 & 0.28 \\
+syr2k           & 1.89 & 1.88 & 0.41 & 0.40 & 1.76 \\
+3mm             & 2.69 & 0.35 & 0.90 & 2.55 & 1.89 \\
+2mm             & 1.70 & 0.21 & 0.56 & 1.63 & 1.29 \\
+lu              & 2.78 & 2.76 & 1.29 & 1.12 & 2.29 \\
+correlation     & 3.25 & 3.30 & 1.78 & 3.22 & 3.26 \\
+adi             & 5.89 & 5.89 & 3.64 & 6.52 & 7.02 \\
+trmm            & 0.98 & 0.97 & 0.70 & 0.70 & 0.97 \\
+fdtd-2d         & 0.77 & 0.77 & 0.57 & 0.57 & 0.82 \\
+\midrule
+gemm            & 0.17 & 0.17 & 0.45 & 1.27 & 0.19 \\
+heat-3d         & 1.02 & 0.96 & 2.08 & 1.74 & 1.02 \\
+jacobi-2d       & 0.67 & 0.67 & 1.60 & 1.40 & 0.73 \\
+floyd-warshall  & 7.85 & 7.83 & 92.75 & 92.68 & 8.45 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{``Clang, interchange''} is \flag{-floop-interchange} with
+  the changes of Section~\ref{sec:interchange}. Before them the option
+  changed none of these kernels.
+\item \textbf{``Clang, Polly''} is \flag{-mllvm -polly}; ``no tiling''
+  adds \flag{-mllvm -polly-tiling=false}.
+\item \textbf{Above the line Polly is 1.3 to 10 times faster than
+  Clang}, and for six of the ten that is its tiling.
+\item \textbf{Below the line Polly is 2 to 12 times slower.} It cannot
+  be turned on for a program.
+\item \textbf{Interchange and Polly complement each other:} interchange
+  takes the two kernels that are matrix products and is 2.6 times
+  faster than Polly there; Polly takes the kernels that need tiling.
+\item The other sixteen kernels are within a few per cent on all builds
+  or too short to time.
+\item \textbf{GCC's polyhedral optimizer}
+  (\flag{-floop-nest-optimize}, Graphite) was no faster than GCC without
+  it on any kernel and takes 94.8 seconds on floyd-warshall. It is not
+  used in anything below.
+\end{itemize}
+
+\section{The order of the loops: interchange}
+\label{sec:interchange}
+
+LLVM has a loop interchange pass, off by default, reached with
+\flag{-floop-interchange}. It declined the product of two matrices in
+every way of writing it. Four changes, each for one reason that it
+declined.
+
+\subsection{The sum is in a register}
+
+\begin{lstlisting}
+for (i ...) for (j ...) for (k ...)
+  c[i][j] += a[i][k] * b[k][j];
+\end{lstlisting}
+
+By the time the pass runs, an earlier pass has moved the load and the
+store of \texttt{c[i][j]} out of the innermost loop. The sum then lives
+in a register across that loop and the loops cannot change places.
+
+\textbf{The change:} the pass puts the load and the store back into the
+loop before it looks at the nest, and takes them out again, exactly, if
+no loops are interchanged. Every element is summed in the order it was,
+so the result is the same to the last bit and no reassociation is
+needed. This was done on 31~December 2026; see the options reference,
+section ``Loop interchange''.
+
+\subsection{The sum starts from a value}
+\label{sec:start-of-sum}
+
+\begin{lstlisting}
+for (i ...) for (j ...) {
+  c[i][j] = 0;                                  /* the start */
+  for (k ...) c[i][j] += a[i][k] * b[k][j];     /* the sum   */
+}
+\end{lstlisting}
+
+and the same with the sum in a variable that is stored behind the loop,
+or with \texttt{d[i][j] *= beta} in front of it. The statement that sets
+the start stands between the loops, so they are not perfectly nested.
+
+\textbf{The change:} the nest is distributed. A copy of it that runs in
+front keeps the start and loses the innermost loop; the nest itself
+loses the start:
+
+\begin{lstlisting}
+for (i ...) for (j ...) c[i][j] = 0;
+for (i ...) for (j ...) for (k ...) c[i][j] += a[i][k] * b[k][j];
+\end{lstlisting}
+
+\textbf{When:} nothing in the start may depend on the sum of an earlier
+element; the sum must be the only thing in the innermost loop that
+writes its element; the rest of the nest must do nothing with memory.
+If no loops are then interchanged, the nest is put back as it was.
+
+\subsection{The arrays may overlap}
+\label{sec:overlap}
+
+\begin{lstlisting}
+void product(double *c, double *a, double *b) { ... }
+\end{lstlisting}
+
+Nothing says that the three arrays are apart. A store to one may be a
+store to another, and nothing can be said of the order of the
+iterations. Code that takes its matrices as arguments is of this kind,
+and so is PolyBench.
+
+\textbf{The change:} the nest gets a second version.
+
+\begin{lstlisting}
+if (c, a and b do not overlap)
+  the nest, with its loops interchanged
+else
+  the nest as it was
+\end{lstlisting}
+
+\begin{itemize}
+\item The test compares, for each pair of arrays of which one is
+  written, the ranges of addresses that the nest uses: two comparisons a
+  pair, at most eight pairs.
+\item The ranges are computed in front of the nest from the bounds of
+  its loops. The subscripts must be affine in the loop counters.
+\item In the first version the loads and stores carry alias scopes that
+  say which array they belong to, so that every later pass, the
+  vectorizer included, knows the arrays to be apart there.
+\item If no loops are interchanged there is no second version and no
+  test.
+\end{itemize}
+
+\subsection{What was measured}
+
+The three ways of writing the product, arrays that are variables, 1024
+by 1024 \texttt{double}:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Build & Seconds \\
+\midrule
+Clang                                        & 3.28 \\
+Clang, \flag{-floop-interchange}             & 0.20 \\
+Clang with Polly (\flag{-mllvm -polly})      & 0.23 \\
+GCC 16.2.1, before                           & 0.78 \\
+GCC 16.2.1, now                              & 0.17 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+PolyBench, whose arrays are pointers: 2mm 1.72 to 0.21 seconds, 3mm 2.69
+to 0.35, gemver 0.012 to 0.007, mvt 0.011 to 0.005; no kernel is slower.
+
+\textbf{To reproduce} a PolyBench number (the directory is that of the
+unpacked suite):
+
+\begin{lstlisting}
+clang -O3 -march=native -floop-interchange -DLARGE_DATASET -DPOLYBENCH_TIME \
+    -I utilities -I linear-algebra/kernels/2mm utilities/polybench.c \
+    linear-algebra/kernels/2mm/2mm.c -lm -o 2mm
+taskset -c 4 ./2mm
+\end{lstlisting}
+
+\subsection{What was checked}
+
+\begin{itemize}
+\item \textbf{Results:} sixteen loop nests and the three forms above are
+  the same to the last bit at \flag{-O0}, \flag{-O3} and with
+  interchange.
+\item \textbf{Overlap:} a program that calls the products with arrays
+  that are apart and with arrays that overlap in five different ways
+  gives the results of \flag{-O0} in every case.
+\item \textbf{Other programs:} the 1,520 programs of GCC's torture tests
+  that Clang builds give the same output with the option as without.
+\item \textbf{Undo:} the tests compare a nest that is taken up and put
+  back with the same nest left alone, by \texttt{diff}.
+\end{itemize}
+
+\subsection{In GCC}
+\label{sec:gcc}
+
+GCC's interchange pass is on at \flag{-O3}. It also declined the matrix
+product, for two reasons of its own:
+
+\begin{itemize}
+\item \textbf{It refused every floating-point sum of the inner loop
+  without \flag{-fassociative-math}.} For a sum that is stored to an
+  element of an array the pass keeps the sum in its element in every
+  iteration; each element is summed in the order it was and nothing is
+  reassociated. The test is now made only for sums of another kind.
+\item \textbf{A count of statements stopped the form that starts from a
+  constant.} It no longer weighs against an interchange after which
+  every access is along a row where one was not.
+\end{itemize}
+
+1024 by 1024: 0.78 to 0.17 seconds for \texttt{+=}, for the start from
+0, and for the sum in a variable, with the results of \flag{-O0}.
+
+\textbf{Three differences from Clang:}
+
+\begin{itemize}
+\item This changes what \flag{-O3} does in GCC for every program; in
+  Clang the pass is behind an option or a pragma.
+\item GCC does not take \texttt{d[i][j] *= beta} in front of the loop.
+\item GCC has no test at run time, so it does not take arrays that may
+  overlap: PolyBench's 2mm takes 1.27 seconds with GCC and 0.21 with
+  Clang.
+\end{itemize}
+
+Checked with GCC's \path{execute.exp}, \path{tree-ssa.exp} and
+\path{vect.exp}: 44,956 passes; the six failures, all of
+\path{gcc.dg/vect/vect-alias-check-4.c}, are there without the change.
+The change is not in the Fedora packages built on 2~January 2027.
+
+\section{Blocks that fit the cache: tiling}
+\label{sec:tiling}
+
+Tiling cuts the loops of a nest into blocks, so that the data of one
+block stays in the cache while the block is worked on. Neither compiler
+tiles by default.
+
+\subsection{What Polly does, and why it needs a pragma}
+
+Polly is LLVM's polyhedral optimizer. It is part of the LLVM sources and
+is built into Clang only if LLVM is configured with it:
+
+\begin{lstlisting}
+cmake ... -DLLVM_ENABLE_PROJECTS="clang;lld;polly"
+\end{lstlisting}
+
+It then runs only with \flag{-mllvm -polly}, on every loop nest of the
+file that it understands. The table of Section~\ref{sec:first} says what
+that is worth: up to ten times on the kernels that need tiling, and up
+to twelve times slower on four others. So it has to be chosen nest by
+nest.
+
+\begin{lstlisting}
+#pragma loopopt polyhedral       /* Polly for this loop nest */
+#pragma loopopt nopolyhedral     /* Polly leaves this nest alone */
+\end{lstlisting}
+
+\begin{itemize}
+\item In front of a loop it is for that loop and the loops inside it;
+  in front of a function, for all its loops.
+\item \textbf{\texttt{polyhedral} needs no option.} In a Clang built
+  with Polly, at \flag{-O2} and \flag{-O3}, Polly's passes run on a
+  function that has a loop which asks, and there only on regions all of
+  whose loops ask. Every other function is compiled as without Polly.
+\item \textbf{\texttt{nopolyhedral}} matters where \flag{-mllvm -polly}
+  is given.
+\item In a Clang without Polly, and in GCC, both are accepted and do
+  nothing.
+\end{itemize}
+
+\subsection{What was measured}
+
+The pragma in the place of PolyBench's own marker, no \flag{-polly}:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel & Clang & With the pragma & \flag{-mllvm -polly} \\
+\midrule
+covariance (in front of the function) & 3.36 & 0.35 & 0.35 \\
+syr2k                                  & 1.97 & 0.41 & 0.41 \\
+doitgen                                & 0.41 & 0.05 & 0.05 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With \flag{-mllvm -polly} and \texttt{nopolyhedral} on its loop nest,
+floyd-warshall takes 7.85 seconds, as without Polly. Polly's own 1,132
+tests pass with the change.
+
+\subsection{Why there is no tiling pass of our own}
+
+\begin{itemize}
+\item \textbf{Polly has it}, and the pragma makes it usable one nest at
+  a time.
+\item \textbf{It would be the largest piece of this work}, and would
+  have to find again what Polly has been tuned for: the size of a block,
+  which loops to tile, the blocks at the edges.
+\item \textbf{For code that comes from MLIR}, as in IREE, tiling is done
+  on the operations of the \texttt{linalg} dialect before there are any
+  loops. A pass on LLVM's loops would help C that is written by hand,
+  not that.
+\item \textbf{When it would be worth doing:} if Polly cannot be part of
+  the LLVM build that is used.
+\end{itemize}
+
+\subsection{Limits}
+
+Whether a nest gains from Polly has to be measured; the four kernels
+below the line in Section~\ref{sec:first} are the reason. The loop
+advisor does not yet say where to try it. GCC has no counterpart.
+
+\section{Which nests share a loop: fusion groups}
+\label{sec:fusion}
+
+This is the paper's own subject.
+
+\subsection{The report}
+
+The loop advisor (\flag{-flto-loop-advisor}) has an entry for loop nests
+of one function that follow one another and are executed together, up to
+four:
+
+\begin{lstlisting}
+Loop nests in a row: worth trying
+  In kernel, 3 loop nests follow one another:
+    nest 1 (line 10, ...): 3000 x 3000 iterations; reads b (68 MB); writes a (68 MB);
+    nest 2 (line 15, ...): 3000 x 3000 iterations; reads a (68 MB); writes c (68 MB);
+    nest 3 (line 20, ...): 3000 x 3000 iterations; reads c (68 MB); reads b (68 MB);
+                           writes d (68 MB);
+  Ways to group them, other than as they are:
+    {1 2 3}: worth trying, 274 MB come through the cache where apart 480 MB do
+    {1} {2 3}: worth trying, 411 MB come through the cache where apart 480 MB do
+    {1 2} {3}: worth trying, 411 MB come through the cache where apart 480 MB do
+  In the source: "#pragma loopopt fuse_group(1)" in front of each nest of a group,
+  with another number for another group. ...
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{The model:} apart, every nest brings its arrays through
+  the cache; fused, an array that two nests of a group use comes through
+  once.
+\item \textbf{Worth trying} if the nests of a group share an array and
+  the group does not fit the first-level cache. \textbf{Cannot tell} if
+  an iteration count or the extent of an array is not a constant.
+  \textbf{Not possible} if the loops of two nests of a group run
+  different numbers of iterations; if the counts are the same in
+  another order, the report says that the loops of one nest have to be
+  interchanged first.
+\item \textbf{It does not check the dependences.} The fusion pass does
+  when it is asked.
+\end{itemize}
+
+\subsection{The pragma}
+
+\begin{lstlisting}
+#pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) a[i][j] = b[i][j] * 2.0 + 1.0;
+#pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) c[i][j] = a[i][j] * a[i][j];
+#pragma loopopt fuse_group(2)
+  for (i ...) for (j ...) d[i][j] = c[i][j] + b[i][j];
+\end{lstlisting}
+
+\begin{itemize}
+\item Nests with the same number are fused, if they follow one another,
+  run the same number of iterations and the dependences allow it. A
+  group that cannot be fused is left as it is.
+\item No option is needed: the pass is in Clang's pipeline at \flag{-O1}
+  and above, behind loop interchange, and does nothing for a function
+  without such a pragma.
+\item Nests with different numbers stay apart, and so do a nest with a
+  number and one without, also under \flag{-flto-loop-fusion}.
+\item GCC accepts the item and does nothing.
+\end{itemize}
+
+\subsection{What was measured}
+
+The three nests above, four arrays of 68~MB, 20 runs; the result is
+identical:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Grouping & Seconds \\
+\midrule
+as written: \{1\} \{2\} \{3\}     & 0.49 \\
+\{1 2\} \{3\}                       & 0.42 \\
+\{1\} \{2 3\}                       & 0.41 \\
+\{1 2 3\}                           & 0.32 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+That is the order in which the advisor lists them.
+
+\subsection{What of the paper is not done}
+
+\begin{itemize}
+\item \textbf{The search.} The paper builds every grouping and times it.
+  Here the user does that, by the pragma. A script that does it from the
+  advisor's report would be the paper's method, kept outside the
+  compiler.
+\item \textbf{Interchange to make nests fit.} The advisor says when the
+  loops of a nest would have to be interchanged for a grouping; the
+  fusion pass does not do it.
+\item \textbf{The convex formulation.} It is a result about the space of
+  schedules; using it means writing a polyhedral scheduler, which both
+  compilers already have from a library.
+\item \textbf{Parallel loops.}
+\end{itemize}
+
+\section{Summary of options and pragmas}
+\label{sec:summary}
+
+\begin{center}
+\begin{tabular}{@{}p{62mm}p{86mm}@{}}
+\toprule
+Option or pragma & What it does \\
+\midrule
+\flag{-floop-interchange} (Clang) & Loop interchange for the file, with
+  the four changes of Section~\ref{sec:interchange}. \\
+\texttt{\#pragma loopopt interchange} & The same for one loop nest,
+  without the option. \texttt{nointerchange} keeps a nest as it is. Clang
+  and GCC. \\
+\texttt{\#pragma loopopt polyhedral} & Polly, with its tiling, for one
+  loop nest or one function. \texttt{nopolyhedral} keeps Polly away.
+  Clang built with Polly; accepted by GCC. \\
+\texttt{\#pragma loopopt fuse\_group(}$N$\texttt{)} & Fuses the loop nests
+  of a function that have the same number. Clang; accepted by GCC. \\
+\flag{-flto-loop-advisor} (Clang) & The report, at link time, which
+  includes ``Loop nests in a row''. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Options of LLVM, each given after \flag{-mllvm}:
+
+\begin{lstlisting}
+-loop-interchange-demote-promoted-reductions=false   the sum stays in a register
+-loop-interchange-distribute-start=false             the start stays in the nest
+-loop-interchange-runtime-overlap-checks=false       no test at run time
+-loop-interchange-max-runtime-overlap-checks=N       the most pairs tested (8)
+-polly-marked-loops=false                            the polyhedral pragma is ignored
+\end{lstlisting}
+
+All of this is described with the other loop work in the options
+reference, \emph{Flags and Knobs}.
+
+\section{Where the code is}
+\label{sec:code}
+
+\begin{center}
+\begin{tabular}{@{}p{50mm}p{98mm}@{}}
+\toprule
+What & Where \\
+\midrule
+Interchange & \path{llvm/lib/Transforms/Scalar/LoopInterchange.cpp}:
+  \texttt{DemotedReduction}, \texttt{DistributedStart},
+  \texttt{VersionedNest} \\
+Polly for marked loops & \path{polly/lib/Support/RegisterPasses.cpp},
+  \path{polly/lib/Analysis/ScopDetection.cpp} \\
+Fusion groups & \path{llvm/lib/Transforms/Scalar/LoopFuse.cpp} \\
+The advisor's report & \path{llvm/lib/Transforms/IPO/LoopAdvisor.cpp} \\
+The pragma & \path{clang/lib/Parse/ParsePragma.cpp},
+  \path{clang/lib/CodeGen/CGLoopInfo.cpp} \\
+GCC & \path{gcc/gimple-loop-interchange.cc},
+  \path{gcc/c-family/c-pragma.cc} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Tests, in LLVM:
+
+\begin{itemize}
+\item \path{llvm/test/Transforms/LoopInterchange/demote-promoted-reduction.ll}
+\item \path{llvm/test/Transforms/LoopInterchange/distribute-start.ll}
+\item \path{llvm/test/Transforms/LoopInterchange/runtime-overlap-checks.ll}
+\item \path{llvm/test/Transforms/LoopInterchange/marked.ll}
+\item \path{llvm/test/Transforms/LoopFusion/fuse-groups.ll}
+\item \path{llvm/test/Transforms/LoopAdvisor/nests.ll}
+\item \path{polly/test/ScopDetect/loopopt-polyhedral.ll}
+\item \path{clang/test/CodeGen/pragma-loopopt.c}
+\end{itemize}
+
+In GCC: \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}.
+
+The LLVM work is on the branch \texttt{loop-advisor} of
+\url{https://github.com/steleman/llvm-23.1.8}, the GCC work on the
+branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
+
+\section{Open}
+\label{sec:open}
+
+\begin{itemize}
+\item \textbf{AArch64.} Every number here is for x86-64. Nothing in the
+  changes is specific to it, and none of it was run on AArch64.
+\item \textbf{The advisor and Polly.} The advisor does not say which
+  nests to try \texttt{polyhedral} on.
+\item \textbf{The search over groupings}, as a script.
+\item \textbf{GCC:} the start that is computed
+  (\texttt{d[i][j] *= beta}), a test at run time for arrays that may
+  overlap, and fusion groups in its own fusion pass.
+\item \textbf{Rows whose length is known only at run time.} The
+  dependence analysis cannot always tell the elements apart.
+\item \textbf{The failing GCC test}
+  \path{gcc.dg/vect/vect-alias-check-4.c}, which fails without these
+  changes as well, has not been looked into.
+\end{itemize}
+
+\end{document}
