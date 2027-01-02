@@ -1574,6 +1574,69 @@ new $2.34$.
 \flag{corei7-avx} and 164 KB for \flag{native}, against 39 KB and 40 KB
 without the option.
 
+\subsection{Loop nests of one function: \texttt{fuse\_group}}
+\label{sec:fuse-group}
+
+\flag{-flto-loop-fusion} is for loops that sit in routines which are
+called in a row. Loop nests that follow one another in \emph{one}
+function are a different question, and it has no single answer: which
+nests share a loop is one decision with how their loops are ordered, and
+the best grouping depends on the machine. That is the subject of
+Pouchet et al., \emph{Loop Transformations: Convexity, Pruning and
+Optimization}, POPL 2011
+(\url{https://www.cs.colostate.edu/~pouchet/doc/popl-article.11.pdf}),
+which enumerates the legal groupings of a program and chooses among them
+by running each. Here the advisor lists the groupings
+(Section~\ref{sec:advisor}), the user chooses, and a pragma says which:
+
+\begin{lstlisting}
+#pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) a[i][j] = b[i][j] * 2.0 + 1.0;
+#pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) c[i][j] = a[i][j] * a[i][j];
+#pragma loopopt fuse_group(2)
+  for (i ...) for (j ...) d[i][j] = c[i][j] + b[i][j];
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{Nests with the same number are fused}, if they follow one
+  another, run the same number of iterations, and the dependences allow
+  it. The pass checks; a group that cannot be fused is left as it is.
+\item \textbf{No option is needed.} The pass
+  (\texttt{loop-fusion-groups}) is in Clang's pipeline at \flag{-O1} and
+  above, behind loop interchange, and does nothing for a function
+  without such a pragma.
+\item Nests with different numbers stay apart, and so do a nest with a
+  number and one without, also where \flag{-flto-loop-fusion} is given.
+\item The inner loops of two fused nests are fused in their turn.
+\item GCC accepts the item and does nothing.
+\end{itemize}
+
+\textbf{Measured:} the three nests above, 3000 by 3000 \texttt{double},
+four arrays of 68~MB, x86-64, \flag{-O3 -march=native}, one thread, idle
+machine; the result is identical.
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Grouping & Seconds for 20 runs \\
+\midrule
+as written: \{1\} \{2\} \{3\}     & 0.49 \\
+\{1 2\} \{3\}                       & 0.42 \\
+\{1\} \{2 3\}                       & 0.41 \\
+\{1 2 3\}                           & 0.32 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+That is the order in which the advisor lists them. Tests:
+\path{llvm/test/Transforms/LoopFusion/fuse-groups.ll},
+\path{llvm/test/Transforms/LoopAdvisor/nests.ll}.
+
+\textbf{Not done:} the paper's search, which would build every grouping
+and time it, and fusing nests whose loops first have to be interchanged
+to match. The advisor says when that is the case.
+
 \subsection{In GCC: \flag{-flto-loop-fusion}}
 \label{sec:fusion-gcc}
 
@@ -2285,7 +2348,8 @@ order it was, so the results are the same to the last bit.
 \item nothing in the start depends on the sum of an earlier element
   (\texttt{c[i][j] = c[i][j-1] / 2} in front of the loop stops it);
 \item the compiler knows which arrays overlap: arrays that are
-  variables, or pointers marked \texttt{restrict};
+  variables, or pointers marked \texttt{restrict}; or the nest is one
+  that gets a test at run time (Section~\ref{sec:interchange-overlap});
 \item the sum is the only thing in the innermost loop that writes its
   element;
 \item the rest of the nest does nothing with memory.
@@ -2327,11 +2391,9 @@ put back.
 \textbf{Not taken:}
 
 \begin{itemize}
-\item \textbf{Pointers that may overlap.} A function that gets its
-  arrays as plain pointers, or from an allocator the compiler cannot see
-  into, is left alone: the compiler would need a test at run time that
-  the arrays are apart, and the pass has none. This is why the kernels
-  of PolyBench (Section~\ref{sec:polly}) are not helped.
+\item \textbf{Pointers that may overlap} were not taken when this was
+  written. They are now, behind a test at run time:
+  Section~\ref{sec:interchange-overlap}.
 \item \textbf{Rows whose length is known only at run time}
   (\texttt{double (*c)[n]}): the dependence analysis cannot tell the
   elements apart. That also stops the \texttt{+=} form.
@@ -2368,6 +2430,95 @@ are there without the change. Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
 patch 0010 of the loop work and is \textbf{not in the packages} built on
 2~January 2027.
+
+\subsection{Arrays that may overlap: a test at run time}
+\label{sec:interchange-overlap}
+
+\begin{lstlisting}
+void product(double *c, double *a, double *b) {
+  for (i ...) for (j ...) for (k ...)
+    c[i*n + j] += a[i*n + k] * b[k*n + j];
+}
+\end{lstlisting}
+
+Nothing says that \texttt{c}, \texttt{a} and \texttt{b} are apart. A
+store to \texttt{c} may then be a store to \texttt{a}, nothing can be
+said of the order of the iterations, and the loops stayed as they were.
+Most code that takes its matrices as arguments is of this kind, and so
+are the kernels of PolyBench, whose arrays come from an allocator in
+another file.
+
+\textbf{What the pass now does.} It makes a second version of the nest:
+
+\begin{lstlisting}
+if (c, a and b do not overlap)
+  the nest, with its loops interchanged
+else
+  the nest as it was
+\end{lstlisting}
+
+\begin{itemize}
+\item \textbf{The test} compares, for each pair of arrays of which one
+  is written, the range of addresses that the nest uses of one with that
+  of the other: two comparisons a pair. Pairs of arrays that are only
+  read are not tested, and neither are pairs that the compiler knows to
+  be apart.
+\item \textbf{The ranges} are computed in front of the nest from the
+  bounds of its loops. For that the subscripts have to be affine in the
+  loop counters, with steps of a known sign, and the iteration counts
+  must not change in the nest. Otherwise the nest is left.
+\item \textbf{If no loops are interchanged, there is no second version
+  and no test:} the nest is as it was, to the letter.
+\item The steps of Section~\ref{sec:interchange-start} work in the
+  version in which the arrays are apart.
+\end{itemize}
+
+\textbf{Options.} On with \flag{-floop-interchange} and with
+\texttt{\#pragma loopopt interchange}. Two options of LLVM, each given
+after \flag{-mllvm}:
+
+\begin{lstlisting}
+-loop-interchange-runtime-overlap-checks=false     turns it off
+-loop-interchange-max-runtime-overlap-checks=N     the most pairs tested (8)
+\end{lstlisting}
+
+\textbf{Measured,} PolyBench/C 4.2.1, large data set, one thread,
+x86-64, \flag{-O3 -march=native}, idle machine, best of three, seconds.
+The arrays that each build prints are identical.
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Kernel & Clang & Clang, \flag{-floop-interchange} & Clang, Polly & GCC 16.2.1 \\
+\midrule
+2mm    & 1.72  & 0.21  & 0.55  & 1.27 \\
+3mm    & 2.69  & 0.35  & 0.90  & 1.90 \\
+gemver & 0.012 & 0.007 & 0.005 & 0.011 \\
+mvt    & 0.011 & 0.005 & 0.004 & 0.010 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The other 26 kernels are unchanged by the option, none is slower, and
+the full table is in Section~\ref{sec:polly}. GCC does not take these:
+its pass has no such test.
+
+\textbf{Checked:}
+
+\begin{itemize}
+\item A program that calls three forms of the matrix product with
+  arrays that are apart and with arrays that overlap in five different
+  ways gives the results of \flag{-O0} in every case.
+\item The 1,520 programs of GCC's torture tests give the same output.
+\item \path{llvm/test/Transforms/LoopInterchange/runtime-overlap-checks.ll}
+  checks the test that is emitted, and that a nest which is not
+  interchanged is unchanged.
+\end{itemize}
+
+\textbf{Limits.} The nest is there twice, so the code is larger. Rows
+whose length is known only at run time are taken if the length is known
+not to be negative. A nest in which some address is not affine, or which
+calls a function, is left.
 
 \subsection{Where it comes from}
 \label{sec:interchange-paper}
@@ -2432,28 +2583,29 @@ into blocks that fit the cache (tiling).
 PolyBench/C 4.2.1, large data set, one thread, x86-64,
 \flag{-O3 -march=native}, idle machine, best of three runs, seconds. The
 arrays that each build prints are the same as plain Clang's for every
-kernel.
+kernel. The column for \flag{-floop-interchange} is from a second run on
+the same day.
 
 \begin{center}
-\begin{tabular}{@{}lrrrr@{}}
+\begin{tabular}{@{}lrrrrr@{}}
 \toprule
-Kernel & Clang & Clang, Polly & Polly, no tiling & GCC 16.2.1 \\
+Kernel & Clang & Clang, interchange & Clang, Polly & Polly, no tiling & GCC 16.2.1 \\
 \midrule
-covariance      & 3.37 & 0.35 & 3.36 & 3.26 \\
-doitgen         & 0.41 & 0.05 & 0.31 & 0.28 \\
-syr2k           & 1.89 & 0.41 & 0.40 & 1.76 \\
-3mm             & 2.69 & 0.90 & 2.55 & 1.89 \\
-2mm             & 1.70 & 0.56 & 1.63 & 1.29 \\
-lu              & 2.78 & 1.29 & 1.12 & 2.29 \\
-correlation     & 3.25 & 1.78 & 3.22 & 3.26 \\
-adi             & 5.89 & 3.64 & 6.52 & 7.02 \\
-trmm            & 0.98 & 0.70 & 0.70 & 0.97 \\
-fdtd-2d         & 0.77 & 0.57 & 0.57 & 0.82 \\
+covariance      & 3.37 & 3.35 & 0.35 & 3.36 & 3.26 \\
+doitgen         & 0.41 & 0.41 & 0.05 & 0.31 & 0.28 \\
+syr2k           & 1.89 & 1.88 & 0.41 & 0.40 & 1.76 \\
+3mm             & 2.69 & 0.35 & 0.90 & 2.55 & 1.89 \\
+2mm             & 1.70 & 0.21 & 0.56 & 1.63 & 1.29 \\
+lu              & 2.78 & 2.76 & 1.29 & 1.12 & 2.29 \\
+correlation     & 3.25 & 3.30 & 1.78 & 3.22 & 3.26 \\
+adi             & 5.89 & 5.89 & 3.64 & 6.52 & 7.02 \\
+trmm            & 0.98 & 0.97 & 0.70 & 0.70 & 0.97 \\
+fdtd-2d         & 0.77 & 0.77 & 0.57 & 0.57 & 0.82 \\
 \midrule
-gemm            & 0.17 & 0.45 & 1.27 & 0.19 \\
-heat-3d         & 1.02 & 2.08 & 1.74 & 1.02 \\
-jacobi-2d       & 0.67 & 1.60 & 1.40 & 0.73 \\
-floyd-warshall  & 7.85 & 92.75 & 92.68 & 8.45 \\
+gemm            & 0.17 & 0.17 & 0.45 & 1.27 & 0.19 \\
+heat-3d         & 1.02 & 0.96 & 2.08 & 1.74 & 1.02 \\
+jacobi-2d       & 0.67 & 0.67 & 1.60 & 1.40 & 0.73 \\
+floyd-warshall  & 7.85 & 7.83 & 92.75 & 92.68 & 8.45 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -2466,9 +2618,11 @@ floyd-warshall  & 7.85 & 92.75 & 92.68 & 8.45 \\
   turning it on for a program.
 \item The other sixteen kernels are within a few per cent on all builds
   or too short to time.
-\item \flag{-floop-interchange} changes none of these: PolyBench gets
-  its arrays from an allocator in another file
-  (Section~\ref{sec:interchange-start}). GCC's own polyhedral optimizer
+\item \textbf{``Clang, interchange'' is \flag{-floop-interchange}} with
+  the test at run time of Section~\ref{sec:interchange-overlap}. It takes
+  2mm and 3mm, where it is 2.6 times faster than Polly, and changes
+  nothing else here: it has no tiling. The two complement each other.
+\item GCC's own polyhedral optimizer
   (\flag{-floop-nest-optimize}) was no faster than GCC without it on any
   kernel, and takes 94.8 seconds on floyd-warshall.
 \end{itemize}
@@ -2609,6 +2763,9 @@ Item & Says, as the option & Clang & GCC \\
   negative & yes & yes \\
 \texttt{interchange}, \texttt{nointerchange} & \flag{-floop-interchange}
   and its negative, for the loop nest of the loop & yes & yes \\
+\texttt{fuse\_group(}$N$\texttt{)} & Loop fusion of the nests of a
+  function that have the same number (Section~\ref{sec:fuse-group}); no
+  option & yes & accepted \\
 \texttt{polyhedral}, \texttt{nopolyhedral} & Polly, for the loop nest of
   the loop (Section~\ref{sec:polly}); no option & yes, if built with
   Polly & accepted \\
@@ -2891,6 +3048,15 @@ A least trip count & The loop has a histogram of its trip counts, at
   least half of its executions run fewer than 32 iterations, and no one
   count is half of those: the rule of the unroller
   (Section~\ref{sec:pgo}). \\
+Loop nests in a row & Up to four loop nests of a function follow one
+  another and are executed together. The report gives the iteration
+  counts of each, the arrays it reads and writes with their extents, and
+  every way to group the nests, with the bytes that come through the
+  cache for that grouping and for the nests apart. Worth trying if the
+  nests of a group share an array and the group does not fit the
+  first-level cache; cannot tell if a count or an extent is not a
+  constant. The dependences are not checked
+  (Section~\ref{sec:fuse-group}). \\
 Loop unfolding & \flag{-floop-unfolding} would peel more iterations than
   are peeled without it, and the loop walks memory in steps and calls
   nothing. ``Cannot tell'' for other loops. \\
