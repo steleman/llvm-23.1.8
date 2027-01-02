@@ -2683,7 +2683,18 @@ floyd-warshall takes 7.85 seconds, as without Polly.
 \path{polly/test/ScopDetect/loopopt-polyhedral.ll} and
 \path{clang/test/CodeGen/pragma-loopopt.c} cover the two items.
 
-\textbf{Limits.} Whether a nest gains from Polly has to be measured: the
+\textbf{On AArch64,} compiled for Neoverse V2 and run under emulation
+(no times): the arrays of all 30 kernels are those of plain Clang with
+\flag{-floop-interchange} and with Polly. With interchange 2mm executes
+2.51 instead of 9.29 thousand million instructions, with 208 instead of
+1,595 million misses in a first-level cache of 64~KB; with Polly syr2k
+executes 1.51 instead of 9.39 thousand million, with 13 instead of 1,253
+million misses. The design document for loop nests has the tables.
+
+\textbf{Limits.} What Polly does with a nest depends on the code around
+it: it transforms syr2k and doitgen only when PolyBench's timer calls
+stand around the kernel (\flag{-DPOLYBENCH\_TIME}), which is how every
+number here was taken. Whether a nest gains from Polly has to be measured: the
 table above is the reason. The loop advisor does not yet say where to
 try it.
 
