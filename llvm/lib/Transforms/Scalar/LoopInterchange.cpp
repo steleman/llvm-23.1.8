@@ -45,6 +45,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include <cassert>
@@ -126,6 +127,12 @@ static cl::opt<bool> DemotePromotedReductions(
              "loop keeps in a register, loaded from memory in front of the "
              "loop and stored to the same memory behind it, back into that "
              "memory; undone if no loops are interchanged"));
+
+static cl::opt<bool> DistributeStartOfSum(
+    "loop-interchange-distribute-start", cl::init(true), cl::Hidden,
+    cl::desc("Give the statement that sets the start value of a sum of the "
+             "innermost loop a loop nest of its own, so that the loops of "
+             "the sum can be interchanged"));
 
 static cl::opt<bool> EnableReduction2Memory(
     "loop-interchange-reduction-to-mem", cl::init(false), cl::Hidden,
@@ -835,6 +842,398 @@ void DemotedReduction::keep() {
   Removed.clear();
 }
 
+/// The loop nest of a sum that begins with a value of its own:
+///
+///   for (i) for (j) {
+///     c[i][j] = v;                              // the start
+///     for (k) c[i][j] += a[i][k] * b[k][j];     // the sum
+///   }
+///
+/// The start stands between the loops, so they are not perfectly nested and
+/// cannot change places. Here the nest is distributed: a copy of it that
+/// runs in front keeps the start and loses the innermost loop, and the nest
+/// itself loses the start:
+///
+///   for (i) for (j) c[i][j] = v;
+///   for (i) for (j) for (k) c[i][j] += a[i][k] * b[k][j];
+///
+/// The sum is then in memory in the innermost loop, as DemotedReduction
+/// leaves it. Every element is still summed in the order it was.
+///
+/// The sum may also have been written "s = v; for (k) s += ...;
+/// c[i][j] = s", or have been brought to that form by the passes in front:
+/// then the start is put into memory first.
+///
+/// This is only of use if loops are then interchanged, so all of it can be
+/// undone.
+struct DistributedStart {
+  struct Saved {
+    Instruction *I;
+    SmallVector<Value *, 2> Operands;
+    /// The instruction that followed it.
+    Instruction *Next;
+  };
+  SmallVector<Saved, 8> Removed;
+  PHINode *Phi = nullptr;
+  LoadInst *NewLoad = nullptr;
+  /// The stores made for a sum that was in a register all along.
+  StoreInst *NewStore = nullptr;
+  StoreInst *NewStart = nullptr;
+  /// The address that was computed behind the loop, and what followed it.
+  Instruction *Moved = nullptr;
+  Instruction *MovedFrom = nullptr;
+  /// The copy that has the start, and where it was put.
+  Loop *StartNest = nullptr;
+  BasicBlock *Pred = nullptr;
+  BasicBlock *OrigPreheader = nullptr;
+
+  /// Whether \p LoopList is such a nest: then it is changed.
+  bool distribute(ArrayRef<Loop *> LoopList, AAResults &AA, DependenceInfo &DI,
+                  DominatorTree &DT, LoopInfo &LI, ScalarEvolution &SE);
+  /// Puts the nest back as it was.
+  void undo(DominatorTree &DT, LoopInfo &LI, ScalarEvolution &SE);
+  /// The change stays: what was taken out is deleted.
+  void keep();
+
+private:
+  void take(Instruction *I) {
+    Saved S{I, SmallVector<Value *, 2>(I->operands()), I->getNextNode()};
+    I->removeFromParent();
+    I->dropAllReferences();
+    Removed.push_back(std::move(S));
+  }
+  /// Takes \p V out if it is an instruction of \p BB that nothing uses any
+  /// more, and then what only it used.
+  void takeDead(Value *V, BasicBlock *BB) {
+    SmallVector<Value *, 8> Worklist{V};
+    while (!Worklist.empty()) {
+      auto *I = dyn_cast<Instruction>(Worklist.pop_back_val());
+      if (!I || I->getParent() != BB || isa<PHINode>(I) ||
+          !isInstructionTriviallyDead(I))
+        continue;
+      Worklist.append(I->op_begin(), I->op_end());
+      take(I);
+    }
+  }
+};
+
+/// Whether something in \p Later can depend on an instruction of \p Earlier
+/// that runs in an earlier iteration of the loops around both, where in one
+/// iteration \p Earlier comes first. If not, all of \p Earlier can run in
+/// front of all of \p Later.
+static bool dependsOnEarlierIteration(ArrayRef<Instruction *> Earlier,
+                                      ArrayRef<Instruction *> Later,
+                                      DependenceInfo &DI) {
+  for (Instruction *E : Earlier)
+    for (Instruction *L : Later) {
+      if (isa<LoadInst>(E) && isa<LoadInst>(L))
+        continue;
+      auto D = DI.depends(E, L);
+      if (!D)
+        continue;
+      if (D->isConfused())
+        return true;
+      // The direction is that of E to L. With ">" at a loop, and "=" at
+      // those around it, L runs in an earlier iteration than E does.
+      for (unsigned Level = 1; Level <= D->getLevels(); ++Level) {
+        unsigned Dir = D->getDirection(Level);
+        if (Dir & Dependence::DVEntry::GT)
+          return true;
+        if (!(Dir & Dependence::DVEntry::EQ))
+          break;
+      }
+    }
+  return false;
+}
+
+bool DistributedStart::distribute(ArrayRef<Loop *> LoopList, AAResults &AA,
+                                  DependenceInfo &DI, DominatorTree &DT,
+                                  LoopInfo &LI, ScalarEvolution &SE) {
+  if (LoopList.size() < 2)
+    return false;
+  Loop &L = *LoopList.back();
+  Loop &Top = *LoopList.front();
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Exit = L.getUniqueExitBlock();
+  if (!Preheader || !Latch || !Exit || !L.isInnermost() ||
+      !Exit->getSinglePredecessor())
+    return false;
+  // The start is in the block of the loop around that leads to the loop.
+  if (Preheader != LoopList[LoopList.size() - 2]->getHeader())
+    return false;
+  // Where the copy goes: between the nest and what leads to it.
+  OrigPreheader = Top.getLoopPreheader();
+  BasicBlock *TopExit = Top.getUniqueExitBlock();
+  if (!OrigPreheader || !TopExit || !Top.hasDedicatedExits())
+    return false;
+
+  PHINode *Sum = nullptr;
+  Instruction *Next = nullptr;
+  StoreInst *InLoop = nullptr, *Final = nullptr;
+  PHINode *Closed = nullptr;
+  for (PHINode &R : Header->phis()) {
+    // The next value may be any computation without effects: "+", or a
+    // multiplication and addition in one. It is computed once in every
+    // iteration, at a place that every iteration comes through.
+    Next = dyn_cast<Instruction>(R.getIncomingValueForBlock(Latch));
+    if (!Next || isa<PHINode>(Next) || Next->mayReadOrWriteMemory() ||
+        Next->mayHaveSideEffects() || Next->isTerminator() ||
+        !R.hasOneUse() || !L.contains(Next) ||
+        !is_contained(Next->operands(), &R) ||
+        (Next->getParent() != Latch && Next->getParent() != Header))
+      continue;
+    // It is stored in every iteration, or once behind the loop.
+    InLoop = Final = nullptr;
+    Closed = nullptr;
+    bool Other = false;
+    for (User *U : Next->users()) {
+      if (U == &R)
+        continue;
+      auto *S = dyn_cast<StoreInst>(U);
+      auto *P = dyn_cast<PHINode>(U);
+      if (S && !InLoop && !Closed && S->isSimple() &&
+          S->getValueOperand() == Next && S->getParent() == Next->getParent() &&
+          L.isLoopInvariant(S->getPointerOperand())) {
+        InLoop = S;
+      } else if (P && !InLoop && !Closed && P->getParent() == Exit &&
+                 P->hasOneUse()) {
+        Closed = P;
+        Final = dyn_cast<StoreInst>(P->user_back());
+      } else {
+        Other = true;
+        break;
+      }
+    }
+    if (Other || (!InLoop && !Closed))
+      continue;
+    if (Closed) {
+      if (!Final || !Final->isSimple() || Final->getParent() != Exit ||
+          Final->getValueOperand() != Closed)
+        continue;
+      // The place is known in front of the loop, or is an address that is
+      // computed behind it from what is known in front.
+      Value *Place = Final->getPointerOperand();
+      auto Known = [&](Value *V) {
+        auto *I = dyn_cast<Instruction>(V);
+        return !I || DT.dominates(I, Preheader->getTerminator());
+      };
+      // A sum that begins with what its place holds has no start to give
+      // a loop nest to: that is the case of DemotedReduction.
+      if (auto *Load = dyn_cast<LoadInst>(R.getIncomingValueForBlock(Preheader));
+          Load && Load->getPointerOperand() == Place)
+        continue;
+      auto *GEP = dyn_cast<GetElementPtrInst>(Place);
+      if (!Known(Place) && !(GEP && GEP->getParent() == Exit &&
+                             all_of(GEP->operands(), Known)))
+        continue;
+    }
+    Sum = &R;
+    break;
+  }
+  if (!Sum)
+    return false;
+
+  // Nothing else that the loop computes is used behind it: the copy is
+  // without the loop.
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      for (User *U : I.users())
+        if (U != Closed && !L.contains(cast<Instruction>(U)))
+          return false;
+
+  Value *Start = Sum->getIncomingValueForBlock(Preheader);
+  StoreInst *Stored = InLoop ? InLoop : Final;
+  Value *Ptr = Stored->getPointerOperand();
+  MemoryLocation Loc = MemoryLocation::get(Stored);
+  auto MayTouch = [&](Instruction &I, bool Reads) {
+    if (auto *Load = dyn_cast<LoadInst>(&I))
+      return Reads &&
+             (!Load->isSimple() || !AA.isNoAlias(Loc, MemoryLocation::get(Load)));
+    if (auto *Store = dyn_cast<StoreInst>(&I))
+      return !Store->isSimple() ||
+             !AA.isNoAlias(Loc, MemoryLocation::get(Store));
+    return I.mayReadOrWriteMemory();
+  };
+
+  // The sum is the only thing in the loop that writes its place. If it was
+  // in a register, nothing there reads the place either.
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (&I != InLoop && MayTouch(I, /*Reads=*/!InLoop))
+        return false;
+  // Nothing else in the nest has to do with memory: what is in front of the
+  // innermost loop is the start, and nothing is behind it.
+  for (BasicBlock *BB : Top.blocks()) {
+    if (BB == Preheader || L.contains(BB))
+      continue;
+    for (Instruction &I : *BB)
+      if (&I != Final && I.mayReadOrWriteMemory())
+        return false;
+  }
+
+  StoreInst *StartStore = nullptr;
+  if (InLoop) {
+    // The start was stored, and is what the place holds when the loop
+    // begins.
+    for (Instruction &I : reverse(*Preheader)) {
+      auto *S = dyn_cast<StoreInst>(&I);
+      if (S && S->isSimple() && S->getPointerOperand() == Ptr &&
+          S->getValueOperand() == Start &&
+          S->getValueOperand()->getType() == Sum->getType()) {
+        StartStore = S;
+        break;
+      }
+      if (MayTouch(I, /*Reads=*/false))
+        return false;
+    }
+    if (!StartStore)
+      return false;
+  } else {
+    // The sum was in a register: the place was not read or written between
+    // the start and the store behind the loop, so it can be written in
+    // between.
+    for (Instruction &I : make_range(Exit->begin(), Final->getIterator()))
+      if (MayTouch(I, /*Reads=*/true))
+        return false;
+    // Its address is computed in front of the loop from now on.
+    if (auto *Address = dyn_cast<Instruction>(Ptr);
+        Address && Address->getParent() == Exit) {
+      Moved = Address;
+      MovedFrom = Address->getNextNode();
+      Address->moveBefore(Preheader->getTerminator()->getIterator());
+    }
+    NewStart = new StoreInst(Start, Ptr, /*isVolatile=*/false,
+                             Final->getAlign(),
+                             Preheader->getTerminator()->getIterator());
+    NewStart->setAAMetadata(Final->getAAMetadata());
+    NewStart->setDebugLoc(Final->getDebugLoc());
+    NewStore = new StoreInst(Next, Ptr, /*isVolatile=*/false, Final->getAlign(),
+                             std::next(Next->getIterator()));
+    NewStore->setAAMetadata(Final->getAAMetadata());
+    NewStore->setDebugLoc(Final->getDebugLoc());
+    take(Final);
+    take(Closed);
+    StartStore = NewStart;
+    Stored = NewStore;
+  }
+
+  // All of the start can run in front of all of the sum if nothing in the
+  // start depends on an earlier iteration of the sum.
+  SmallVector<Instruction *, 8> StartPart, SumPart;
+  bool Unknown = false;
+  for (Instruction &I : *Preheader) {
+    if (isa<LoadInst>(I) || isa<StoreInst>(I))
+      StartPart.push_back(&I);
+    else
+      Unknown |= I.mayReadOrWriteMemory();
+  }
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB) {
+      if (isa<LoadInst>(I) || isa<StoreInst>(I))
+        SumPart.push_back(&I);
+      else
+        Unknown |= I.mayReadOrWriteMemory();
+    }
+  if (Unknown || dependsOnEarlierIteration(StartPart, SumPart, DI)) {
+    undo(DT, LI, SE);
+    return false;
+  }
+
+  // The copy, in front of the nest, without the innermost loop. The block
+  // that leads to the nest is cut in two, and the copy goes in between.
+  Function &F = *Header->getParent();
+  Pred = OrigPreheader;
+  OrigPreheader = SplitBlock(Pred, Pred->getTerminator(), &DT, &LI);
+  ValueToValueMapTy VMap;
+  SmallVector<BasicBlock *, 16> NewBlocks;
+  StartNest = cloneLoopWithPreheader(OrigPreheader, Pred, &Top, VMap, ".start",
+                                     &LI, &DT, NewBlocks);
+  VMap[TopExit] = OrigPreheader;
+  remapInstructionsInBlocks(NewBlocks, VMap);
+  Pred->getTerminator()->replaceUsesOfWith(OrigPreheader,
+                                           StartNest->getLoopPreheader());
+  // What the loops of the nest were told is not meant for the copy.
+  for (BasicBlock *BB : NewBlocks)
+    BB->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+  DT.recalculate(F);
+  deleteDeadLoop(LI.getLoopFor(cast<BasicBlock>(VMap[Header])), &DT, &SE, &LI);
+
+  // The nest, without the start: the sum is read from its place in every
+  // iteration.
+  if (NewStart) {
+    NewStart->eraseFromParent();
+    NewStart = nullptr;
+  } else {
+    take(StartStore);
+  }
+  NewLoad = new LoadInst(Sum->getType(), Ptr, Sum->getName() + ".mem",
+                         /*isVolatile=*/false, Stored->getAlign(),
+                         Header->getFirstNonPHIIt());
+  NewLoad->setAAMetadata(Stored->getAAMetadata());
+  NewLoad->setDebugLoc(Stored->getDebugLoc());
+  Phi = Sum;
+  Sum->replaceAllUsesWith(NewLoad);
+  take(Sum);
+  takeDead(Start, Preheader);
+  SE.forgetLoop(&Top);
+  SE.forgetBlockAndLoopDispositions();
+
+  // If part of the start is needed by the sum, the nest is no better off.
+  for (Instruction &I : *Preheader)
+    if (I.mayReadOrWriteMemory()) {
+      undo(DT, LI, SE);
+      return false;
+    }
+  return true;
+}
+
+void DistributedStart::undo(DominatorTree &DT, LoopInfo &LI,
+                            ScalarEvolution &SE) {
+  if (StartNest) {
+    // The copy goes: first its loops, then the block that led to them.
+    BasicBlock *NewPreheader = StartNest->getLoopPreheader();
+    deleteDeadLoop(StartNest, &DT, &SE, &LI);
+    Pred->getTerminator()->replaceUsesOfWith(NewPreheader, OrigPreheader);
+    LI.removeBlock(NewPreheader);
+    NewPreheader->eraseFromParent();
+    DT.recalculate(*OrigPreheader->getParent());
+    // The block that led to the nest is one block again.
+    MergeBlockIntoPredecessor(OrigPreheader, /*DTU=*/nullptr, &LI);
+    DT.recalculate(*Pred->getParent());
+    StartNest = nullptr;
+  }
+  // In the order opposite to that in which they were taken out, each to
+  // the place where it was: what followed it then is there again.
+  for (Saved &S : reverse(Removed)) {
+    for (unsigned I = 0; I < S.Operands.size(); ++I)
+      S.I->setOperand(I, S.Operands[I]);
+    S.I->insertBefore(S.Next->getIterator());
+  }
+  Removed.clear();
+  if (Moved)
+    Moved->moveBefore(MovedFrom->getIterator());
+  Moved = nullptr;
+  if (NewLoad) {
+    NewLoad->replaceAllUsesWith(Phi);
+    NewLoad->eraseFromParent();
+    NewLoad = nullptr;
+  }
+  if (NewStore)
+    NewStore->eraseFromParent();
+  if (NewStart)
+    NewStart->eraseFromParent();
+  NewStore = NewStart = nullptr;
+  SE.forgetAllLoops();
+}
+
+void DistributedStart::keep() {
+  for (Saved &S : Removed)
+    S.I->deleteValue();
+  Removed.clear();
+}
+
 struct LoopInterchange {
   ScalarEvolution *SE = nullptr;
   LoopInfo *LI = nullptr;
@@ -881,6 +1280,15 @@ struct LoopInterchange {
     if (IsDemoted)
       LLVM_DEBUG(dbgs() << "Put a sum of the innermost loop back into "
                            "memory\n");
+    // A sum with a start of its own: the start gets a loop nest to itself.
+    DistributedStart Distributed;
+    bool IsDistributed = !IsDemoted && DistributeStartOfSum && AR &&
+                         !AR->MSSA &&
+                         Distributed.distribute(LoopList, AR->AA, *DI, *DT, *LI,
+                                                *SE);
+    if (IsDistributed)
+      LLVM_DEBUG(dbgs() << "Gave the start of a sum of the innermost loop a "
+                           "loop nest of its own\n");
     bool Changed = processLoopListImpl(LoopList);
     if (IsDemoted) {
       if (Changed) {
@@ -889,6 +1297,15 @@ struct LoopInterchange {
         LLVM_DEBUG(dbgs() << "No interchange: the sum is in a register "
                              "again\n");
         Demoted.undo();
+      }
+    }
+    if (IsDistributed) {
+      if (Changed) {
+        Distributed.keep();
+      } else {
+        LLVM_DEBUG(dbgs() << "No interchange: the start of the sum is in "
+                             "its place again\n");
+        Distributed.undo(*DT, *LI, *SE);
       }
     }
     return Changed;

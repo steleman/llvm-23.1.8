@@ -2,7 +2,7 @@
 ; -loop-interchange-reduction-to-mem. The first is taken by the step that puts a
 ; promoted sum back into memory, which is turned off here: see
 ; demote-promoted-reduction.ll.
-; RUN: opt < %s -passes="loop-interchange"  -loop-interchange-reduction-to-mem -loop-interchange-demote-promoted-reductions=false -pass-remarks-missed='loop-interchange' \
+; RUN: opt < %s -passes="loop-interchange"  -loop-interchange-reduction-to-mem -loop-interchange-demote-promoted-reductions=false -loop-interchange-distribute-start=false -pass-remarks-missed='loop-interchange' \
 ; RUN:            -pass-remarks-output=%t -S | FileCheck -check-prefix=IR %s
 ; RUN: FileCheck --input-file=%t %s
 
