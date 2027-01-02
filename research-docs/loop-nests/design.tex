@@ -404,7 +404,15 @@ tests pass with the change.
 \subsection{Limits}
 
 Whether a nest gains from Polly has to be measured; the four kernels
-below the line in Section~\ref{sec:first} are the reason. The loop
+below the line in Section~\ref{sec:first} are the reason.
+
+\textbf{What Polly does with a nest depends on the code around it.} For
+syr2k and doitgen it transforms the kernel when PolyBench's calls that
+start and stop its timer stand around it (\flag{-DPOLYBENCH\_TIME}), and
+leaves it alone when they do not: without them the loops that fill the
+arrays and the kernel are one region for Polly, and it finds nothing
+worth doing in that. All numbers in this document are with the calls
+compiled in. The pragma on one nest makes the region that nest. The loop
 advisor does not yet say where to try it. GCC has no counterpart.
 
 \section{Which nests share a loop: fusion groups}
@@ -507,6 +515,88 @@ That is the order in which the advisor lists them.
 \item \textbf{Parallel loops.}
 \end{itemize}
 
+\section{On AArch64}
+\label{sec:aarch64}
+
+There was no AArch64 machine to run on. The programs were compiled for
+AArch64 (\flag{-O3 -mcpu=neoverse-v2}) with the same Clang, and with a
+GCC cross compiler built from the same source, and run under user-mode
+emulation (qemu). That gives three things and not a fourth:
+
+\begin{itemize}
+\item \textbf{the results}, which can be compared;
+\item \textbf{the number of instructions executed};
+\item \textbf{cache misses from a model} of a first-level data cache of
+  64~KB and a second-level cache of 1~MB, with lines of 64 bytes;
+\item \textbf{no times.}
+\end{itemize}
+
+\textbf{Results.} For all 30 kernels of PolyBench, the build with
+interchange and the build with Polly print the arrays that plain Clang
+prints. The program that calls matrix products with
+arrays that overlap gives the same output with and without interchange.
+
+\textbf{Interchange,} large data set. ``Instr.'' is instructions
+executed, ``Misses'' is misses in the first-level cache; G is $10^9$, M
+is $10^6$:
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Program & Instr., Clang & Instr., interchange & Misses, Clang & Misses, interchange \\
+\midrule
+2mm                                & 9.29 G  & 2.51 G & 1,595 M & 208 M \\
+3mm                                & 13.53 G & 4.10 G & 1,988 M & 339 M \\
+product 1024 by 1024 & 3.51 G  & 1.63 G & 1,077 M & 135 M \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Polly,} large data set:
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Kernel & Instr., Clang & Instr., Polly & Misses, Clang & Misses, Polly \\
+\midrule
+covariance & 5.67 G  & 4.80 G  & 2,013 M & 13 M \\
+syr2k      & 9.39 G  & 1.51 G  & 1,253 M & 13 M \\
+doitgen    & 2.62 G  & 0.64 G  & 69 M    & 69 M \\
+2mm        & 9.29 G  & 8.59 G  & 1,595 M & 14 M \\
+3mm        & 13.53 G & 10.78 G & 1,988 M & 24 M \\
+gemm       & 2.01 G  & 8.65 G  & 166 M   & 12 M \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{The picture is that of x86-64.} Interchange takes the
+  matrix products and removes seven of eight cache misses with a third
+  of the instructions. Polly's tiling removes nearly all misses.
+\item \textbf{gemm shows what a count of misses hides:} Polly removes
+  its misses and executes four times the instructions. On x86-64 that
+  kernel is 2.7 times slower with Polly.
+\item \textbf{2mm and 3mm:} Polly has fewer misses than interchange and
+  three times the instructions. On x86-64 interchange is 2.6 times
+  faster there. Which wins on an AArch64 machine has to be timed.
+\end{itemize}
+
+\textbf{Fusion groups,} the three nests of Section~\ref{sec:fusion},
+first-level misses for two runs: 18.0~M as written, 15.8~M with the
+first two fused, 11.3~M with all three; the result is identical.
+
+\textbf{GCC,} the matrix product of 1024 by 1024, in the three forms
+that it takes: the results are those of \flag{-O0}; first-level misses
+go from 1,077~M to 135~M; the instructions go \emph{up}, from 3.25~G to
+4.32~G with vectors of 128 bits. Without interchange GCC vectorizes the
+middle loop with SVE; after it the innermost loop is vectorized with
+NEON.
+
+\textbf{What this does not say.} A count of instructions and a model of
+two cache levels are not a time. They agree with the x86-64 timings in
+direction for every program here, and the sizes of the gains on an
+AArch64 machine remain to be measured.
+
 \section{Summary of options and pragmas}
 \label{sec:summary}
 
@@ -590,8 +680,9 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \label{sec:open}
 
 \begin{itemize}
-\item \textbf{AArch64.} Every number here is for x86-64. Nothing in the
-  changes is specific to it, and none of it was run on AArch64.
+\item \textbf{Times on AArch64.} Section~\ref{sec:aarch64} has results,
+  instruction counts and modelled cache misses, from emulation. No
+  program of this document has been timed on an AArch64 machine.
 \item \textbf{The advisor and Polly.} The advisor does not say which
   nests to try \texttt{polyhedral} on.
 \item \textbf{The search over groupings}, as a script.
